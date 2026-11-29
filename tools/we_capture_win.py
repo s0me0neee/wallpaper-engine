@@ -22,8 +22,11 @@ switch is an assumption until a clip has been scored against our renderer. WE
 must not already be running: the tool refuses rather than take the user's own
 instance down. While it runs, WE's `config.json` has
 `playbackfullscreen`/`playbackmaximized` set to "run", or WE would freeze the
-pop-out whenever another window is maximized or fullscreen; the original file
-is put back, byte for byte, once WE has exited.
+pop-out whenever another window is maximized or fullscreen, and
+`audioinputvolume` is 0: audio-reactive scripts then sit at their silent values,
+which is what our renderer (no audio) draws, whatever the machine is playing
+(3326873240's text scales 0.8-1.2x with audio). The original file is put back,
+byte for byte, once WE has exited.
 
 A scene with `cameraparallax` follows the cursor, so on those the cursor is
 parked at `--cursor` (the window's centre, parallax at rest, which is what our
@@ -119,10 +122,13 @@ def stop_we():
             time.sleep(0.25)
 
 
-def set_playback_run(config):
+def set_playback_run(config, mute):
+    """Lift the pause rules, and with `mute` zero WE's audio input; how many pause rules were lifted."""
     text = config.read_text(encoding="utf-8-sig")
     changed, count = re.subn(r'("playback(?:fullscreen|maximized)"\s*:\s*)"pause"', r'\1"run"', text)
-    if count:
+    if mute:
+        changed = re.sub(r'("audioinputvolume"\s*:\s*)\d+', r'\g<1>0', changed)
+    if changed != text:
         config.write_text(changed, encoding="utf-8")
     return count
 
@@ -370,6 +376,8 @@ def main():
     parser.add_argument("--pre", type=float, default=0.5, help="seconds of lead-in kept before the cut")
     parser.add_argument("--settle", type=float, default=2.0, help="seconds the lead-in plays before recording")
     parser.add_argument("--keep-raw", action="store_true", help="keep the lossless untrimmed recording")
+    parser.add_argument("--audio", action="store_true",
+                        help="let WE hear the machine's audio (by default its input volume is 0 while recording)")
     args = parser.parse_args()
 
     if not args.ffmpeg:
@@ -391,7 +399,7 @@ def main():
     config = args.we / "config.json"
     original = config.read_bytes()
     try:
-        if not set_playback_run(config):
+        if not set_playback_run(config, not args.audio):
             print("config.json: no paused playback rule to lift", flush=True)
         for wallpaper in args.wallpapers:
             capture(wallpaper, args)
