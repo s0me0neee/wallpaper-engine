@@ -2026,7 +2026,30 @@ per-layer offsets (§4.25).
    scene lights (3 scenes, 3047405322); ex3's two building layers (§4.25).
 8. **Captures that crash WE** under Wine (8 scenes, listed above) have no
    reference; 3749558337's `audio_yuan` shader does not compile (WE crashes on it
-   too).
+   too). Native WE on Windows plays all five without `cameraparallax`, and they
+   are now captured (below); the three with it are not yet.
+
+**Native WE on Windows** (2026-11-28, WE 2.8.42). `tools/we_capture_win.py` is
+`we_capture.py`'s counterpart: WE's `-playInWindow` pop-out, recorded alone
+through Windows Graphics Capture (ffmpeg's `gfxcapture`, ffmpeg 8+), so a window
+in front of it is not in the clip; same output shape, under
+`papers/_we_captures/windows_1080p/`. Three things differ from Wine:
+
+- `-borderless` keeps the outer size of a *framed* window of the requested
+  client area: 1920x1080 draws into 1936x1119 (aspect 1.730). The tool asks for
+  the size less `AdjustWindowRectEx`'s frame.
+- The pop-out is only shown once WE has drawn into it, so a recording can never
+  start before the first frame. Each wallpaper gets a fresh WE on a lead-in
+  (WE's own `beach`), the recording starts, the window is switched to the
+  wallpaper; WE blanks it while loading (1.2–1.7 s for the five) and the clip is
+  trimmed to that black and what follows — the shape a Proton clip has.
+- Whether WE restarts `g_Time` on that switch is assumed, not yet measured: the
+  first `we_compare.py` run on these clips settles it (a clock carried over
+  shows as a lag).
+
+Captured: 2992022633, 3326873240, 3460097090 (1080x1080), 3470764447,
+3749558337. 3326873240 and 3470764447 raise their author's own notice panel
+("壁纸作者有话说") a few seconds in, as 3497488774 does.
 
 **How to measure a change** (what this work settled on):
 
