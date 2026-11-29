@@ -250,7 +250,10 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     Drawn { image, left, top }
 }
 
-/// The layer's colour, as `color * brightness` with the object's alpha.
+/// The layer's `color` with the object's alpha. Not times `brightness`, unlike an image layer: WE's
+/// `font.frag` writes `g_Color4.rgb` and has no `g_Brightness` at all. 3483456356 sets its date to
+/// (0.384, 0.596, 0.753) at brightness 5.5–6.2, which multiplied out clamps to white, and WE draws its glyphs at
+/// (97, 152, 194), the colour itself.
 fn tint(object: &Object) -> Rgba<u8> {
     let channel = |value: f32| {
         #[expect(
@@ -258,7 +261,7 @@ fn tint(object: &Object) -> Rgba<u8> {
             clippy::cast_sign_loss,
             reason = "clamped to 0.0..=1.0 before the cast"
         )]
-        let scaled = ((value * object.brightness).clamp(0.0, 1.0) * 255.0).round() as u8;
+        let scaled = (value.clamp(0.0, 1.0) * 255.0).round() as u8;
         scaled
     };
     #[expect(

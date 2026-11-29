@@ -2285,9 +2285,17 @@ date are there at all.
 
 3326873240's −0.07 comes from WE's text being heavier: its strokes are bolder than
 ab_glyph's, so a larger string costs a little more where they differ. Its sizes
-and positions now match. 3326873240 and 3470764447 also show WE text layers ours
-does not draw ("At night"/"深夜"/fps in the top right of 3470764447); not yet
-looked into.
+and positions now match. 3470764447's "At night"/"深夜"/fps, which seemed to be
+missing, were the roll fault: they sit under the −15° group and had been
+swung off to the wrong place. They now land where WE's do, tilted the same way.
+
+**Text ignores `brightness`.** WE's `font.frag` writes `g_Color4.rgb` and has no
+`g_Brightness`, unlike `genericimage2.frag` (`color.rgb *= g_Brightness`).
+3483456356 tints its date, weekday and clock (0.384, 0.596, 0.753) at
+brightness 5.5–6.2. Multiplied out, that clamped to white; WE's glyph cores
+are (97, 152, 194), the colour itself. Dropping brightness from `text::tint`:
+3483456356 27.96 → 28.35 dB. Every other text layer with brightness ≠ 1 in
+these scenes is white, so it changes nothing else.
 
 ### 4.35 Camera shake, measured on native WE
 
