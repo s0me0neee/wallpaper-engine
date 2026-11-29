@@ -2006,7 +2006,32 @@ per-layer offsets (§4.25).
    WE frame moves −10..+24 px vertically; `linux-wallpaperengine` parses the
    settings and never applies them, so the curve has to be fitted from captures.
 3. **Text size.** We fit text to its box; WE uses `pointsize`. Clocks come out
-   smaller (SandBlack, 3640882040).
+   smaller (SandBlack, 3640882040). Measured on native WE (2026-11-28, a 4K
+   lossless capture of 3326873240, so canvas px = capture px; world scale is the
+   product of `scale` up the parent chain):
+
+   | layer | font | pt | world scale | WE ink (canvas px) | line height / pt | em / pt |
+   |---|---|---|---|---|---|---|
+   | clock "23:27" | spincycle_3d_ot | 119.153 | 0.17217 | 209x50 | 3.72 / 3.78 | 3.72 / 3.78 |
+   | date "28 NOV 2026" | Quicksand-Bold | 78.724 | 0.11052 | 191x21 | 3.87 / 3.91 | 3.32 / 3.35 |
+   | weekday "S A T U R D A Y" | Alcubierre | 45.726 | 0.52190 | 612x68 | 3.68 / 4.03 | 3.68 / 4.03 |
+
+   (each pair: from ink width / from ink height; line height = hhea ascent +
+   descent, which is what ab_glyph's `PxScale` sets.) So glyphs follow
+   `pointsize` with line height ≈ 3.9 × pt in layer units, ±4 % over three
+   fonts, where a fixed em per point spreads 19 %. The box does not size or clip
+   them: the weekday draws 3.5x wider than its 353x287 box, and the wallpaper's
+   own "time/date/week display size" sliders are bound to `pointsize` only.
+   The fitted version shrinks that weekday into its stale box, where it is
+   invisible. Planned model (half-written, on branch `wip/text-pointsize`):
+   `PxScale` = 3.9 × pt × world scale × canvas scale; each line aligned in the
+   box less `padding` by `horizontalalign`, the block by `verticalalign`; the
+   raster is the union of box and text, so its rect moves when the string
+   changes (`simulate`'s `Refreshed::Image` already carries a rect, and the
+   texture ring reallocates on a size change). Then sweep the constant 3.7–4.0
+   on text-region PSNR over 3326873240, 3470764447 and 2992022633's clock.
+   Re-check ex8 after: §4.15 chose fitting because its watermark fills a box
+   eight times its clock's, which this model must still reproduce.
 4. **Puppet effects run in texture space, before the warp.** A puppet with
    effects has its chain run over our CPU-warped, padded image, so masks miss
    (ex2's irises lose the purple `shine`/`godrays`). Dropping the pad fixed the
