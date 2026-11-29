@@ -34,6 +34,7 @@ Needs: ffmpeg 8+ with `gfxcapture` (`--ffmpeg`, or on PATH), ffprobe beside it.
 
 import argparse
 import ctypes
+import os
 import re
 import shutil
 import subprocess
@@ -180,6 +181,12 @@ def open_wallpaper(args, project, size, log):
     )
 
 
+def last_pts(ffprobe, clip):
+    out = subprocess.run([ffprobe, "-v", "error", "-select_streams", "v:0", "-show_entries", "frame=pts_time",
+                          "-of", "csv=p=0", str(clip)], capture_output=True, text=True).stdout
+    return max(float(line.strip().rstrip(",")) for line in out.split())
+
+
 def frame_stats(ffmpeg, clip, seconds):
     """(pts, mean luma, mean absolute change from the previous frame) over the clip's first `seconds`, at 1/10 size."""
     def per_frame(chain):
@@ -200,19 +207,21 @@ MOVED = 1.0  # mean absolute change that is a new picture, not compression noise
 
 
 def first_frame(stats, switch):
-    """WE's first frame of the wallpaper, and where the black before it began.
+    """WE's first frame of the wallpaper, and the black frames recorded before it.
 
     Between the switch and that frame WE shows an empty, black window while it loads
-    (0.9-3 s): the first frame is the first one to change after that black. With no
+    (1-2 s): the first frame is the first one to change after that black. With no
     black at all, the largest change after the switch stands in for it.
     """
     after = [s for s in stats if s[0] >= switch - 0.5]
     dark = next((i for i, (_, luma, _) in enumerate(after) if luma < BLACK), None)
     if dark is None:
         t = max(after[1:], key=lambda s: s[2])[0] if len(after) > 1 else None
-        return t, None
+        return t, []
     first = next((s for s in after[dark + 1:] if s[2] > MOVED or s[1] >= BLACK), None)
-    return (first[0] if first else None), after[dark][0]
+    if first is None:
+        return None, []
+    return first[0], [t for t, _, _ in after[dark:] if t < first[0]]
 
 
 def capture(wallpaper, args):
@@ -262,25 +271,36 @@ def capture(wallpaper, args):
     open_wallpaper(args, project, size, log)
     recorder.wait()
     alive = bool(user32.IsWindow(hwnd)) and bool(we_running())
+    raw_end = raw.stat().st_mtime if raw.exists() else None  # the wall clock at the raw recording's last frame
 
     if not raw.exists():
         print(f"{ident}: nothing recorded (see {ident}.ffmpeg.log)", flush=True)
         return
     stats = frame_stats(args.ffmpeg, raw, args.lead + args.load + 1)
-    cut, black_from = first_frame(stats, args.lead) if stats else (None, None)
+    cut, blacks = first_frame(stats, args.lead) if stats else (None, [])
     if cut is None:
         print(f"{ident}: no first frame within {args.load:.0f} s of the switch (see {raw.name})", flush=True)
         return
-    # Start inside the black when there is one, so the lead-in never reaches the clip.
-    start = max(cut - args.pre, black_from if black_from is not None else 0.0)
+    # Start on a black frame when there is one, so the lead-in never reaches the clip. *On* one: while WE loads
+    # the capture delivers nothing (3326873240: two black frames, then 0.7 s without a frame), so a start between
+    # frames would make the wallpaper's first frame the clip's first, and leave nothing to find it by.
+    early = [t for t in blacks if t <= cut - args.pre]
+    start = max(early) if early else min(blacks) if blacks else max(cut - args.pre, 0.0)
+    black_from = blacks[0] if blacks else None
     clip = args.out / f"{ident}.mkv"
     subprocess.run(
-        [args.ffmpeg, "-y", "-hide_banner", "-v", "error", "-ss", f"{start:.4f}", "-i", str(raw),
+        [args.ffmpeg, "-y", "-hide_banner", "-v", "error", "-ss", f"{max(start - 0.001, 0):.4f}", "-i", str(raw),
          "-t", str(cut - start + args.seconds), "-c:v", "libx264rgb", "-crf", str(args.crf), "-preset", "veryfast",
          str(clip)],
         stdout=ff_log, stderr=ff_log,
     )
     ff_log.close()
+    # we_compare.py pins the scripts' clock (`SIMULATE_CLOCK`) as mtime - last frame + first frame, taking the
+    # mtime as the wall clock at the clip's last frame: true of a clip written as it records, not of a trimmed one.
+    ffprobe = str(Path(args.ffmpeg).with_name("ffprobe" + Path(args.ffmpeg).suffix))
+    raw_start = raw_end - last_pts(ffprobe, raw)
+    last_wall = raw_start + start + last_pts(ffprobe, clip)
+    os.utime(clip, (last_wall, last_wall))
     if not args.keep_raw:
         raw.unlink()
     notes = [f"window came up {got[0]}x{got[1]}" if got != size else "",

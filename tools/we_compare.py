@@ -29,6 +29,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -44,7 +45,7 @@ def run(cmd, **kw):
 
 
 def scene_info(binary, wallpaper):
-    out = run([binary, "info", wallpaper], text=True).stdout
+    out = run([binary, "info", wallpaper], text=True, encoding="utf-8", errors="replace").stdout
     width, height = map(int, re.search(r"canvas\s+(\d+)x(\d+)", out).group(1, 2))
     return out.splitlines()[0].strip(), (width, height)
 
@@ -74,13 +75,35 @@ def decode(clip, start, duration, size):
 
 
 def first_frame_time(clip):
-    """WE's first real frame: the largest frame-to-frame jump in the clip's first 4 s."""
+    """WE's first real frame.
+
+    A clip that opens on WE's empty black window starts where that black ends: the
+    largest jump is not enough there, because a wallpaper can raise something brighter
+    than itself within seconds (3326873240's author's notice panel outjumps its own
+    dark first frame). Otherwise, the largest frame-to-frame jump in the first 4 s.
+    """
     frames = decode(clip, 0, 4, (192, 108))
     jumps = [np.abs(b.astype(np.int16) - a).mean() for (_, a), (_, b) in zip(frames, frames[1:])]
+    if frames and frames[0][1].mean() < 2:
+        for (pts, frame), jump in zip(frames[1:], jumps):
+            if jump > 1 or frame.mean() >= 2:
+                return pts
     return frames[int(np.argmax(jumps)) + 1][0]
 
 
-WE_ASSETS = Path.home() / ".local/share/Steam/steamapps/common/wallpaper_engine/assets"
+def we_assets():
+    """WE's stock assets: `WE_ASSETS`, else the Steam install (Proton's on Linux, the registry's on Windows)."""
+    if os.environ.get("WE_ASSETS"):
+        return Path(os.environ["WE_ASSETS"])
+    if os.name != "nt":
+        return Path.home() / ".local/share/Steam/steamapps/common/wallpaper_engine/assets"
+    import winreg
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, r"Software\Valve\Steam") as key:
+        return Path(winreg.QueryValueEx(key, "SteamPath")[0]) / "steamapps/common/wallpaper_engine/assets"
+
+
+WE_ASSETS = we_assets()
+HYPRLAND = shutil.which("hyprctl") is not None
 
 
 def render_ours(binary, wallpaper, time, scale, dump, assets, clock):
@@ -128,7 +151,9 @@ def tile_motion(stack):
 
 
 def hide_our_windows(title):
-    # Each dump opens a window for a moment; send it where nobody sees it flash.
+    # Each dump opens a window for a moment; send it where nobody sees it flash. Hyprland only: elsewhere it flashes.
+    if not HYPRLAND:
+        return
     escaped = re.sub(r"([\\^$.|?*+()\[\]{}])", r"\\\1", title)
     subprocess.run(["hyprctl", "keyword", "windowrule", f"match:title ^{escaped}$, workspace special:wecompare silent"],
                    capture_output=True)
@@ -153,9 +178,10 @@ def main():
     parser.add_argument("clip")
     parser.add_argument("--times", default="0:10:0.5", help="g_Time grid, start:stop:step")
     parser.add_argument("--out", type=Path)
-    parser.add_argument("--binary", default="target/release/wallpaper-engine")
+    parser.add_argument("--binary", default="target/release/wallpaper-engine" + (".exe" if os.name == "nt" else ""))
     parser.add_argument("--stand-ins", action="store_true", help="render with our stand-ins, not WE's stock assets")
     args = parser.parse_args()
+    args.binary = str(Path(args.binary).resolve())  # CreateProcess does not search a relative path with slashes
     args.assets = None if args.stand_ins or not WE_ASSETS.is_dir() else WE_ASSETS
 
     title, canvas = scene_info(args.binary, args.wallpaper)
@@ -167,7 +193,8 @@ def main():
     try:
         compare(args, title, canvas, size, scale, out)
     finally:
-        subprocess.run(["hyprctl", "reload"], capture_output=True)
+        if HYPRLAND:
+            subprocess.run(["hyprctl", "reload"], capture_output=True)
 
 
 def compare(args, title, canvas, size, scale, out):
