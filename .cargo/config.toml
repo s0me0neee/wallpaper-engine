@@ -1,0 +1,10 @@
+# Windows (msys2 ucrt64, the x86_64-pc-windows-gnu toolchain) only.
+#
+# ffmpeg-sys-next binds libavutil's D3D11/D3D12 hwcontext headers and keeps the
+# Windows SDK out by predefining `__d3d11_h__`/`__d3d12_h__`. mingw's widl-made
+# d3d11.h/d3d12.h include rpc.h, rpcndr.h and windows.h *above* that guard, and
+# windows.h reaches clang's x86 intrinsics, whose AMX tile type bindgen emits as
+# a struct rustc rejects (`__tile1024i_str`: packed and aligned). These four keep
+# those includes out of the bindings; the guarded bodies were skipped already.
+[env]
+BINDGEN_EXTRA_CLANG_ARGS_x86_64_pc_windows_gnu = "-DRPC_NO_WINDOWS_H -DCOM_NO_WINDOWS_H -D__RPC_H__ -D__RPCNDR_H__"

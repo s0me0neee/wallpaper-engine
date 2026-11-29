@@ -118,6 +118,11 @@ glutin-winit = { version = "0.5", default-features = false, features = [
 	"wayland",
 ] }
 
+# Windows: the live window's GL context is WGL. The headless `export` context
+# is EGL, which Windows does not ship, so only `simulate` runs there.
+[target.'cfg(windows)'.dependencies]
+glutin-winit = { version = "0.5", default-features = false, features = ["wgl"] }
+
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }
 unwrap_used = "deny"

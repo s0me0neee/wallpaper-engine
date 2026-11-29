@@ -23,6 +23,15 @@ up to ~120 chars) by hand.
 Build needs the ffmpeg development libraries (`brew install ffmpeg`, or the distro's `ffmpeg` package on Linux); `ffmpeg-next`'s major version
 tracks ffmpeg's own, so 9.x means ffmpeg 9.
 
+On Windows the toolchain is msys2's ucrt64 (`x86_64-pc-windows-gnu`): `pacman -S
+mingw-w64-ucrt-x86_64-{ffmpeg,pkgconf,clang}` (after a full `pacman -Syu`; msys2 refuses partial upgrades), and
+`LIBCLANG_PATH=C:\msys64\ucrt64\bin` for bindgen, which does not find libclang on `PATH`. `.cargo/config.toml`
+keeps `windows.h` out of the ffmpeg bindings (its comment says why). `simulate` runs there on a WGL context from
+its window; a scene `export` does not, since its headless context is EGL, which Windows lacks. The
+two tools for native-WE references are `tools/we_capture_win.py` and `tools/we_compare.py` (both run under msys2's
+`python` with `python-numpy`/`python-pillow`); on Windows each dump flashes `simulate`'s window, since there is no
+Hyprland rule to hide it. Clippy 1.98 there flags `float_cmp` on fourteen float `assert_eq!`s in existing tests.
+
 Rendering is plain GL 3.3 core throughout — no Metal, no compute, nothing above 3.3 (see
 `render/particles.rs` on why `glDrawArraysInstancedBaseInstance` is out) — so the renderer itself is
 portable. Only the *context* is per-platform, and only for the headless `export` path
