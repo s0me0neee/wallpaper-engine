@@ -25,9 +25,12 @@ instance down. While it runs, WE's `config.json` has
 pop-out whenever another window is maximized or fullscreen; the original file
 is put back, byte for byte, once WE has exited.
 
-The cursor is left alone. A scene with `cameraparallax` follows it, so its
-clip is only comparable if the cursor sat at the window's centre; such scenes
-are reported, and `--skip-parallax` leaves them out.
+A scene with `cameraparallax` follows the cursor, so on those the cursor is
+parked at `--cursor` (the window's centre, parallax at rest, which is what our
+renderer draws) from just before the switch to the end of the recording, and put
+back where it was afterwards; a move made meanwhile is undone and reported.
+Other scenes leave the cursor alone. `--skip-parallax` leaves parallax scenes
+out, for when the machine is in use.
 
 Needs: ffmpeg 8+ with `gfxcapture` (`--ffmpeg`, or on PATH), ffprobe beside it.
 """
@@ -58,6 +61,9 @@ user32.IsWindow.argtypes = [wintypes.HWND]
 user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
 user32.SetWindowPos.argtypes = [wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
                                 wintypes.UINT]
+user32.ClientToScreen.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.POINT)]
+user32.GetCursorPos.argtypes = [ctypes.POINTER(wintypes.POINT)]
+user32.SetCursorPos.argtypes = [ctypes.c_int, ctypes.c_int]
 user32.AdjustWindowRectEx.argtypes = [ctypes.POINTER(wintypes.RECT), wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
 SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0002, 0x0004, 0x0010
 WS_OVERLAPPEDWINDOW = 0x00CF0000
@@ -171,6 +177,32 @@ def fit_client(hwnd, width, height):
     return client_size(hwnd)
 
 
+def cursor_pos():
+    point = wintypes.POINT()
+    user32.GetCursorPos(ctypes.byref(point))
+    return point.x, point.y
+
+
+def window_point(hwnd, fraction):
+    """The screen position at `fraction` (x, y) of the window's drawing area."""
+    width, height = client_size(hwnd)
+    point = wintypes.POINT(round(width * fraction[0]), round(height * fraction[1]))
+    user32.ClientToScreen(hwnd, ctypes.byref(point))
+    return point.x, point.y
+
+
+def hold_cursor(recorder, target):
+    """Keep the cursor on `target` until the recording ends; how many times it had to be put back."""
+    moves = 0
+    user32.SetCursorPos(*target)
+    while recorder.poll() is None:
+        if cursor_pos() != target:
+            moves += 1
+            user32.SetCursorPos(*target)
+        time.sleep(0.02)
+    return moves
+
+
 def open_wallpaper(args, project, size, log):
     """Open `project` in the pop-out: starts WE if it is not running, else switches the window's wallpaper."""
     frame = frame_size()
@@ -268,7 +300,13 @@ def capture(wallpaper, args):
     while recorder.poll() is None and time.monotonic() < deadline and (not raw.exists() or raw.stat().st_size < 4096):
         time.sleep(0.05)
     time.sleep(args.lead)
+    home, moves = cursor_pos(), 0
+    if parallax:
+        user32.SetCursorPos(*window_point(hwnd, args.cursor))  # before the switch, so WE never sees it elsewhere
     open_wallpaper(args, project, size, log)
+    if parallax:
+        moves = hold_cursor(recorder, window_point(hwnd, args.cursor))
+        user32.SetCursorPos(*home)
     recorder.wait()
     alive = bool(user32.IsWindow(hwnd)) and bool(we_running())
     raw_end = raw.stat().st_mtime if raw.exists() else None  # the wall clock at the raw recording's last frame
@@ -307,7 +345,7 @@ def capture(wallpaper, args):
              "WE died while recording" if not alive else "",
              "no black between lead-in and wallpaper: first frame is the largest change" if black_from is None else "",
              f"only {cut - start:.2f} s before the first frame" if cut - start < args.pre - 0.05 else "",
-             "cameraparallax: cursor not parked" if parallax else ""]
+             f"cursor moved {moves}x while parked" if moves else ""]
     note = "; ".join(n for n in notes if n)
     print(f"{ident}: {size[0]}x{size[1]}, WE's first frame {cut - args.lead:.2f} s after the switch -> {clip}"
           + (f"  ({note})" if note else ""), flush=True)
@@ -323,6 +361,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("papers/_we_captures/windows_1080p"))
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="ffmpeg with gfxcapture (default: PATH)")
     parser.add_argument("--skip-parallax", action="store_true", help="leave out scenes with cameraparallax on")
+    parser.add_argument("--cursor", default="0.5,0.5",
+                        help="where a parallax scene's cursor is parked, as fractions of the window")
     parser.add_argument("--lead-in", default="beach",
                         help="wallpaper shown before each switch: a directory, workshop id, or WE default project")
     parser.add_argument("--lead", type=float, default=1.0, help="seconds of lead-in recorded before the switch")
@@ -345,6 +385,7 @@ def main():
     args.lead_in = (defaults if defaults.exists() else Path(resolve_wallpaper(args.lead_in, args.workshop)[1].parent))
     args.lead_in = args.lead_in / "project.json"
     args.max = tuple(int(v) for v in args.max.split("x"))
+    args.cursor = tuple(float(v) for v in args.cursor.split(","))
     args.out.mkdir(parents=True, exist_ok=True)
 
     config = args.we / "config.json"
