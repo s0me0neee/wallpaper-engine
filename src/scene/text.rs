@@ -71,13 +71,15 @@ pub struct Drawn {
     pub top: i64,
 }
 
-/// Line height (ascent − descent) per point, in the layer's own units.
+/// The em per point, in the layer's own units.
 ///
-/// WE sizes glyphs from `pointsize`, not from the box (measured in 4K captures of 3326873240, §4.32): the
+/// WE sizes glyphs from `pointsize`, not from the box (a silent 4K capture of 3326873240, plan.md §4.34): the
 /// weekday there draws 3.5x wider than its box, and three of the wallpaper's own sliders change only
-/// `pointsize`. Per point, the line heights measured 3.75 (clock, `spincycle_3d`), 3.89 (date, Quicksand)
-/// and 4.03 (weekday, Alcubierre); an em per point spread from 3.3 to 4.0 over the same three.
-const LINE_PER_POINT: f32 = 3.9;
+/// `pointsize`. All three layers measured scale with audio, so in silence each sits at its script's minimum
+/// (0.9, 0.8, 0.9). At those scales the em per point is 4.13–4.20 (clock, `spincycle_3d`), 4.15–4.19 (date,
+/// Quicksand) and 4.09–4.48 (weekday, Alcubierre), where a line height per point spreads 4.1–4.9. Read at
+/// the published scales instead, line height looked like the constant (~3.9).
+const EM_PER_POINT: f32 = 4.17;
 
 /// Whether `value` is the editor's placeholder rather than real content.
 ///
@@ -159,7 +161,9 @@ pub fn drawable(text: &str) -> bool {
 /// `text` at `style`'s point size, aligned in `frame`'s box less its padding, on a raster covering both the
 /// box and wherever the glyphs run past it.
 pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
-    let per_line = LINE_PER_POINT * style.pointsize.max(0.0);
+    // `PxScale` is a line height (ascent − descent); the em is a fixed fraction of it in each font.
+    let line_per_em = style.font.units_per_em().map_or(1.0, |units| style.font.height_unscaled() / units);
+    let per_line = EM_PER_POINT * style.pointsize.max(0.0) * line_per_em;
     let scale = PxScale { x: (per_line * frame.unit.0).max(1.0), y: (per_line * frame.unit.1).max(1.0) };
     let scaled = style.font.as_scaled(scale);
     let line_height = scaled.height() + scaled.line_gap();

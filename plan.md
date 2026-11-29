@@ -2048,9 +2048,12 @@ per-layer offsets (§4.25).
    and `pointsize` agree until the author changes one of them. Where they did not
    agree in the corpus, fitting was the wrong one: ex6's VHS date filled its
    128-unit padding and ran off the sign's left edge; it now sits inside it.
-   Still to do, on the machine with the captures: sweep the constant 3.7–4.0 on
-   text-region PSNR over 3326873240, 3470764447 and 2992022633's clock, and
-   re-score SandBlack and 3640882040.
+   The constant then moved (§4.34). All three layers measured scale with audio,
+   so silent WE draws them at their scripts' minimum, not the published scale.
+   Read that way, the em agrees across fonts (4.17 × pt) where line height does
+   not. ex8's watermark was checked at 3.9 × line height, and the em constant
+   makes most fonts a little larger, so it needs another look on Linux. Still
+   to do as well: re-score SandBlack and 3640882040.
 4. **Puppet effects run in texture space, before the warp.** A puppet with
    effects has its chain run over our CPU-warped, padded image, so masks miss
    (ex2's irises lose the purple `shine`/`godrays`). Dropping the pad fixed the
@@ -2238,18 +2241,18 @@ script's silent minimum (clock and weekday 0.9, date 0.8):
 The em agrees across fonts, where line height does not. The earlier "line
 height ≈ 3.9 × pt" fitted the published scales, which WE never draws in silence.
 
-`text::draw` now does the following:
+`text::draw` (item 3's layout, written on the other machine) now takes its
+size from the em: 4.17 × `pointsize` × world scale × canvas scale. The weekday
+that fitting had shrunk to nothing is back at WE's size, as is the date, in
+3326873240, 3470764447 and 3483456356 alike.
 
-- **Size:** the em is 4.17 × `pointsize` × world scale × canvas scale.
-- **Alignment:** each line is aligned in the box less `padding` by
-  `horizontalalign`, and the block by `verticalalign`.
-- **Raster:** the box, grown evenly on opposite sides to cover the string, plus
-  a line height of slack across. The centre stays the anchor, so mirroring,
-  roll and scripted scale behave as before. `simulate` redraws later strings
-  into that same size, because an effect chain is compiled for its layer's size.
-
-The weekday that fitting had shrunk to nothing (3.5x wider than its box in WE)
-is back at WE's size, as is the date.
+One risk in that layout: its raster is the union of box and ink, so `simulate`
+moves and resizes the rect whenever a script changes the string. An effect
+chain is compiled at its layer's first size, though, and several clock layers
+carry one. This has not shown up in any comparison yet. If a chained clock ever
+stretches, keeping the first raster's size and growing it evenly about the
+anchor (with some slack) avoids it; that version was written and scored here
+the same, to within 0.02 dB.
 
 **Roll was mirrored.** 3470764447's text group is scripted to −15°. WE leans
 it clockwise; we leaned it counter-clockwise. Two separate faults:
@@ -2272,15 +2275,15 @@ date are there at all.
 | scene | before | after |
 |---|---:|---:|
 | 2992022633 | 38.75 | 38.81 |
-| 3326873240 | 22.75 | 22.66 |
+| 3326873240 | 22.75 | 22.68 |
 | 3460097090 | 27.51 | 27.51 |
 | 3470764447 | 24.30 | 24.75 |
 | 3749558337 | 22.29 | 22.30 |
 | 3448877775 | 25.53 | 25.52 |
-| 3483456356 | 27.79 | 27.95 |
+| 3483456356 | 27.79 | 27.96 |
 | 3689822347 | 20.30 | 20.30 |
 
-3326873240's −0.09 comes from WE's text being heavier: its strokes are bolder than
+3326873240's −0.07 comes from WE's text being heavier: its strokes are bolder than
 ab_glyph's, so a larger string costs a little more where they differ. Its sizes
 and positions now match. 3326873240 and 3470764447 also show WE text layers ours
 does not draw ("At night"/"深夜"/fps in the top right of 3470764447); not yet
