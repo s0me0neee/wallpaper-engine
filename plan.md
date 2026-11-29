@@ -25,7 +25,7 @@ scenes at this panel's size, at or above native WE on the same Iris Xe.
   comparison tools, every fix they found with its measured effect, where the
   library sits, and the ranked open list. Read it before touching fidelity.
   §4.33 is camera parallax, measured on native WE on Windows; §4.34 text size,
-  silent captures, and roll's direction.
+  silent captures, and roll's direction; §4.35 camera shake.
 - §14.7 — performance: the WE comparison on the same GPU, what each fix bought,
   and what is still open.
 - `CLAUDE.md` — commands, the debugging hooks (`SIMULATE_DUMP`, `_LAYERS`,
@@ -2012,10 +2012,10 @@ per-layer offsets (§4.25).
    Still open: the live cursor and its smoothing (`cameraparallaxdelay`), for
    `desktop`. Also open: whether 3233141951's ~1.2x is the same thing, since a
    frame of pushed-out layers can read as a zoom. Re-score it on Linux first.
-   Camera shake (§4.19) is unimplemented: ex8's WE frame moves −10..+24 px
-   vertically, 3689822347's −6..+21 over ~5 s (§4.33). `linux-wallpaperengine`
-   parses the settings and never applies them, so the curve has to be fitted
-   from captures.
+   Camera shake is done (§4.35), measured on native WE: two sine waves, and
+   3689822347 went from 20.3 to 27.3 dB. Re-score ex8 with it on Linux. ex8's
+   −10..+24 px vertical range was read against a reference that may not have
+   been at rest, and its zoom of 1.03 may change the gain.
 3. **Text size.** We fitted text to its box; WE uses `pointsize`. Clocks came out
    smaller (SandBlack, 3640882040). Measured on native WE (2026-11-28, a 4K
    lossless capture of 3326873240, so canvas px = capture px; world scale is the
@@ -2209,7 +2209,7 @@ still handed `[1, 1]`, unmeasured.
 |---|---:|---:|---|
 | 3483456356 | 18.5 | 25.9 | the girl's video timing |
 | 3448877775 | 17.7 | 25.5 | a swaying curtain's phase, audio bars, text size (item 3) |
-| 3689822347 | 13.3 | 20.1 | camera shake: the whole frame wanders ±8 px x, −6..+21 px y (1080p) over a ~5 s cycle |
+| 3689822347 | 13.3 | 20.1 | camera shake, done in §4.35 (27.3) |
 
 ### 4.34 Text from `pointsize`, audio in the reference, and roll's sign
 
@@ -2288,6 +2288,57 @@ ab_glyph's, so a larger string costs a little more where they differ. Its sizes
 and positions now match. 3326873240 and 3470764447 also show WE text layers ours
 does not draw ("At night"/"深夜"/fps in the top right of 3470764447); not yet
 looked into.
+
+### 4.35 Camera shake, measured on native WE
+
+`linux-wallpaperengine` parses the shake settings and never applies them, so
+this is fitted from captures alone. Eight scenes in this machine's 153-item
+library turn shake on, with amplitude 0.19–1.0, speed 0.6–1.26 and roughness
+0–1.
+
+**The rig.** 2992022633 is a still-camera scene that matches WE at 38.8 dB.
+Unpacked copies of it, with only `general.camerashake*` changed, were each
+recorded for 30 s, muted, alongside a copy without shake. Phase correlation of
+each frame against the shake-free clip at the same `g_Time` gives the whole
+frame's offset to sub-pixel. The shake-free clip against itself reads exactly 0.
+
+| amplitude | speed | roughness | ω across | ω up | A (1080p px) | fit rms |
+|---|---|---|---|---|---|---|
+| 0.5 | 0.6 | 0 | 0.3625 | 0.4800 | 5.41 / 5.47 | 0.42 / 0.26 |
+| 0.5 | 0.6 | 0 (repeat) | 0.3605 | 0.4800 | 5.43 / 5.46 | 0.31 / 0.24 |
+| 0.5 | 0.6 | 1 | 0.3610 | 0.4800 | 5.40 / 5.47 | 0.34 / 0.25 |
+| 1.0 | 0.6 | 0 | 0.3595 | 0.4800 | 10.72 / 10.72 | 0.26 / 0.21 |
+| 0.5 | 1.2 | 0 | 1.4395 | 1.9200 | 5.43 / 5.46 | 0.28 / 0.23 |
+| 1.0 | 1.0 | 0 (square canvas, 3460097090) | 1.0000 | 1.3330 | 10.71 / 10.69 | 0.23 / 0.21 |
+
+So the frame moves by `(−A·cos(speed²·t), −A·sin(4⁄3·speed²·t))` in y-up scene
+units, from WE's first frame. Each run is the same to half a pixel.
+
+- **Amplitude:** `A` is `camerashakeamplitude` × 1 % of the canvas height. The
+  16:9 and the square canvas agree on height; read against width they would
+  differ, 0.57 % against 0.99 %.
+- **Roughness:** 0 and 1 draw the same path.
+- **Edges:** what the camera uncovers is the scene's clear colour, a uniform
+  0.7 grey in 2992022633. WE does not zoom to hide it.
+
+**With parallax on**, each root layer shakes by `1 + amount × depth` times the
+camera. The parallax focus moves with the camera, so the push from §4.33 adds
+to the shake. On 3689822347 (amount 0.21) the main image (depth 1.21, 1.10)
+measured 1.23x and the pole (0.58, 0.54) 1.11x; the model predicts 1.25/1.23
+and 1.12/1.11. A copy with parallax off follows the plain law to within a
+pixel. The earlier "−6..+21 px over ~5 s" (§4.33) was a reference frame that
+was not at rest, not the shake.
+
+Implemented in `simulate` only, as `compose::Shake` plus `compose::camera_gains`:
+
+- **Image layers:** the rect moves in `placement`.
+- **Particle systems:** the emitter moves, so particles drawn straight onto the
+  frame move too.
+
+`export` stays at rest, like every other animated value. Against the muted
+clip, 3689822347 went from 20.30 to 27.26 dB, and "tiles moving only in WE"
+from 54 to 0. The residual offset of its main layer is now under 1 px, where
+before it was up to 7 px.
 
 ---
 

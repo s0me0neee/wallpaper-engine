@@ -475,6 +475,60 @@ impl Parallax {
     }
 }
 
+/// Camera shake: the camera wanders on two sine waves, and the frame moves the other way.
+///
+/// Measured on native WE (plan.md §4.35) with a still scene recorded under five shake settings against a
+/// copy without shake: the frame's offset is `-A·cos(speed²·t)` across and `-A·sin(4/3·speed²·t)` up, from
+/// WE's first frame, the same on every run to half a pixel. `A` is `camerashakeamplitude` × 1 % of the
+/// canvas height (a 16:9 and a square canvas agree on height, not width). Frequency goes with speed
+/// squared (0.6, 1.0 and 1.2 give 0.36, 1.00 and 1.44 rad/s across), and `camerashakeroughness` 0 and 1 draw
+/// the same path. What the camera uncovers at the edge is the clear colour.
+#[derive(Debug, Clone, Copy)]
+pub struct Shake {
+    amplitude: f32,
+    speed: f32,
+}
+
+impl Shake {
+    pub fn of(scene: &Scene) -> Option<Self> {
+        let general = &scene.general;
+        let ortho = general.orthographic?;
+        #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
+        let amplitude = general.camerashakeamplitude * 0.01 * ortho.height as f32;
+        (general.camerashake && amplitude != 0.0).then_some(Shake { amplitude, speed: general.camerashakespeed })
+    }
+
+    /// The camera's offset at `time`, in scene units, y up.
+    pub fn offset(self, time: f32) -> (f32, f32) {
+        let phase = self.speed * self.speed * time;
+        (self.amplitude * phase.cos(), self.amplitude * (phase * 4.0 / 3.0).sin())
+    }
+}
+
+/// How far each object moves with the camera, index-aligned with `scene.objects`: 1, or with parallax on
+/// `1 + amount · depth` of its root, since the parallax focus moves with the camera. 3689822347's main image
+/// (depth 1.21, 1.10; amount 0.21) shakes 1.23x as far as the camera, its pole (0.58, 0.54) 1.11x.
+pub fn camera_gains(scene: &Scene) -> Vec<(f32, f32)> {
+    let general = &scene.general;
+    let amount = if general.cameraparallax { general.cameraparallaxamount } else { 0.0 };
+    let index_of: HashMap<i64, usize> =
+        scene.objects.iter().enumerate().rev().map(|(index, object)| (object.id, index)).collect();
+    (0..scene.objects.len())
+        .map(|index| {
+            let mut root = index;
+            let mut seen = HashSet::from([index]);
+            while let Some(parent) = scene.objects[root].parent.and_then(|id| index_of.get(&id).copied()) {
+                if !seen.insert(parent) {
+                    break;
+                }
+                root = parent;
+            }
+            let depth = scene.objects[root].parallax_depth;
+            (1.0 + amount * depth.x, 1.0 + amount * depth.y)
+        })
+        .collect()
+}
+
 /// Resolve every object's parent chain, index-aligned with `scene.objects`.
 pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
     anchors_from(&scene.objects, Parallax::of(scene), |_, object| Node::of(object))
@@ -1507,6 +1561,46 @@ mod tests {
         // 100 + 2 * 50, and the scales compound.
         assert_eq!(anchors[1].origin.x, 200.0);
         assert_eq!(anchors[1].scale.x, 6.0);
+    }
+
+    #[test]
+    fn camera_shake_follows_the_measured_sine_waves() {
+        // 2992022633 with shake at amplitude 0.5, speed 0.6 (plan.md §4.35): 1 % of a 2160-unit canvas per unit
+        // of amplitude, starting at +A across and 0 up, at speed² rad/s across and 4/3 of that up.
+        let scene: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},
+                           "camerashake":true,"camerashakeamplitude":0.5,"camerashakespeed":0.6}}"#,
+        )
+        .unwrap();
+        let shake = Shake::of(&scene).unwrap();
+        let (x, y) = shake.offset(0.0);
+        assert!((x - 10.8).abs() < 1e-3 && y.abs() < 1e-6, "got {x}, {y}");
+        let quarter = std::f32::consts::FRAC_PI_2 / 0.36;
+        let (x, _) = shake.offset(quarter);
+        assert!(x.abs() < 1e-3, "a quarter period across crosses zero, got {x}");
+        let (_, y) = shake.offset(quarter * 0.75);
+        assert!((y - 10.8).abs() < 1e-3, "and up peaks 4/3 as fast, got {y}");
+
+        let still: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},"camerashakeamplitude":0.5}}"#,
+        )
+        .unwrap();
+        assert!(Shake::of(&still).is_none());
+    }
+
+    #[test]
+    fn a_layer_shakes_by_its_roots_parallax_depth() {
+        // 3689822347: amount 0.21, the main image at depth (1.21, 1.10) moves 1.25x/1.23x as far as the camera.
+        let scene: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},
+                           "cameraparallax":true,"cameraparallaxamount":0.21},
+                "objects":[{"id":1,"parallaxDepth":"1.21 1.10"},{"id":2,"parent":1,"parallaxDepth":"9 9"},{"id":3}]}"#,
+        )
+        .unwrap();
+        let gains = camera_gains(&scene);
+        assert!((gains[0].0 - 1.2541).abs() < 1e-4 && (gains[0].1 - 1.231).abs() < 1e-4, "got {:?}", gains[0]);
+        assert_eq!(gains[1], gains[0], "a child shakes with its root");
+        assert_eq!(gains[2], (1.0, 1.0));
     }
 
     #[test]

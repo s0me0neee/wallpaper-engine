@@ -451,6 +451,35 @@ struct LiveLayer {
     /// fading layer fades. `scene_example8`'s intro watermark is one.
     alpha_track: Option<model::Track>,
     alpha_static: f32,
+    /// The scene's camera shake as it moves this layer, when the scene shakes.
+    camera: Option<LayerShake>,
+}
+
+/// Camera shake for one layer: the shake, how much more than the camera this layer moves (its root's
+/// parallax depth, `compose::camera_gains`), and for a particle layer its emitter at rest, in its own
+/// placement's pixels: a particle field is moved by its emitter, since a system drawn straight onto the frame
+/// never reads its rect.
+#[derive(Clone, Copy)]
+struct LayerShake {
+    shake: compose::Shake,
+    gain: (f32, f32),
+    rest: Option<glam::Vec2>,
+}
+
+impl LayerShake {
+    fn of(shake: compose::Shake, gains: &[(f32, f32)], object_index: usize, kind: &LiveKind) -> Self {
+        let rest = match kind {
+            LiveKind::ParticleGpu { placement, .. } | LiveKind::Particle { placement, .. } => Some(placement.origin_px),
+            _ => None,
+        };
+        LayerShake { shake, gain: gains.get(object_index).copied().unwrap_or((1.0, 1.0)), rest }
+    }
+
+    /// How far the camera moves this layer's content at `time`, in output pixels at `px_per_unit` (y down).
+    fn shift(self, time: f32, px_per_unit: f32) -> (f32, f32) {
+        let (x, y) = self.shake.offset(time);
+        (-x * self.gain.0 * px_per_unit, y * self.gain.1 * px_per_unit)
+    }
 }
 
 /// The layer's alpha multiplier at `time`, relative to what is baked in.
@@ -460,10 +489,25 @@ fn track_alpha(layer: &LiveLayer, time: f32) -> f32 {
     (value / layer.alpha_static.max(1e-3)).clamp(0.0, 1.0)
 }
 
+/// Where a layer lands this frame: `scripted_placement`, moved with the shaking camera. A particle layer's
+/// field moves through its emitter instead (`refresh_one`), so its whole-canvas rect stays put.
+fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
+    let mut place = scripted_placement(layer, time, scripted, px_per_unit);
+    if let Some(camera) = layer.camera
+        && camera.rest.is_none()
+    {
+        let (x, y) = camera.shift(time, px_per_unit);
+        #[expect(clippy::cast_possible_truncation, reason = "a shake of a few dozen pixels")]
+        let (x, y) = (x.round() as i32, y.round() as i32);
+        place.rect = (place.rect.0 + x, place.rect.1 + y, place.rect.2, place.rect.3);
+    }
+    place
+}
+
 /// Where a layer lands this frame: as prepared, moved and scaled by however far its scripts have moved
 /// its anchor (parents included), rolled by the change in roll, and faded by its scripted alpha over the
 /// alpha baked into its pixels.
-fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
+fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
     let mut place = Placement { rect: layer.rect, roll: layer.roll, alpha: track_alpha(layer, time) };
     let Some(scripted) = scripted else { return place };
     let (Some(base), Some(now)) = (scripted.base.get(layer.object_index), scripted.now.get(layer.object_index)) else {
@@ -1071,6 +1115,8 @@ impl App<'_> {
         let static_scene = static_scene.as_ref().context("build_layers runs after the scene is prepared")?;
         let assets = static_scene.assets.as_deref();
         let mut layers = Vec::with_capacity(static_scene.items.len());
+        let shake = compose::Shake::of(scene);
+        let gains = shake.map(|_| compose::camera_gains(scene)).unwrap_or_default();
         let mut tweak_values = Vec::new();
 
         // Start from what the static pass could not settle, then drop every
@@ -1154,6 +1200,7 @@ impl App<'_> {
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &kind)?;
             let backdrop = blend_backdrop(gl, object, item, size, (static_scene.width, static_scene.height))?;
+            let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index, &kind));
             layers.push(LiveLayer {
                 kind,
                 name: model::label(object),
@@ -1177,6 +1224,7 @@ impl App<'_> {
                 roll: item_roll(item),
                 alpha_track: object.alphatrack.clone(),
                 alpha_static: object.alpha,
+                camera,
             });
         }
 
@@ -1351,8 +1399,9 @@ fn compile_bloom(
 }
 
 /// The scene camera's effect on the finished frame, plus the scratch target the
-/// resample needs. Zoom is the whole of it so far; shake and parallax belong
-/// here too and are not implemented (plan.md §4.19).
+/// resample needs: its zoom. Shake and parallax move layers by different amounts
+/// (each by its root's depth), so they are applied per layer instead: parallax in
+/// `compose::anchors_from`, shake in `placement` (`LayerShake`).
 struct Camera {
     zoom: f32,
     scratch: pass::Target,
@@ -1908,6 +1957,16 @@ fn refresh_layers(
     Ok(shapes)
 }
 
+/// Move a particle system's emitter, and with it every particle, by the shaking camera at `time`.
+fn shake_emitter(placement: &mut particle::Placement, camera: Option<LayerShake>, time: f32) {
+    if let Some(camera) = camera
+        && let Some(rest) = camera.rest
+    {
+        let (x, y) = camera.shift(time, placement.px_per_unit);
+        placement.origin_px = rest + glam::Vec2::new(x, y);
+    }
+}
+
 /// One layer's per-frame CPU work: what it needs uploaded or drawn this frame, if anything.
 fn refresh_one(
     layer: &mut LiveLayer,
@@ -1951,6 +2010,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
+            shake_emitter(placement, layer.camera, time);
             let list = particle::build_draw_list(presets, table, preset_path, placement, time, Some(cache))
                 .with_context(|| format!("simulating {preset_path}"))?;
             Ok(Some(Refreshed::Shapes(list)))
@@ -1959,6 +2019,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
+            shake_emitter(placement, layer.camera, time);
             let image = particle::render_system_from(presets, preset_path, placement, time, tints)
                 .with_context(|| format!("simulating {preset_path}"))?
                 .image;

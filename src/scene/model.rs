@@ -457,6 +457,18 @@ pub struct General {
     /// How far the cursor drags the focus point off the canvas centre; negative drags it the other way.
     #[serde(default)]
     pub cameraparallaxmouseinfluence: f32,
+    /// Camera shake (`compose::Shake`): on in 8 of a 153-item library, and in ex8.
+    #[serde(default)]
+    pub camerashake: bool,
+    /// The shake's reach, in hundredths of the canvas height.
+    #[serde(default)]
+    pub camerashakeamplitude: f32,
+    /// Its frequency goes with the square of this.
+    #[serde(default)]
+    pub camerashakespeed: f32,
+    /// Changes nothing measurable between 0 and 1 (plan.md §4.35); parsed so that is on record.
+    #[serde(default)]
+    pub camerashakeroughness: f32,
 }
 
 /// `downsample_quarter_bloom.frag`'s own annotation defaults.
