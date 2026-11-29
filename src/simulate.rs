@@ -594,7 +594,7 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
     scripted.clock = time;
     let layers = &scripted.layers;
     let vector = |v: [f32; 3]| model::Vec3 { x: v[0], y: v[1], z: v[2] };
-    scripted.now = compose::anchors_from(&scene.objects, |index, object| {
+    scripted.now = compose::anchors_from(&scene.objects, compose::Parallax::of(scene), |index, object| {
         let mut node = match layers.get(index) {
             Some(state) => compose::Node {
                 origin: vector(state.origin),

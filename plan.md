@@ -24,6 +24,7 @@ scenes at this panel's size, at or above native WE on the same Iris Xe.
 - §4.32 — the Proton reference captures: how to run WE and record it, the
   comparison tools, every fix they found with its measured effect, where the
   library sits, and the ranked open list. Read it before touching fidelity.
+  §4.33 is camera parallax, measured on native WE on Windows.
 - §14.7 — performance: the WE comparison on the same GPU, what each fix bought,
   and what is still open.
 - `CLAUDE.md` — commands, the debugging hooks (`SIMULATE_DUMP`, `_LAYERS`,
@@ -1396,6 +1397,10 @@ re-examine. It renders through Wallpaper Engine's own installed shaders, so it
 settles what the *host* does and deliberately says nothing about what the
 shaders do.
 
+(§4.33, on native WE: the model below is wrong at rest. WE pushes each root layer away from a focus
+point, `amount * depth * (origin - focus)`, so an off-centre layer moves even with the cursor centred —
+which is what §4.25's ex3 offsets are. The conclusion about §4.22's *global* shift still stands.)
+
 **It rules parallax out as §4.22's registration cause.** The model is scene-wide
 displacement, per-layer application:
 
@@ -1530,7 +1535,8 @@ Which leaves a per-layer displacement with no attribute to hang it on. The
 cheapest thing that would settle it is a second capture of the same scene with
 the cursor parked somewhere known — it separates anything mouse-driven from
 anything static in one shot — and that needs the Windows machine, so this is
-**parked, not solved**. It is worth ~3 dB on ex3 and nothing elsewhere: no other
+**parked, not solved** — solved in §4.33: it is camera parallax at rest, which displaces a root layer by
+`amount * depth * (origin - centre)`, and predicts these two layers at +27 and −26.5. It is worth ~3 dB on ex3 and nothing elsewhere: no other
 scene in the corpus has a layer carrying both a non-unit `scale` and a
 `cropoffset`, which is the pair ex3's anomaly lives on.
 
@@ -1998,13 +2004,15 @@ per-layer offsets (§4.25).
 
 1. **Performance** — §14.7, done as of 2026-10-01: 82 of 86 at 60 fps at
    2560x1600, ahead of WE on the same GPU; ex8 and three others are GPU-bound.
-2. **Camera parallax / overscan.** With `cameraparallax` on, WE draws 3233141951
-   ~1.2x larger than we do; probably an overscan zoom so parallax never shows an
-   edge, and probably the same thing as ex3's static per-layer offsets (§4.25).
-   Camera parallax itself is unimplemented (comparisons hold because the capture
-   parks the cursor at centre). Camera shake (§4.19) is unimplemented too: ex8's
-   WE frame moves −10..+24 px vertically; `linux-wallpaperengine` parses the
-   settings and never applies them, so the curve has to be fitted from captures.
+2. **Camera parallax / overscan.** Parallax at rest is done (§4.33): it was ex3's
+   static per-layer offsets, and +7 dB on the three Windows parallax scenes.
+   Still open: the live cursor and its smoothing (`cameraparallaxdelay`), for
+   `desktop`. Also open: whether 3233141951's ~1.2x is the same thing, since a
+   frame of pushed-out layers can read as a zoom. Re-score it on Linux first.
+   Camera shake (§4.19) is unimplemented: ex8's WE frame moves −10..+24 px
+   vertically, 3689822347's −6..+21 over ~5 s (§4.33). `linux-wallpaperengine`
+   parses the settings and never applies them, so the curve has to be fitted
+   from captures.
 3. **Text size.** We fit text to its box; WE uses `pointsize`. Clocks come out
    smaller (SandBlack, 3640882040). Measured on native WE (2026-11-28, a 4K
    lossless capture of 3326873240, so canvas px = capture px; world scale is the
@@ -2051,8 +2059,8 @@ per-layer offsets (§4.25).
    scene lights (3 scenes, 3047405322); ex3's two building layers (§4.25).
 8. **Captures that crash WE** under Wine (8 scenes, listed above) have no
    reference; 3749558337's `audio_yuan` shader does not compile (WE crashes on it
-   too). Native WE on Windows plays all five without `cameraparallax`, and they
-   are now captured (below); the three with it are not yet.
+   too). Native WE on Windows plays all eight; all are captured and scored
+   (below, and §4.33 for the three with `cameraparallax`).
 
 **Native WE on Windows** (2026-11-28, WE 2.8.42). `tools/we_capture_win.py` is
 `we_capture.py`'s counterpart: WE's `-playInWindow` pop-out, recorded alone
@@ -2118,6 +2126,76 @@ our videos always play).
 - Any `simulate` dump opens a window; hide it with a Hyprland windowrule on the
   scene's title (`workspace special:wecompare silent`) and `hyprctl reload`
   afterwards, as `we_compare.py` does.
+
+### 4.33 Camera parallax, measured on native WE
+
+The three `cameraparallax` scenes that crash WE under Wine (3448877775,
+3483456356, 3689822347) captured on Windows on 2026-11-29 with the cursor held
+at the pop-out's centre (`we_capture_win.py` now parks it there for parallax
+scenes and puts it back afterwards). They scored 17.7, 18.5 and 13.3 dB: no
+global zoom (a scale-about-centre fit peaks at 0.997–1.002), but whole layers
+displaced by up to 150 px, each by a constant.
+
+**What settled it**: three more 5 s captures of 3483456356, with the cursor
+parked at (0.1, 0.1) and at (0.9, 0.9) of the window, and with parallax turned
+off (a copy of the wallpaper with its `bbrmouseparallax` setting defaulted to
+false). Shift fields between them (`papers/_we_captures/cursor_*`,
+`noparallax/`):
+
+- **Parallax off, WE matches our placement.** Every region is within 1–2 px,
+  except the girl, a video layer, whose frame timing makes its shift noise.
+- **Parallax on with the cursor centred moves layers anyway.** The offset is
+  already there on WE's first frame and stays constant, so it is static, not
+  smoothing settling.
+- **Moving the cursor moves each layer** along the cursor's direction, in
+  pixels (x and y in the ratio 1920:1080).
+
+One formula, with no fitted constant, reproduces all of it to the pixel:
+
+```
+focus  = centre + cameraparallaxmouseinfluence * (cursor - centre)    // canvas units
+origin = origin + cameraparallaxamount * parallaxDepth * (origin - focus)   // per axis, root objects only
+```
+
+| layer (3483456356, amount 0.15) | depth | predicted (1080p px) | WE, centred cursor |
+|---|---:|---|---|
+| 后花丛1 | −0.57 | −35.7, +18.3 | −35, +18 |
+| 后花丛2 | −0.41 | −43.2, +23.2 | −43, +23 |
+| 底部花 | −0.55 | −1.3, −33.0 | −1, −33 |
+| 前花丛2 | 0.30 | −29.3, −11.0 | −30, −11 |
+| 前花丛 (child of 169) | 0.52 | −66.0, −2.9 (root 169's origin) | −64, −6 |
+
+The cursor term matches as well. At (0.1, 0.1) with influence 0.3 it predicts
+前花丛 +18, +10 and 底部花 −19, −11, and WE measures exactly those.
+
+**Only roots move.** A child rides along with its root's offset, and its own
+depth is ignored:
+
+- 前花丛 predicted from its *own* world origin would sit 47 px off, not 66.
+- The vinyl widget's layers carry depth (0, 0.5) under a depth-0 root. The
+  own-depth reading would move them 28 px; WE leaves them still.
+
+So the focus is not the cursor. WE pushes layers away from the focus point,
+scaled by depth. At rest, an off-centre layer is displaced anyway. §4.24's
+`linux-wallpaperengine` formula, `(parallaxDepth + amount) * displacement`, is
+zero at rest and is wrong about that. This is also what §4.25 parked on ex3:
+amount 0.1, depth −0.35 predicts its two building layers at +27 and −26.5 px
+relative to the background, against the measured +25 and −28. That is "a
+per-layer displacement with no attribute to hang it on": the attribute is
+`origin` itself.
+
+Implemented as `compose::Parallax`, with the focus at the centre, the rest
+state, on every resolution of the parent chain (`export` and `simulate` alike).
+The live cursor is not wired: `simulate`'s window is the §14 daemon's business,
+and WE also smooths toward the cursor (`cameraparallaxdelay`). An object with no
+`parallaxDepth` is taken as depth 0. Nothing here contradicts that; scripts are
+still handed `[1, 1]`, unmeasured.
+
+| scene | before | after | what is left |
+|---|---:|---:|---|
+| 3483456356 | 18.5 | 25.9 | the girl's video timing |
+| 3448877775 | 17.7 | 25.5 | a swaying curtain's phase, audio bars, text size (item 3) |
+| 3689822347 | 13.3 | 20.1 | camera shake: the whole frame wanders ±8 px x, −6..+21 px y (1080p) over a ~5 s cycle |
 
 ---
 

@@ -407,6 +407,7 @@ pub struct Camera {
 }
 
 #[derive(Debug, Default, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "scene.json's own switches, one field each")]
 pub struct General {
     /// The canvas. Present on every wallpaper-shaped scene; absent means the
     /// scene uses a perspective camera, which we cannot flatten.
@@ -447,6 +448,15 @@ pub struct General {
     pub bloomhdrscatter: f32,
     #[serde(default = "bloom_hdr_iterations")]
     pub bloomhdriterations: u32,
+    /// Camera parallax: root layers pushed away from a focus point by their `parallaxDepth`
+    /// (`compose::Parallax`, plan.md §4.33). On in 3 of the 8 scenes WE crashes on under Wine, ex3 and ex8.
+    #[serde(default)]
+    pub cameraparallax: bool,
+    #[serde(default)]
+    pub cameraparallaxamount: f32,
+    /// How far the cursor drags the focus point off the canvas centre; negative drags it the other way.
+    #[serde(default)]
+    pub cameraparallaxmouseinfluence: f32,
 }
 
 /// `downsample_quarter_bloom.frag`'s own annotation defaults.
@@ -547,6 +557,10 @@ pub struct Object {
     pub scale: Vec3,
     #[serde(default)]
     pub angles: Vec3,
+    /// Per-axis weight of camera parallax (`compose::Parallax`). Only a root object's is read: WE leaves
+    /// 3483456356's vinyl widget, whose layers carry (0, 0.5) under a depth-0 root, where it is.
+    #[serde(default, rename = "parallaxDepth")]
+    pub parallax_depth: Vec3,
 
     #[serde(default = "one")]
     pub alpha: f32,

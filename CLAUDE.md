@@ -259,6 +259,9 @@ evidence.
 - **An RG88 particle sprite is grey + alpha**, unlike an RG88 flow map read by a shader (`sprite.rs`).
 - **Package JSON may carry trailing commas** (WE's own `fluidsimulation/effect.json` does): asset JSON
   goes through `crate::json::from_slice`, not `serde_json`.
+- **Camera parallax is not at rest with the cursor centred.** WE pushes each *root* layer away from the
+  focus point by `amount * parallaxDepth * (origin - focus)`; children follow their root and their own
+  depth is ignored (plan.md §4.33, `compose::Parallax`).
 - **A user-bound value comes from `project.json`** (`general.properties`), coerced to the shape of the
   published value; a hidden parent hides its children; a particle's object scale stretches its
   sprites per axis.

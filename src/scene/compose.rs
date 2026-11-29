@@ -441,9 +441,41 @@ impl Node {
     }
 }
 
+/// Camera parallax: each root object pushed away from a focus point in proportion to its distance from it.
+///
+/// `origin += amount * parallaxDepth * (origin - focus)`, per axis, where the focus is the canvas centre
+/// dragged toward the cursor by `cameraparallaxmouseinfluence`. Measured on native WE (plan.md §4.33):
+/// 3483456356 captured with parallax on and then off moves five root layers by exactly this, to the pixel,
+/// and parking the cursor in two corners moves them by the cursor term. So it is *not* at rest when the cursor
+/// is centred — that is where ex3's unexplained per-layer offsets (§4.25) came from. Only roots move;
+/// children follow their root, and their own depth is ignored.
+///
+/// `simulate` has no cursor here yet, so the focus is the centre: what WE draws with the cursor parked there.
+#[derive(Debug, Clone, Copy)]
+pub struct Parallax {
+    amount: f32,
+    focus: (f32, f32),
+}
+
+impl Parallax {
+    pub fn of(scene: &Scene) -> Option<Self> {
+        let general = &scene.general;
+        let ortho = general.orthographic?;
+        #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
+        let centre = (ortho.width as f32 / 2.0, ortho.height as f32 / 2.0);
+        (general.cameraparallax && general.cameraparallaxamount != 0.0)
+            .then_some(Parallax { amount: general.cameraparallaxamount, focus: centre })
+    }
+
+    fn push(self, node: &mut Node, depth: Vec3) {
+        node.origin.x += self.amount * depth.x * (node.origin.x - self.focus.0);
+        node.origin.y += self.amount * depth.y * (node.origin.y - self.focus.1);
+    }
+}
+
 /// Resolve every object's parent chain, index-aligned with `scene.objects`.
 pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
-    anchors_from(&scene.objects, |_, object| Node::of(object))
+    anchors_from(&scene.objects, Parallax::of(scene), |_, object| Node::of(object))
 }
 
 /// As `resolve_anchors`, over whatever `node` says each object's own fields are — the scene's, or the ones
@@ -451,7 +483,7 @@ pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
 ///
 /// Indices rather than ids because `id` is `#[serde(default)]` and a scene that
 /// omits it would collide every such object onto id 0.
-pub fn anchors_from(objects: &[Object], node: impl Fn(usize, &Object) -> Node) -> Vec<Anchor> {
+pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Anchor> {
     let mut index_of: HashMap<i64, usize> = HashMap::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
         index_of.entry(object.id).or_insert(index);
@@ -464,6 +496,7 @@ pub fn anchors_from(objects: &[Object], node: impl Fn(usize, &Object) -> Node) -
         let mut chain = vec![node(index, object)];
         let mut seen = HashSet::from([index]);
         let mut cursor = object.parent;
+        let mut root = object;
         while let Some(parent_index) = cursor.and_then(|id| index_of.get(&id).copied()) {
             if !seen.insert(parent_index) {
                 break;
@@ -471,6 +504,10 @@ pub fn anchors_from(objects: &[Object], node: impl Fn(usize, &Object) -> Node) -
             let parent = &objects[parent_index];
             chain.push(node(parent_index, parent));
             cursor = parent.parent;
+            root = parent;
+        }
+        if let (Some(parallax), Some(top)) = (parallax, chain.last_mut()) {
+            parallax.push(top, root.parallax_depth);
         }
 
         let mut anchor = Anchor::default();
@@ -1460,6 +1497,32 @@ mod tests {
         // 100 + 2 * 50, and the scales compound.
         assert_eq!(anchors[1].origin.x, 200.0);
         assert_eq!(anchors[1].scale.x, 6.0);
+    }
+
+    #[test]
+    fn camera_parallax_pushes_roots_from_the_centre_and_children_follow() {
+        // 3483456356's front flowers (plan.md §4.33): a root at depth 0.52 under amount 0.15, and a child of
+        // the same depth that WE moves with its root and no further. A depth-0 root stays put.
+        let scene: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},
+                           "cameraparallax":true,"cameraparallaxamount":0.15},
+                "objects":[{"id":169,"origin":"217.0 1156.0 0.0","parallaxDepth":"0.52 0.52"},
+                           {"id":170,"parent":169,"origin":"491.0 32.0 0.0","parallaxDepth":"0.52 0.52"},
+                           {"id":272,"origin":"3284.0 520.0 0.0"}]}"#,
+        )
+        .unwrap();
+        let anchors = resolve_anchors(&scene);
+        let shift = 0.15 * 0.52 * (217.0 - 1920.0);
+        assert!((anchors[0].origin.x - (217.0 + shift)).abs() < 1e-3, "got {}", anchors[0].origin.x);
+        assert!((anchors[1].origin.x - (217.0 + shift + 491.0)).abs() < 1e-3, "got {}", anchors[1].origin.x);
+        assert!((anchors[2].origin.x - 3284.0).abs() < 1e-3);
+
+        let off: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},"cameraparallaxamount":0.15},
+                "objects":[{"id":1,"origin":"217.0 1156.0 0.0","parallaxDepth":"0.52 0.52"}]}"#,
+        )
+        .unwrap();
+        assert!((resolve_anchors(&off)[0].origin.x - 217.0).abs() < 1e-6, "parallax off moves nothing");
     }
 
     #[test]
