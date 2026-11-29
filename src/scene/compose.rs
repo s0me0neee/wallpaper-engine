@@ -132,6 +132,8 @@ pub struct StaticImage<'a> {
     /// their texel scale. `simulate` runs the chain over these and stretches the result into the layer's
     /// rect, as WE does, rather than over `image` (ex8's 3x clouds: 4x the pixels through two blur passes).
     pub effect: Option<(RgbaImage, (f32, f32))>,
+    /// A text layer's box, which `simulate` redraws a scripted string into.
+    pub text: Option<text::Frame>,
 }
 
 /// The size WE runs a layer's effects at, and the texel scale left at that size, when it is well under the
@@ -616,14 +618,27 @@ fn static_composition<'a>(
         video: None,
         roll: anchor.roll,
         effect: None,
+        text: None,
     })
 }
 
+/// Where a text layer's box lands: the object's own `size · scale` about its origin. The box only aligns
+/// the text; the glyphs follow `pointsize`, scaled like the rest of the layer (`text::draw`).
+fn text_frame(canvas: &Canvas, object: &Object, anchor: &Anchor) -> text::Frame {
+    let size = object.size.unwrap_or_default();
+    let (extent_x, extent_y) = ((size.x * anchor.scale.x).abs(), (size.y * anchor.scale.y).abs());
+    let (left, top) = to_pixels(canvas, anchor.origin.x - extent_x / 2.0, anchor.origin.y + extent_y / 2.0);
+    text::Frame {
+        left,
+        top,
+        width: extent_x * canvas.scale,
+        height: extent_y * canvas.scale,
+        unit: ((anchor.scale.x * canvas.scale).abs(), (anchor.scale.y * canvas.scale).abs()),
+        flip: (anchor.scale.x < 0.0, anchor.scale.y < 0.0),
+    }
+}
+
 /// A text layer, rendered to a raster the ordinary image path can carry.
-///
-/// The box is the object's own `size · scale`, and the glyphs are drawn at
-/// `pointsize` scaled the same way — a text layer scales like every other
-/// layer, so its type size has to travel with it.
 fn static_text<'a>(
     archive: &mut Archive,
     assets: Option<&Path>,
@@ -631,25 +646,14 @@ fn static_text<'a>(
     object: &'a Object,
     anchor: &Anchor,
 ) -> Result<StaticImage<'a>, String> {
-    let size = object.size.ok_or_else(|| "text layer has no size".to_string())?;
-    let (extent_x, extent_y) = ((size.x * anchor.scale.x).abs(), (size.y * anchor.scale.y).abs());
-    if extent_x <= 0.0 || extent_y <= 0.0 {
-        return Err("text layer has an empty box".into());
-    }
-
-    let (rect_left, rect_top) = to_pixels(
-        canvas,
-        anchor.origin.x - extent_x / 2.0,
-        anchor.origin.y + extent_y / 2.0,
-    );
-    let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
-    let mut rendered = text::render(archive, assets, object, (width, height))?;
-    mirror(&mut rendered.image, anchor);
+    let frame = text_frame(canvas, object, anchor);
+    let drawn = text::render(archive, assets, object, &frame)?;
     Ok(StaticImage {
         object,
-        image: rendered.image,
-        left: round_to_i64(rect_left),
-        top: round_to_i64(rect_top),
+        image: drawn.image,
+        left: drawn.left,
+        top: drawn.top,
+        text: Some(frame),
         blend: Blend::Over,
         warp_error: None,
         composition: false,
@@ -723,6 +727,7 @@ fn static_solid<'a>(
         video: None,
         roll: anchor.roll,
         effect,
+        text: None,
     })
 }
 
@@ -930,6 +935,7 @@ fn static_image_or_puppet<'a>(
         video,
         roll: anchor.roll,
         effect,
+        text: None,
     })))
 }
 

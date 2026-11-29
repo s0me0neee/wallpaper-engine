@@ -546,6 +546,11 @@ pub struct Object {
     pub pointsize: f32,
     #[serde(default)]
     pub horizontalalign: Option<String>,
+    #[serde(default)]
+    pub verticalalign: Option<String>,
+    /// A text layer's inset from each side of its box, in its own units; a bare number in the corpus.
+    #[serde(default)]
+    pub padding: Option<Vec3>,
 
     /// Centre of the object in scene units.
     #[serde(default)]

@@ -743,7 +743,9 @@ dominate the implementation:
 Glyph size is **fitted to the box**, not taken from `pointsize`. The two do not
 agree: `scene_example8`'s clock box is exactly two 32pt lines tall while its
 watermark box is eight times that, and WE draws the watermark filling it. Fitting
-reproduces both without a magic constant.
+reproduces both without a magic constant. *(Superseded 2026-11-29 by §4.32 open
+item 3: a native 4K capture showed WE sizes glyphs from `pointsize`, and the
+watermark's box is simply two such lines plus padding.)*
 
 **Alpha keyframe tracks**, because text needs them: `scene_example8`'s intro
 watermark fades 1 → 0 over its first seven seconds, and frozen at its published
@@ -2013,7 +2015,7 @@ per-layer offsets (§4.25).
    vertically, 3689822347's −6..+21 over ~5 s (§4.33). `linux-wallpaperengine`
    parses the settings and never applies them, so the curve has to be fitted
    from captures.
-3. **Text size.** We fit text to its box; WE uses `pointsize`. Clocks come out
+3. **Text size.** We fitted text to its box; WE uses `pointsize`. Clocks came out
    smaller (SandBlack, 3640882040). Measured on native WE (2026-11-28, a 4K
    lossless capture of 3326873240, so canvas px = capture px; world scale is the
    product of `scale` up the parent chain):
@@ -2031,15 +2033,23 @@ per-layer offsets (§4.25).
    them: the weekday draws 3.5x wider than its 353x287 box, and the wallpaper's
    own "time/date/week display size" sliders are bound to `pointsize` only.
    The fitted version shrinks that weekday into its stale box, where it is
-   invisible. Planned model (half-written, on branch `wip/text-pointsize`):
-   `PxScale` = 3.9 × pt × world scale × canvas scale; each line aligned in the
-   box less `padding` by `horizontalalign`, the block by `verticalalign`; the
-   raster is the union of box and text, so its rect moves when the string
-   changes (`simulate`'s `Refreshed::Image` already carries a rect, and the
-   texture ring reallocates on a size change). Then sweep the constant 3.7–4.0
-   on text-region PSNR over 3326873240, 3470764447 and 2992022633's clock.
-   Re-check ex8 after: §4.15 chose fitting because its watermark fills a box
-   eight times its clock's, which this model must still reproduce.
+   invisible.
+
+   **Done (2026-11-29)** as planned: `PxScale` = 3.9 × pt × world scale ×
+   canvas scale per axis; each line aligned in the box less `padding` by
+   `horizontalalign`, the block by `verticalalign`; the raster is the union of
+   box and ink, so `simulate` moves the rect when a script's string changes, and
+   a mirrored layer mirrors about the box's centre. ex8 holds: its watermark draws
+   within a few pixels of the fitted one. The corpus's untouched boxes explain
+   why: every one is `lines × ~155 + 2 × padding` units at 32 pt (ex8's watermark
+   376 = 2 × 156 + 64, ex6's clock 219 = 155 + 64, its VHS date 576 = 2 × 160 +
+   256), i.e. WE sized each box to its text when the layer was made, so fitting
+   and `pointsize` agree until the author changes one of them. Where they did not
+   agree in the corpus, fitting was the wrong one: ex6's VHS date filled its
+   128-unit padding and ran off the sign's left edge; it now sits inside it.
+   Still to do, on the machine with the captures: sweep the constant 3.7–4.0 on
+   text-region PSNR over 3326873240, 3470764447 and 2992022633's clock, and
+   re-score SandBlack and 3640882040.
 4. **Puppet effects run in texture space, before the warp.** A puppet with
    effects has its chain run over our CPU-warped, padded image, so masks miss
    (ex2's irises lose the purple `shine`/`godrays`). Dropping the pad fixed the

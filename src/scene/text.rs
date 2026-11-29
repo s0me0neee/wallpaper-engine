@@ -47,10 +47,37 @@ pub fn parse_align(name: &str) -> Align {
     }
 }
 
-/// A rendered text layer: the raster and the note for anything skipped.
-pub struct Rendered {
-    pub image: RgbaImage,
+/// Vertical placement of the block of lines within the layer's box.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VAlign {
+    Top,
+    Center,
+    Bottom,
 }
+
+pub fn parse_valign(name: &str) -> VAlign {
+    match name {
+        "top" => VAlign::Top,
+        "bottom" => VAlign::Bottom,
+        _ => VAlign::Center,
+    }
+}
+
+/// A text layer drawn: the raster, and its top-left in canvas pixels. The raster covers the layer's box and
+/// any text running past it, since WE does not clip a string to the box.
+pub struct Drawn {
+    pub image: RgbaImage,
+    pub left: i64,
+    pub top: i64,
+}
+
+/// Line height (ascent − descent) per point, in the layer's own units.
+///
+/// WE sizes glyphs from `pointsize`, not from the box (measured in 4K captures of 3326873240, §4.32): the
+/// weekday there draws 3.5x wider than its box, and three of the wallpaper's own sliders change only
+/// `pointsize`. Per point, the line heights measured 3.75 (clock, `spincycle_3d`), 3.89 (date, Quicksand)
+/// and 4.03 (weekday, Alcubierre); an em per point spread from 3.3 to 4.0 over the same three.
+const LINE_PER_POINT: f32 = 3.9;
 
 /// Whether `value` is the editor's placeholder rather than real content.
 ///
@@ -59,37 +86,6 @@ pub struct Rendered {
 fn is_placeholder(text: &str) -> bool {
     let trimmed = text.trim();
     trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>'))
-}
-
-/// Glyph size that makes the text fill its box.
-///
-/// `pointsize` alone does not determine it. Wallpaper Engine fits the box to
-/// the text when the layer is made and the author then resizes the box, so the
-/// two drift apart: `scene_example8`'s clock box is exactly two 32pt lines
-/// tall, while its watermark box is eight times that and WE draws the
-/// watermark filling it. Fitting reproduces both without a magic constant —
-/// `pointsize` still sets the *relative* size of lines within the block, since
-/// every line shares it.
-///
-/// Height drives the fit; width only ever shrinks it further, so a long line
-/// stays inside the box instead of running out of it.
-fn fitted_size<F: Font>(font: &F, text: &str, (width, height): (f32, f32)) -> f32 {
-    const PROBE: f32 = 100.0;
-    let scaled = font.as_scaled(PxScale::from(PROBE));
-    let lines = text.split('\n').count().max(1);
-    #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
-    let line_count = lines as f32;
-
-    let block = (scaled.height() + scaled.line_gap()) * line_count;
-    let by_height = if block > 0.0 { height / block * PROBE } else { PROBE };
-
-    let widest = text
-        .split('\n')
-        .map(|line| line_advance(&scaled, line))
-        .fold(0.0_f32, f32::max);
-    let by_width = if widest > 0.0 { width / widest * PROBE } else { by_height };
-
-    by_height.min(by_width).max(1.0)
 }
 
 /// What this layer's own script says the text is right now, if it has one and
@@ -105,15 +101,22 @@ fn live_text(object: &Object, stored: &str) -> Option<String> {
     script::run_text(script, object.text_script_properties.as_ref(), stored).ok()
 }
 
-/// Render one text object into an image of `(width, height)` pixels.
+/// Where a text layer's box lands on the canvas, in canvas pixels, and how many canvas pixels one of the
+/// layer's own units covers per axis. `flip` mirrors the layer about the box's centre (a negative scale).
+#[derive(Debug, Clone, Copy)]
+pub struct Frame {
+    pub left: f32,
+    pub top: f32,
+    pub width: f32,
+    pub height: f32,
+    pub unit: (f32, f32),
+    pub flip: (bool, bool),
+}
+
+/// Render one text object at `frame`.
 ///
 /// Returns `Err` with a reason the caller can surface as an omission.
-pub fn render(
-    archive: &mut Archive,
-    assets: Option<&Path>,
-    object: &Object,
-    size: (u32, u32),
-) -> Result<Rendered, String> {
+pub fn render(archive: &mut Archive, assets: Option<&Path>, object: &Object, frame: &Frame) -> Result<Drawn, String> {
     let stored = object.text.as_deref().unwrap_or_default();
     let live = live_text(object, stored);
     let text = live.as_deref().unwrap_or(stored);
@@ -123,7 +126,7 @@ pub fn render(
             None => "text is a script we could not run, and its stored value is a placeholder".into(),
         });
     }
-    Ok(Rendered { image: draw(&style(archive, assets, object)?, text, size) })
+    Ok(draw(&style(archive, assets, object)?, text, frame))
 }
 
 /// What drawing a text object's string needs besides the string: resolved once, so a layer whose
@@ -132,6 +135,10 @@ pub struct Style {
     font: FontVec,
     color: Rgba<u8>,
     align: Align,
+    valign: VAlign,
+    pointsize: f32,
+    /// Inset from the box per side, in the layer's own units.
+    padding: (f32, f32),
 }
 
 pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> Result<Style, String> {
@@ -139,7 +146,9 @@ pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> R
     let font = load_font(archive, assets, font_name)
         .ok_or_else(|| format!("font {font_name:?} is not in the package and no system font matched"))?;
     let align = parse_align(object.horizontalalign.as_deref().unwrap_or("center"));
-    Ok(Style { font, color: tint(object), align })
+    let valign = parse_valign(object.verticalalign.as_deref().unwrap_or("center"));
+    let padding = object.padding.map_or((0.0, 0.0), |padding| (padding.x.max(0.0), padding.y.max(0.0)));
+    Ok(Style { font, color: tint(object), align, valign, pointsize: object.pointsize, padding })
 }
 
 /// Whether `text` is something to draw rather than an editor placeholder.
@@ -147,27 +156,94 @@ pub fn drawable(text: &str) -> bool {
     !is_placeholder(text)
 }
 
-/// `text` fitted into a `(width, height)` box in `style`.
-pub fn draw(style: &Style, text: &str, (width, height): (u32, u32)) -> RgbaImage {
-    #[expect(clippy::cast_precision_loss, reason = "layer dimensions, nowhere near 2^24")]
-    let (box_width, box_height) = (width as f32, height as f32);
-    let scale = PxScale::from(fitted_size(&style.font, text, (box_width, box_height)));
+/// `text` at `style`'s point size, aligned in `frame`'s box less its padding, on a raster covering both the
+/// box and wherever the glyphs run past it.
+pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
+    let per_line = LINE_PER_POINT * style.pointsize.max(0.0);
+    let scale = PxScale { x: (per_line * frame.unit.0).max(1.0), y: (per_line * frame.unit.1).max(1.0) };
     let scaled = style.font.as_scaled(scale);
     let line_height = scaled.height() + scaled.line_gap();
 
-    let mut image = RgbaImage::new(width.max(1), height.max(1));
-    let mut baseline = scaled.ascent();
-    for line in text.split('\n') {
-        let advance = line_advance(&scaled, line);
-        let start = match style.align {
-            Align::Left => 0.0,
-            Align::Center => (box_width - advance) / 2.0,
-            Align::Right => box_width - advance,
+    let (inset_x, inset_y) = (style.padding.0 * frame.unit.0, style.padding.1 * frame.unit.1);
+    let inner_left = frame.left + inset_x.min(frame.width / 2.0);
+    let inner_top = frame.top + inset_y.min(frame.height / 2.0);
+    let inner_width = (frame.width - 2.0 * inset_x).max(0.0);
+    let inner_height = (frame.height - 2.0 * inset_y).max(0.0);
+
+    let lines: Vec<&str> = text.split('\n').collect();
+    #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
+    let block = scaled.height() + line_height * lines.len().saturating_sub(1) as f32;
+    let block_top = inner_top
+        + match style.valign {
+            VAlign::Top => 0.0,
+            VAlign::Center => (inner_height - block) / 2.0,
+            VAlign::Bottom => inner_height - block,
         };
-        draw_line(&mut image, &scaled, line, start, baseline, style.color);
-        baseline += line_height;
+
+    // Every glyph placed in canvas pixels, and the union of the box and their ink.
+    let mut glyphs = Vec::new();
+    let (mut min_x, mut min_y) = (frame.left, frame.top);
+    let (mut max_x, mut max_y) = (frame.left + frame.width, frame.top + frame.height);
+    for (index, line) in lines.iter().enumerate() {
+        let advance = line_advance(&scaled, line);
+        let mut pen = inner_left
+            + match style.align {
+                Align::Left => 0.0,
+                Align::Center => (inner_width - advance) / 2.0,
+                Align::Right => inner_width - advance,
+            };
+        #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
+        let baseline = block_top + scaled.ascent() + line_height * index as f32;
+        let mut previous = None;
+        for character in line.chars() {
+            let id = scaled.glyph_id(character);
+            if let Some(last) = previous {
+                pen += scaled.kern(last, id);
+            }
+            let glyph = id.with_scale_and_position(scale, ab_glyph::point(pen, baseline));
+            if let Some(outline) = scaled.outline_glyph(glyph) {
+                let bounds = outline.px_bounds();
+                min_x = min_x.min(bounds.min.x);
+                min_y = min_y.min(bounds.min.y);
+                max_x = max_x.max(bounds.max.x);
+                max_y = max_y.max(bounds.max.y);
+                glyphs.push(outline);
+            }
+            pen += scaled.h_advance(id);
+            previous = Some(id);
+        }
     }
-    image
+
+    #[expect(clippy::cast_possible_truncation, reason = "canvas coordinates, a few thousand pixels")]
+    let (left, top, right, bottom) =
+        (min_x.floor() as i64, min_y.floor() as i64, max_x.ceil() as i64, max_y.ceil() as i64);
+    let width = u32::try_from(right - left).unwrap_or(0).max(1);
+    let height = u32::try_from(bottom - top).unwrap_or(0).max(1);
+    let mut image = RgbaImage::new(width, height);
+    for outline in &glyphs {
+        let bounds = outline.px_bounds();
+        #[expect(clippy::cast_possible_truncation, reason = "glyph bounds are whole pixels on the canvas")]
+        let (origin_x, origin_y) = (bounds.min.x as i64 - left, bounds.min.y as i64 - top);
+        outline.draw(|x, y, coverage| {
+            let px = i32::try_from(origin_x + i64::from(x)).unwrap_or(-1);
+            let py = i32::try_from(origin_y + i64::from(y)).unwrap_or(-1);
+            blend_pixel(&mut image, px, py, style.color, coverage);
+        });
+    }
+
+    // A mirrored layer mirrors about its box's centre, so text running past one side lands past the other.
+    #[expect(clippy::cast_possible_truncation, reason = "canvas coordinates, a few thousand pixels")]
+    let (box_x, box_y) = ((2.0 * frame.left + frame.width).round() as i64, (2.0 * frame.top + frame.height).round() as i64);
+    let (mut left, mut top) = (left, top);
+    if frame.flip.0 {
+        image::imageops::flip_horizontal_in_place(&mut image);
+        left = box_x - right;
+    }
+    if frame.flip.1 {
+        image::imageops::flip_vertical_in_place(&mut image);
+        top = box_y - bottom;
+    }
+    Drawn { image, left, top }
 }
 
 /// The layer's colour, as `color * brightness` with the object's alpha.
@@ -202,41 +278,6 @@ fn line_advance<F: Font>(scaled: &impl ScaleFont<F>, line: &str) -> f32 {
         previous = Some(id);
     }
     total
-}
-
-fn draw_line<F: Font>(
-    image: &mut RgbaImage,
-    scaled: &impl ScaleFont<F>,
-    line: &str,
-    start: f32,
-    baseline: f32,
-    color: Rgba<u8>,
-) {
-    let mut pen = start;
-    let mut previous = None;
-    for character in line.chars() {
-        let id = scaled.glyph_id(character);
-        if let Some(last) = previous {
-            pen += scaled.kern(last, id);
-        }
-        let glyph = id.with_scale_and_position(scaled.scale(), ab_glyph::point(pen, baseline));
-        if let Some(outline) = scaled.outline_glyph(glyph) {
-            let bounds = outline.px_bounds();
-            outline.draw(|x, y, coverage| {
-                #[expect(
-                    clippy::cast_possible_truncation,
-                    reason = "glyph bounds are small pixel offsets"
-                )]
-                let (px, py) = (
-                    (bounds.min.x as i32).saturating_add_unsigned(x),
-                    (bounds.min.y as i32).saturating_add_unsigned(y),
-                );
-                blend_pixel(image, px, py, color, coverage);
-            });
-        }
-        pen += scaled.h_advance(id);
-        previous = Some(id);
-    }
 }
 
 fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32) {
@@ -363,6 +404,45 @@ mod tests {
     fn a_font_filename_suggests_a_family_for_the_fallback() {
         assert_eq!(family_hint("fonts/Alcubierre.otf"), Some("Alcubierre"));
         assert_eq!(family_hint("fonts/workshop/2981960200/Quicksand-Bold.otf"), Some("Quicksand-Bold"));
+    }
+
+    fn test_style(align: Align) -> Style {
+        let font = system_font(None).expect("a system face");
+        Style { font, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, padding: (0.0, 0.0) }
+    }
+
+    fn frame(width: f32, height: f32, flip: (bool, bool)) -> Frame {
+        Frame { left: 100.0, top: 50.0, width, height, unit: (0.5, 0.5), flip }
+    }
+
+    #[test]
+    fn glyphs_follow_pointsize_not_the_box() {
+        // 3326873240's weekday draws 3.5x wider than its box; the box only aligns it.
+        let style = test_style(Align::Center);
+        let small = draw(&style, "SATURDAY", &frame(20.0, 10.0, (false, false)));
+        let large = draw(&style, "SATURDAY", &frame(2000.0, 1000.0, (false, false)));
+        assert!(small.image.width() > 20 && small.image.height() > 10);
+        assert!(small.left < 100 && small.top < 50);
+        let ink_height = |drawn: &Drawn| {
+            let rows: Vec<u32> = (0..drawn.image.height())
+                .filter(|&y| (0..drawn.image.width()).any(|x| drawn.image.get_pixel(x, y).0[3] > 0))
+                .collect();
+            rows.last().zip(rows.first()).map_or(0, |(last, first)| last - first)
+        };
+        assert_eq!(ink_height(&small), ink_height(&large));
+        assert_eq!((large.left, large.top, large.image.width()), (100, 50, 2000));
+    }
+
+    #[test]
+    fn a_mirrored_layer_mirrors_about_its_box() {
+        let style = test_style(Align::Left);
+        let plain = draw(&style, "WEDNESDAY", &frame(40.0, 10.0, (false, false)));
+        let flipped = draw(&style, "WEDNESDAY", &frame(40.0, 10.0, (true, false)));
+        let right = |drawn: &Drawn| drawn.left + i64::from(drawn.image.width());
+        // Left-aligned text runs out of the box's right edge; mirrored, out of its left edge by as much.
+        assert_eq!(plain.left, 100);
+        assert_eq!(right(&flipped), 140);
+        assert_eq!(flipped.left - 100, 140 - right(&plain));
     }
 
     #[test]

@@ -160,9 +160,9 @@ struct Placement {
 enum LiveKind {
     /// A plain image layer: texture uploaded once, never changes.
     Image,
-    /// A text layer whose string a script drives (a clock): redrawn in `style` whenever the script's string
-    /// differs from `shown`, flipped as its mirrored scale says.
-    Text { style: Box<text::Style>, shown: String, flip: (bool, bool) },
+    /// A text layer whose string a script drives (a clock): redrawn in `style` into `frame`'s box whenever
+    /// the script's string differs from `shown`. The rect follows the string, since it covers the ink too.
+    Text { style: Box<text::Style>, shown: String, frame: text::Frame },
     /// A video texture, decoded on the scene clock and re-uploaded when its
     /// frame changes, then tinted the way `compose` tints a still layer. `gpu` converts a 4:2:0 frame's
     /// planes straight into the layer's texture; without it swscale converts on the CPU.
@@ -1228,11 +1228,11 @@ fn layer_textures(gl: &glow::Context, image: Option<&RgbaImage>, kind: &LiveKind
 fn image_kind(gl: &glow::Context, archive: &mut Archive, assets: Option<&Path>, layer: &compose::StaticImage) -> Result<LiveKind> {
     let label = model::label(layer.object);
     if layer.object.scripts.iter().any(|script| script.path == "text")
+        && let Some(frame) = layer.text
         && let Ok(style) = text::style(archive, assets, layer.object)
     {
         let shown = layer.object.text.clone().unwrap_or_default();
-        let flip = (layer.object.scale.x < 0.0, layer.object.scale.y < 0.0);
-        return Ok(LiveKind::Text { style: Box::new(style), shown, flip });
+        return Ok(LiveKind::Text { style: Box::new(style), shown, frame });
     }
     if layer.composition {
         let region = pass::Target::new(gl, layer.image.width(), layer.image.height())
@@ -1920,22 +1920,15 @@ fn refresh_one(
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
         LiveKind::Image | LiveKind::Composition { .. } => Ok(None),
-        LiveKind::Text { style, shown, flip } => {
+        LiveKind::Text { style, shown, frame } => {
             let wanted = texts.get(layer.object_index).and_then(|state| state.text.as_ref());
             let Some(wanted) = wanted.filter(|wanted| *wanted != shown && text::drawable(wanted)) else {
                 return Ok(None);
             };
-            #[expect(clippy::cast_sign_loss, reason = "a layer rect's sides are positive")]
-            let size = (layer.rect.2 as u32, layer.rect.3 as u32);
-            let mut image = text::draw(style, wanted, size);
-            if flip.0 {
-                image::imageops::flip_horizontal_in_place(&mut image);
-            }
-            if flip.1 {
-                image::imageops::flip_vertical_in_place(&mut image);
-            }
+            let drawn = text::draw(style, wanted, frame);
             shown.clone_from(wanted);
-            Ok(Some(Refreshed::Image(image, layer.rect)))
+            let rect = rect_of(drawn.left, drawn.top, &drawn.image);
+            Ok(Some(Refreshed::Image(drawn.image, rect)))
         }
         LiveKind::Video { video, gpu: Some(_), .. } => {
             let frame = video::next_frame(video, time).with_context(|| format!("playing {}'s video", layer.name))?;
