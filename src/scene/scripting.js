@@ -155,8 +155,16 @@
 
     const layers = [];
     const byId = new Map();
+    // An image layer's video texture. Ours plays regardless, so play and pause are no-ops, but a script that
+    // switches between video layers must get one: 3326873240's day/night script calls
+    // `getVideoTexture().pause()` on every layer it hides, and with null it threw before showing any.
+    const videoTexture = () => ({
+        play() {}, pause() {}, stop() {}, isPlaying: () => true,
+        getCurrentTime: () => 0, setCurrentTime() {}, duration: 0, rate: 1,
+    });
     class Layer {
-        constructor(state) {
+        constructor({ imageLayer, ...state }) {
+            Object.defineProperty(this, 'imageLayer', { value: imageLayer, enumerable: false });
             Object.assign(this, state);
             for (const field of vectorFields) this[field] = new Vec3(state[field]);
             this.parallaxDepth = new Vec2(state.parallaxDepth);
@@ -177,7 +185,7 @@
         isPlaying() { return false; }
         getEffectCount() { return 0; }
         getParticleSystem() { return null; }
-        getVideoTexture() { return null; }
+        getVideoTexture() { return this.imageLayer ? videoTexture() : null; }
         emitParticles() {}
         getTransformMatrix() { return { m: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }; }
     }

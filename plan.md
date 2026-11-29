@@ -2051,6 +2051,26 @@ Captured: 2992022633, 3326873240, 3460097090 (1080x1080), 3470764447,
 3749558337. 3326873240 and 3470764447 raise their author's own notice panel
 ("壁纸作者有话说") a few seconds in, as 3497488774 does.
 
+**Scored** (`we_compare.py`, 0–10 s by 0.5, our renderer on Windows/WGL). WE's
+`g_Time` does restart at the switch: 2992022633's lag is a steady +55..+77 ms.
+The pop-out plays the project's defaults, not the per-monitor overrides WE keeps
+under `wproperties` in its `config.json` (3326873240's notice panel shows there
+though the override hides it), so the clips compare like for like.
+
+| scene | dB | what is left |
+|---|---|---|
+| 2992022633 | 38.7 | — |
+| 3460097090 | 27.5 | 5 tiles move only in WE |
+| 3470764447 | 11.1 → 25.4 | notice panel's fade; text sizes |
+| 3326873240 | 11.5 → 22.5 | same; WE's "SATURDAY" and date are large, ours tiny or missing (item 3) |
+| 3749558337 | 21.1 | 73 tiles move only in WE (`audio_yuan`, item 8) |
+
+The two day/night scenes picked their video layer by a script that calls
+`getVideoTexture().pause()` on every layer it hides; ours returned null, the
+script threw on its first update, and the published *morning* layer stayed up
+in a night capture. Image layers now get a stand-in (play/pause do nothing:
+our videos always play).
+
 **How to measure a change** (what this work settled on):
 
 - One frame: `tools/we_compare.py <wallpaper> <clip> --times 5:5:1` renders ours

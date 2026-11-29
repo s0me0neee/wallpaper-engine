@@ -215,6 +215,8 @@ fn layer_config(object: &Object) -> Value {
         "brightness": object.brightness,
         "text": object.text,
         "parallaxDepth": [1, 1],
+        // Whether `getVideoTexture` answers: only an image layer can hold a video.
+        "imageLayer": object.image.is_some(),
     })
 }
 
@@ -300,6 +302,24 @@ mod tests {
         );
         let host = start(&scene, &Map::new(), (1920, 1080), Some(1_790_683_200_000.0)).unwrap().unwrap();
         assert!(step(&host, 0.0, 0.0).unwrap().layers[0].visible);
+    }
+
+    #[test]
+    fn a_script_switching_video_layers_reaches_their_textures() {
+        // 3326873240's day/night script: pause every video layer but the one it shows. With no video texture it
+        // threw on the first `pause()` and left the published layer up, a day sky in a night capture.
+        let frame = run(
+            r#"{"objects":[
+                {"id":1,"name":"day","image":"models/a.json","visible":true},
+                {"id":2,"name":"night","image":"models/b.json","visible":false},
+                {"id":3,"name":"sparks","particle":"particles/a.json"},
+                {"id":4,"image":"models/c.json","visible":{"script":"export function update(v) { ['day', 'night'].forEach((name, i) => { const layer = thisScene.getLayer(name); if (i === 1) { layer.getVideoTexture().play(); layer.visible = true; } else { layer.getVideoTexture().pause(); layer.visible = false; } }); return thisScene.getLayer('sparks').getVideoTexture() === null; }","value":false}}
+            ]}"#,
+            &[0.1],
+        );
+        assert!(frame.failures.iter().all(Option::is_none), "{:?}", frame.failures);
+        assert!(!frame.layers[0].visible && frame.layers[1].visible);
+        assert!(frame.layers[3].visible, "a particle layer has no video texture");
     }
 
     #[test]
