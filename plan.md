@@ -25,7 +25,7 @@ scenes at this panel's size, at or above native WE on the same Iris Xe.
   comparison tools, every fix they found with its measured effect, where the
   library sits, and the ranked open list. Read it before touching fidelity.
   §4.33 is camera parallax, measured on native WE on Windows; §4.34 text size,
-  silent captures, and roll's direction; §4.35 camera shake.
+  silent captures, and roll's direction; §4.35 camera shake; §4.36 alpha squared and frame 0.
 - §14.7 — performance: the WE comparison on the same GPU, what each fix bought,
   and what is still open.
 - `CLAUDE.md` — commands, the debugging hooks (`SIMULATE_DUMP`, `_LAYERS`,
@@ -2347,6 +2347,47 @@ Implemented in `simulate` only, as `compose::Shake` plus `compose::camera_gains`
 clip, 3689822347 went from 20.30 to 27.26 dB, and "tiles moving only in WE"
 from 54 to 0. The residual offset of its main layer is now under 1 px, where
 before it was up to 7 px.
+
+### 4.36 Alpha squared, and the frame before the first update
+
+Both turned up in 3326873240, the lowest of the Windows scenes (22.7 dB).
+
+**Fading layers were drawn at alpha squared.** The compositor scaled `.rgb`
+and `.a` by the layer's alpha (`src *= u_Alpha`) and then blended with
+`SRC_ALPHA`, so a straight-alpha layer landed at α². The author's notice panel
+holds an alpha track at 0.85, over an opaque white texture (median alpha 255).
+On paper pixels WE measured 0.86 at the key; we measured 0.72, which is 0.85².
+A premultiplied source (the particle target) is the only one that should scale
+both; straight sources now scale `.a` alone. This reaches every faded or
+script-dimmed layer.
+
+**The first frame ran no script.** `step_scripts` stepped while `clock < time`,
+which at t = 0 is never, so frame 0 kept the published values: 3326873240's
+daytime layer and no clock. WE's first frame already shows the night layer
+and every string. The first step now always runs. Frame 0 went from 10.9 to
+24.9 dB.
+
+| scene | before | after |
+|---|---:|---:|
+| 3326873240 | 22.68 | 25.33 |
+| 3470764447 | 24.75 | 27.51 |
+| 3483456356 | 28.35 | 28.72 |
+| 3448877775 | 25.52 | 25.83 |
+| 2992022633 | 38.81 | 38.84 |
+| 3460097090, 3749558337, 3689822347 | — | unchanged |
+
+**Not done: keyframe curves.** The panel's hold is not flat in WE. It rises
+from 0.86 to about 0.93 mid-way and back to 0.885, about the keys' stored handle
+height (`y` 0.085). Its 26-frame fade-in eases, roughly a smoothstep. We
+interpolate linearly. The handles are flagged `"magic": true`, and their `x`
+values (0.54–1) did not fit a plain cubic Bézier read as a fraction of the
+segment. Pinning that down needs a still scene with one keyed layer and varied
+handles, recorded like §4.35's shake rig.
+
+This clip also reports a lag pinned at −89..−100 ms, the edge of
+`we_compare`'s ±100 ms search, where the other clips sit at +55..+77 ms. Its
+first-frame detection may be a few frames late. Worth checking before reading
+its timing too closely.
 
 ---
 

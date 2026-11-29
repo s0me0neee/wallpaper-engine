@@ -681,7 +681,12 @@ fn apply_tracks(node: &mut compose::Node, object: &model::Object, time: f32) {
 /// Step the scripts from `scripted.clock` to `time`, at 30 Hz when time has jumped.
 fn step_scripts(scripted: &mut Scripted, host: &scripting::ScriptHost, scene: &Scene, time: f32) {
     let mut clock = scripted.clock;
-    while clock < time {
+    // The first step runs even at `time` 0: WE runs every script's `init` and first `update` before its first
+    // frame (3326873240's first captured frame is already its night layer, with every clock drawn), where
+    // skipping it left the published, daytime values on our frame 0.
+    let mut first = scripted.layers.is_empty();
+    while clock < time || first {
+        first = false;
         let next = if time - clock > 0.1 { clock + 1.0 / 30.0 } else { time };
         match scripting::step(host, next, next - clock) {
             Ok(frame) => {
