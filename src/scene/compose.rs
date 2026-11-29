@@ -514,9 +514,13 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
 
         let mut anchor = Anchor::default();
         for node in chain.iter().rev() {
+            // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
+            // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
+            let (sin, cos) = anchor.roll.sin_cos();
+            let (local_x, local_y) = (anchor.scale.x * node.origin.x, anchor.scale.y * node.origin.y);
             anchor.origin = Vec3 {
-                x: anchor.origin.x + anchor.scale.x * node.origin.x,
-                y: anchor.origin.y + anchor.scale.y * node.origin.y,
+                x: anchor.origin.x + cos * local_x - sin * local_y,
+                y: anchor.origin.y + sin * local_x + cos * local_y,
                 z: anchor.origin.z + anchor.scale.z * node.origin.z,
             };
             anchor.scale = Vec3 {
@@ -1406,7 +1410,7 @@ fn rolled(image: &RgbaImage, roll: f32) -> Option<(RgbaImage, i64, i64)> {
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a positive bounding box a few thousand wide")]
     let mut target = tiny_skia::Pixmap::new(out_w as u32, out_h as u32)?;
     let transform = tiny_skia::Transform::from_translate(-width / 2.0, -height / 2.0)
-        .post_rotate(roll.to_degrees())
+        .post_rotate(-roll.to_degrees())
         .post_translate(out_w / 2.0, out_h / 2.0);
     let paint = tiny_skia::PixmapPaint { quality: tiny_skia::FilterQuality::Bilinear, ..tiny_skia::PixmapPaint::default() };
     target.draw_pixmap(0, 0, source.as_ref(), &paint, transform, None);
@@ -1503,6 +1507,29 @@ mod tests {
         // 100 + 2 * 50, and the scales compound.
         assert_eq!(anchors[1].origin.x, 200.0);
         assert_eq!(anchors[1].scale.x, 6.0);
+    }
+
+    #[test]
+    fn a_rotated_parent_swings_its_child_around_it() {
+        // A quarter turn counter-clockwise (scene space is y-up) carries a child 100 units to the right
+        // up to 100 units above.
+        let scene = scene_of(
+            r#"[{"id":1,"origin":"960.0 540.0 0.0","angles":"0.0 0.0 1.5707964"},
+                {"id":2,"parent":1,"origin":"100.0 0.0 0.0"}]"#,
+        );
+        let anchors = resolve_anchors(&scene);
+        assert!((anchors[1].origin.x - 960.0).abs() < 1e-3, "got {}", anchors[1].origin.x);
+        assert!((anchors[1].origin.y - 640.0).abs() < 1e-3, "got {}", anchors[1].origin.y);
+    }
+
+    #[test]
+    fn a_positive_roll_turns_counter_clockwise_on_screen() {
+        // A white pixel at the right end of a bar: a quarter turn counter-clockwise lifts it to the top.
+        let mut bar = RgbaImage::new(9, 1);
+        bar.put_pixel(8, 0, Rgba([255, 255, 255, 255]));
+        let (image, _, _) = rolled(&bar, std::f32::consts::FRAC_PI_2).unwrap();
+        let brightest = image.enumerate_pixels().max_by_key(|(_, _, pixel)| pixel[3]).map(|(_, y, _)| y).unwrap();
+        assert!(brightest < image.height() / 2, "the marker went to row {brightest} of {}", image.height());
     }
 
     #[test]

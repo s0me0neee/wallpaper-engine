@@ -653,6 +653,9 @@ pub struct LayerCompositor {
 /// `v_Backdrop` stays in the *unrotated* rect so the copied backdrop still
 /// lines up; a rolled corner reaching outside it clamps, which is a pixel or
 /// two at the angles the corpus uses.
+///
+/// A positive roll turns counter-clockwise on screen, as in WE's y-up scene space: `local` is in y-down
+/// pixels, hence the signs. 3470764447's text group, scripted to −15°, leans clockwise in WE (plan.md §4.34).
 const COMPOSITE_VERTEX: &str = "#version 330 core\n\
     layout(location = 0) in vec3 a_Position;\n\
     layout(location = 1) in vec2 a_TexCoord;\n\
@@ -664,8 +667,8 @@ const COMPOSITE_VERTEX: &str = "#version 330 core\n\
     out vec2 v_Backdrop;\n\
     void main() {\n\
         vec2 local = (a_TexCoord - 0.5) * u_Rect.zw;\n\
-        vec2 rolled = vec2(local.x * u_Roll.x - local.y * u_Roll.y,\n\
-                           local.x * u_Roll.y + local.y * u_Roll.x);\n\
+        vec2 rolled = vec2(local.x * u_Roll.x + local.y * u_Roll.y,\n\
+                           -local.x * u_Roll.y + local.y * u_Roll.x);\n\
         vec2 pixel = u_Rect.xy + u_Rect.zw * 0.5 + rolled;\n\
         v_TexCoord = a_TexCoord;\n\
         v_Backdrop = (pixel - u_BackdropRect.xy) / u_BackdropRect.zw;\n\

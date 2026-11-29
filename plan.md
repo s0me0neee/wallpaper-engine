@@ -24,7 +24,8 @@ scenes at this panel's size, at or above native WE on the same Iris Xe.
 - §4.32 — the Proton reference captures: how to run WE and record it, the
   comparison tools, every fix they found with its measured effect, where the
   library sits, and the ranked open list. Read it before touching fidelity.
-  §4.33 is camera parallax, measured on native WE on Windows.
+  §4.33 is camera parallax, measured on native WE on Windows; §4.34 text size,
+  silent captures, and roll's direction.
 - §14.7 — performance: the WE comparison on the same GPU, what each fix bought,
   and what is still open.
 - `CLAUDE.md` — commands, the debugging hooks (`SIMULATE_DUMP`, `_LAYERS`,
@@ -2206,6 +2207,84 @@ still handed `[1, 1]`, unmeasured.
 | 3483456356 | 18.5 | 25.9 | the girl's video timing |
 | 3448877775 | 17.7 | 25.5 | a swaying curtain's phase, audio bars, text size (item 3) |
 | 3689822347 | 13.3 | 20.1 | camera shake: the whole frame wanders ±8 px x, −6..+21 px y (1080p) over a ~5 s cycle |
+
+### 4.34 Text from `pointsize`, audio in the reference, and roll's sign
+
+**Captures must be silent.** The first Windows clips were recorded while the
+machine played audio, and WE hears it: 3326873240's text layers scale with an
+audio script (`initialValue * (smoothValue * (max − min) + min)`), so WE drew
+them 1.14–1.29x larger than in a later, silent 4K capture.
+
+WE does apply a bare number returned for a vector `scale`. An unpacked copy of
+3326873240 with the weekday script's min and max both pinned to 0.5 drew SUNDAY
+at half size. Our host already spreads such a number over the vector.
+
+`we_capture_win.py` now sets WE's `audioinputvolume` to 0 while it records,
+restored with the rest of `config.json`; `--audio` keeps it. A muted 1080p
+capture matches the silent 4K one exactly. All eight Windows clips were
+re-recorded muted (the earlier ones are kept in `windows_1080p_audio/`).
+Proton clips may have the same problem, wherever the Linux machine had audio
+playing.
+
+**Text size.** Re-reading open item 3's 4K measurements with each layer at its
+script's silent minimum (clock and weekday 0.9, date 0.8):
+
+| layer | line height / pt | em / pt |
+|---|---|---|
+| clock, `spincycle_3d` | 4.13–4.20 | 4.13–4.20 |
+| date, Quicksand-Bold | 4.84–4.89 | 4.15–4.19 |
+| weekday, Alcubierre | 4.09–4.48 | 4.09–4.48 |
+
+The em agrees across fonts, where line height does not. The earlier "line
+height ≈ 3.9 × pt" fitted the published scales, which WE never draws in silence.
+
+`text::draw` now does the following:
+
+- **Size:** the em is 4.17 × `pointsize` × world scale × canvas scale.
+- **Alignment:** each line is aligned in the box less `padding` by
+  `horizontalalign`, and the block by `verticalalign`.
+- **Raster:** the box, grown evenly on opposite sides to cover the string, plus
+  a line height of slack across. The centre stays the anchor, so mirroring,
+  roll and scripted scale behave as before. `simulate` redraws later strings
+  into that same size, because an effect chain is compiled for its layer's size.
+
+The weekday that fitting had shrunk to nothing (3.5x wider than its box in WE)
+is back at WE's size, as is the date.
+
+**Roll was mirrored.** 3470764447's text group is scripted to −15°. WE leans
+it clockwise; we leaned it counter-clockwise. Two separate faults:
+
+- **Sign.** The compositor (`COMPOSITE_VERTEX`) and the CPU `rolled` rotated
+  in y-down pixels with y-up formulas. Particles were already right: they
+  rotate in y-up space and flip after.
+- **Children.** `anchors_from` added roll down the chain but never turned a
+  child's *offset* by its parent's roll, so a rotated group's layers each
+  turned in place instead of along the tilt.
+
+Nothing had checked roll's direction before: §4.30's bars are a quarter turn,
+which looks the same either way. ex8's layer 30 (0.103 rad) now turns the other
+way and needs a look on Linux.
+
+Whole-frame scores on the muted clips, before (parallax only) and after both
+changes. Text is a small share of any frame; the gain is that the weekday and
+date are there at all.
+
+| scene | before | after |
+|---|---:|---:|
+| 2992022633 | 38.75 | 38.81 |
+| 3326873240 | 22.75 | 22.66 |
+| 3460097090 | 27.51 | 27.51 |
+| 3470764447 | 24.30 | 24.75 |
+| 3749558337 | 22.29 | 22.30 |
+| 3448877775 | 25.53 | 25.52 |
+| 3483456356 | 27.79 | 27.95 |
+| 3689822347 | 20.30 | 20.30 |
+
+3326873240's −0.09 comes from WE's text being heavier: its strokes are bolder than
+ab_glyph's, so a larger string costs a little more where they differ. Its sizes
+and positions now match. 3326873240 and 3470764447 also show WE text layers ours
+does not draw ("At night"/"深夜"/fps in the top right of 3470764447); not yet
+looked into.
 
 ---
 

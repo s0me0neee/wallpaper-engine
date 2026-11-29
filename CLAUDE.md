@@ -262,6 +262,11 @@ evidence.
 - **Camera parallax is not at rest with the cursor centred.** WE pushes each *root* layer away from the
   focus point by `amount * parallaxDepth * (origin - focus)`; children follow their root and their own
   depth is ignored (plan.md §4.33, `compose::Parallax`).
+- **`angles.z` turns counter-clockwise on screen** (scene space is y-up), and a parent's roll turns its
+  children's offsets as well as their quads. Both were wrong until a −15° text group in 3470764447 leaned
+  the other way from WE's (plan.md §4.34).
+- **Text is sized from `pointsize`**, em = 4.17 × pt in layer units, and is neither fitted to nor clipped by
+  its box (plan.md §4.34).
 - **A user-bound value comes from `project.json`** (`general.properties`), coerced to the shape of the
   published value; a hidden parent hides its children; a particle's object scale stretches its
   sprites per axis.
@@ -296,7 +301,9 @@ lossless 4K at ~1 GB), and puts the compositor back afterwards;
 (`WE_ASSETS`), aligns them to the clip, and writes per-tile PSNR, a map of tiles that animate in one
 renderer and not the other, and the worst tiles side by side. Captures and reports live under
 `papers/_we_captures/`. WE's `g_Time` starts ~40 ms before its first presented frame; what remains
-of a match after that is the capture's own frame jitter.
+of a match after that is the capture's own frame jitter. A capture must be silent: WE hears whatever
+the machine plays, audio-reactive scripts scale layers by it, and we render as if in silence
+(`we_capture_win.py` zeroes WE's `audioinputvolume` while recording; plan.md §4.34).
 
 The two `#[ignore]`d tests in `render/capture.rs` need AppKit's real process main thread, which
 `cargo test`'s harness never provides (it runs every test on a spawned worker), so
