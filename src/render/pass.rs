@@ -768,7 +768,10 @@ const COMPOSITE_MAIN: &str = "\n\
     uniform int u_Premultiplied;\n\
     void main() {\n\
         vec4 src = texture(u_Texture, v_TexCoord);\n\
-        src *= u_Alpha;\n\
+        // Straight alpha takes the layer's alpha on .a alone: the blend's SRC_ALPHA applies it to the\n\
+        // colour. Scaling .rgb too drew a fading layer at alpha squared (3326873240's notice panel, a\n\
+        // 0.85 hold, measured 0.72 against WE's 0.86). A premultiplied source carries it in both.\n\
+        if (u_Premultiplied != 0) { src *= u_Alpha; } else { src.a *= u_Alpha; }\n\
         if (u_Mode == 0) { o_Color = src; return; }\n\
         // The blend arms below are written against straight alpha, so a\n\
         // premultiplied source (the particle pass's target) has to be undone\n\
