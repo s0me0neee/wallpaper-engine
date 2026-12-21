@@ -641,6 +641,7 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
                 scale: vector(state.scale),
                 roll: state.angles[2],
                 visible: state.visible,
+                bone: object.attached,
             },
             None => compose::Node::of(object),
         };

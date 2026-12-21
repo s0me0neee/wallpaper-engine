@@ -435,11 +435,13 @@ pub struct Node {
     pub scale: Vec3,
     pub roll: f32,
     pub visible: bool,
+    /// The parent bone this node hangs from (`Object::attached`), applied before its own origin.
+    pub bone: Option<(f32, f32, f32)>,
 }
 
 impl Node {
     pub fn of(object: &Object) -> Self {
-        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, visible: object.visible }
+        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, visible: object.visible, bone: object.attached }
     }
 }
 
@@ -568,6 +570,14 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
 
         let mut anchor = Anchor::default();
         for node in chain.iter().rev() {
+            // The bone point sits in the parent's frame, so it turns with the parent like any offset.
+            if let Some((x, y, roll)) = node.bone {
+                let (sin, cos) = anchor.roll.sin_cos();
+                let (local_x, local_y) = (anchor.scale.x * x, anchor.scale.y * y);
+                anchor.origin.x += cos * local_x - sin * local_y;
+                anchor.origin.y += sin * local_x + cos * local_y;
+                anchor.roll += roll;
+            }
             // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
             // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
             let (sin, cos) = anchor.roll.sin_cos();
@@ -995,6 +1005,33 @@ fn static_image_or_puppet<'a>(
         effect,
         text: None,
     })))
+}
+
+/// Fill in `Object::attached` for every object hung from a bone of its parent puppet. Without it a part
+/// attached to a bone sits at the parent's origin instead: 3492627662's hair hung from `头发` dropped a whole
+/// head lower than WE draws it, and its hand from `手臂` floated off the fan.
+pub fn resolve_attachments(archive: &mut Archive, scene: &mut Scene) {
+    let index_of: HashMap<i64, usize> = scene.objects.iter().enumerate().map(|(index, object)| (object.id, index)).collect();
+    let mut puppets: HashMap<usize, Option<puppet::Puppet>> = HashMap::new();
+    for child in 0..scene.objects.len() {
+        let (Some(bone), Some(parent)) = (scene.objects[child].attachment.clone(), scene.objects[child].parent) else {
+            continue;
+        };
+        let Some(&parent) = index_of.get(&parent) else { continue };
+        let mesh = puppets.entry(parent).or_insert_with(|| {
+            let path = scene.objects[parent].image.clone()?;
+            let model: Model = crate::json::from_slice(&archive.read(&path).ok()?).ok()?;
+            load_puppet_mesh(archive, model.puppet.as_deref()?).ok()
+        });
+        let clip = model::visible_animation_layer(&scene.objects[parent]).and_then(|layer| layer.animation);
+        let rest = mesh.as_ref().and_then(|mesh| puppet::attachment_rest(mesh, &bone, clip));
+        if std::env::var_os("SIMULATE_TRACE").is_some() {
+            eprintln!("    attachment {} -> {bone}: {:?}", model::label(&scene.objects[child]), rest.map(|rest| (rest.tx, rest.ty)));
+        }
+        if let Some(rest) = rest {
+            scene.objects[child].attached = Some((rest.tx, rest.ty, rest.b.atan2(rest.a)));
+        }
+    }
 }
 
 /// Read and parse a puppet `.mdl`, rejecting an empty mesh.

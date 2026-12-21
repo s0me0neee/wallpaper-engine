@@ -105,7 +105,17 @@ pub struct Puppet {
     /// Flat triangle list into `vertices`.
     pub triangles: Vec<u32>,
     pub bones: Vec<Bone>,
+    pub attachments: Vec<Attachment>,
     pub animations: Vec<Animation>,
+}
+
+/// A named point riding a bone (`MDAT0001`), which a child object's `attachment` hangs from. Bones themselves
+/// are unnamed throughout the library; these names are the ones scenes use.
+pub struct Attachment {
+    pub name: String,
+    pub bone: usize,
+    /// Relative to the bone.
+    pub offset: Affine,
 }
 
 /// A NUL-terminated string, as the `.mdl` format uses for the material path
@@ -222,7 +232,7 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
     }
     let mut bones = Vec::with_capacity(bone_count);
     for _ in 0..bone_count {
-        read_cstring(&mut cursor)?; // bone name
+        read_cstring(&mut cursor)?; // bone name, empty throughout the library: `Attachment` carries the names
         cursor.read_u32::<LittleEndian>()?;
         let parent = cursor.read_i32::<LittleEndian>()?;
         let matrix_bytes = cursor.read_u32::<LittleEndian>()? as usize;
@@ -240,7 +250,16 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
     // comes next. In `MDLS0001` there is nothing in between and the search
     // matches at offset zero.
     let consumed = usize::try_from(cursor.position()).unwrap_or(usize::MAX).min(bytes.len());
-    let animations = match find(&bytes[consumed..], b"MDLA") {
+    let animation_at = find(&bytes[consumed..], b"MDLA");
+    let rig = &bytes[consumed..animation_at.map_or(bytes.len(), |at| consumed + at)];
+    let attachments = match find(rig, b"MDAT") {
+        Some(at) => {
+            cursor.seek(SeekFrom::Start((consumed + at) as u64))?;
+            parse_attachments(&mut cursor, bone_count)?
+        }
+        None => Vec::new(),
+    };
+    let animations = match animation_at {
         Some(at) => {
             cursor.seek(SeekFrom::Start((consumed + at) as u64))?;
             parse_animations(&mut cursor, bone_count)?
@@ -248,7 +267,7 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
         None => Vec::new(),
     };
 
-    Ok(Puppet { vertices, triangles, bones, animations })
+    Ok(Puppet { vertices, triangles, bones, attachments, animations })
 }
 
 /// A 4x4 matrix of row vectors as a 2D affine: the first two rows are the images of x and y, the fourth the
@@ -257,6 +276,25 @@ fn read_matrix(cursor: &mut Cursor<&[u8]>) -> Result<Affine> {
     let mut matrix = [0f32; 16];
     cursor.read_f32_into::<LittleEndian>(&mut matrix)?;
     Ok(Affine { a: matrix[0], b: matrix[1], c: matrix[4], d: matrix[5], tx: matrix[12], ty: matrix[13] })
+}
+
+/// `MDAT0001`: an empty name, the block's end offset, a `u16` count, then per point a `u16` bone, its name
+/// and a matrix — the layout lands exactly on the recorded end in all eight models that carry one.
+fn parse_attachments(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec<Attachment>> {
+    skip(cursor, 8)?; // MDAT0001
+    read_cstring(cursor)?;
+    cursor.read_u32::<LittleEndian>()?; // end of the block
+    let count = cursor.read_u16::<LittleEndian>()?;
+    let mut attachments = Vec::with_capacity(usize::from(count));
+    for _ in 0..count {
+        let bone = usize::from(cursor.read_u16::<LittleEndian>()?);
+        let name = read_cstring(cursor)?;
+        let offset = read_matrix(cursor)?;
+        if bone < bone_count {
+            attachments.push(Attachment { name, bone, offset });
+        }
+    }
+    Ok(attachments)
 }
 
 /// How one vertex is laid out, from the container's format word.
@@ -558,6 +596,17 @@ pub fn skin_transforms(puppet: &Puppet, animation_id: Option<u32>, time: f32, ra
         .collect()
 }
 
+/// Where the attachment point `name` rests, in model units from the layer's origin: its bone as the first
+/// frame of the clip the layer plays poses it (the bind pose when it plays none), then its own offset.
+pub fn attachment_rest(puppet: &Puppet, name: &str, animation_id: Option<u32>) -> Option<Affine> {
+    let attachment = puppet.attachments.iter().find(|attachment| attachment.name == name)?;
+    let world = match pick_animation(puppet, animation_id).and_then(|animation| animation.frames.first()) {
+        Some(first) => world_transforms(&puppet.bones, first),
+        None => accumulate(&puppet.bones, |bone| puppet.bones[bone].bind),
+    };
+    Some(affine_mul(*world.get(attachment.bone)?, attachment.offset))
+}
+
 /// Deform every vertex by its weighted bone skins.
 pub fn deform(puppet: &Puppet, skins: &[Affine]) -> Vec<(f32, f32)> {
     puppet
@@ -809,6 +858,7 @@ mod tests {
         let puppet = Puppet {
             vertices: vec![],
             triangles: vec![],
+            attachments: vec![],
             bones: vec![Bone { parent: -1, bind: affine_trs(root) }, Bone { parent: 0, bind: affine_trs(child) }],
             animations: vec![Animation {
                 id: 1,
@@ -839,6 +889,7 @@ mod tests {
             vertices: vec![vertex(130.0, 0.31), vertex(594.0, 0.67)],
             triangles: vec![],
             bones: vec![],
+            attachments: vec![],
             animations: vec![],
         };
         let (u_slope, u_intercept, _, v_intercept) = rect_map(&puppet, Some((1100.0, 1350.0)));
@@ -856,6 +907,7 @@ mod tests {
         let puppet = Puppet {
             vertices: vec![Vertex { x: 10.0, y: 20.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
             triangles: vec![],
+            attachments: vec![],
             bones: vec![Bone { parent: -1, bind: affine_trs(Pose { x: 100.0, y: 0.0, ..POSE_REST }) }],
             animations: vec![Animation { id: 1, mirrors: false, fps: 30.0, frames: vec![vec![Pose { x: 40.0, y: 5.0, ..POSE_REST }]] }],
         };
@@ -877,6 +929,7 @@ mod tests {
         let puppet = Puppet {
             vertices: vec![Vertex { x: 0.0, y: 10.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
             triangles: vec![],
+            attachments: vec![],
             bones: vec![Bone { parent: -1, bind: AFFINE_IDENTITY }],
             animations: vec![Animation {
                 id: 1,

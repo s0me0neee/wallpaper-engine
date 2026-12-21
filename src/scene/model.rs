@@ -522,6 +522,12 @@ pub struct Object {
     /// Path to a model JSON, for image layers.
     #[serde(default)]
     pub image: Option<String>,
+    /// The parent puppet's bone this object hangs from, by name; `origin` is then relative to that bone.
+    #[serde(default)]
+    pub attachment: Option<String>,
+    /// That bone's resting place in the parent, `(x, y, roll)` in its units, once `scene::load` found it.
+    #[serde(skip)]
+    pub attached: Option<(f32, f32, f32)>,
     /// Path to a particle preset.
     #[serde(default)]
     pub particle: Option<String>,

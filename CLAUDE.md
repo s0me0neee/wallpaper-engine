@@ -273,6 +273,8 @@ evidence.
 - **Puppets skin against the skeleton's own bind matrices**, which are parent-relative; clip frame 0
   usually repeats them, but a piece moved after binding does not (3340796436's girl). Frames carry euler
   X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
+- **`attachment` names an `MDAT0001` point, not a bone** — bones are unnamed throughout the library. The
+  point is a bone plus an offset; a child hangs from it (3492627662's hair and hand).
 
 ### Verification
 
