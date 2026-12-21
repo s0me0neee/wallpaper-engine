@@ -210,6 +210,9 @@ pub fn undeclared_conditionals(source: &str) -> Vec<String> {
             .strip_prefix("elif")
             .or_else(|| strip_if(body))
             .unwrap_or("");
+        // `#if TEX //if there's a texture` (3749558337's `clipping_mask`) is not a condition on `s`: defining the
+        // comment's words as 0 turned its `float s = …` into `float 0 = …`.
+        let condition = condition.split("//").next().unwrap_or("").split("/*").next().unwrap_or("");
 
         for name in identifiers(condition) {
             if name != "defined" && !referenced.contains(&name) {
@@ -408,5 +411,11 @@ mod tests {
         let declarations = parse("uniform float g_Speed; // {not json at all\n");
         assert_eq!(declarations.uniforms.len(), 1);
         assert!(declarations.uniforms[0].material.is_none());
+    }
+
+    #[test]
+    fn a_comment_after_a_condition_names_nothing() {
+        let source = "#if TEX //if there's a texture\n#endif\n#if ALIGNMENT == 0 /* Cover */\n#endif\n";
+        assert_eq!(undeclared_conditionals(source), ["TEX", "ALIGNMENT"]);
     }
 }

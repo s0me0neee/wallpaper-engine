@@ -279,6 +279,8 @@ evidence.
   shafts, whose `DIRECTDRAW` pass draws the rays itself.
 - **A sampler's annotation default can be a real file** in WE's assets (`gradient/gradient_iridescent`);
   as a black stand-in it coloured `lightshafts`' rays black.
+- **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
+  `#define s 0`.
 
 ### Verification
 
