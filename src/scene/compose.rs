@@ -732,7 +732,7 @@ fn static_text<'a>(
     })
 }
 
-/// A solid-colour layer, if this object is one.
+/// A solid-colour layer, or a transparent shape quad, if this object is one.
 ///
 /// `models/util/solidlayer.json` is another engine-provided model, and the
 /// thinnest one: its material is a single `flat` pass, whose fragment shader is
@@ -749,7 +749,10 @@ fn static_solid<'a>(
     anchor: &Anchor,
 ) -> Option<StaticImage<'a>> {
     let path = object.image.as_deref()?;
-    let solid = if archive.contains(path) {
+    let shape = path == model::SHAPE_QUAD;
+    let solid = if shape {
+        true
+    } else if archive.contains(path) {
         let bytes = archive.read(path).ok()?;
         crate::json::from_slice::<Model>(&bytes).is_ok_and(|model| model.solidlayer)
     } else {
@@ -773,6 +776,9 @@ fn static_solid<'a>(
     let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
 
     let solid = |width: u32, height: u32| {
+        if shape {
+            return RgbaImage::new(width, height);
+        }
         let mut image = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
         apply_tint(&mut image, object.color, object.brightness, object.alpha);
         image
@@ -788,7 +794,7 @@ fn static_solid<'a>(
         image: solid(width, height),
         left: round_to_i64(rect_left),
         top: round_to_i64(rect_top),
-        blend: Blend::Over,
+        blend: if shape { Blend::Add } else { Blend::Over },
         warp_error: None,
         composition: false,
         texel_scale: scale,

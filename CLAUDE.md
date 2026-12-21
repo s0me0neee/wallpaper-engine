@@ -275,6 +275,8 @@ evidence.
   X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
 - **`attachment` names an `MDAT0001` point, not a bone** — bones are unnamed throughout the library. The
   point is a bone plus an offset; a child hangs from it (3492627662's hair and hand).
+- **A `"shape": "quad"` object is a canvas-sized transparent layer**, composited additively: WE's light
+  shafts, whose `DIRECTDRAW` pass draws the rays itself.
 
 ### Verification
 

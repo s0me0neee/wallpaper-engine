@@ -93,7 +93,27 @@ pub fn parse_scene(bytes: &[u8], properties: &Map<String, Value>) -> Result<Scen
     hoist_property_scripts(&mut document);
     gather_control_points(&mut document);
     strip_driven_values(&mut document, properties);
-    Scene::deserialize(document)
+    let mut scene = Scene::deserialize(document)?;
+    resolve_shapes(&mut scene);
+    Ok(scene)
+}
+
+/// The image a `"shape": "quad"` object is given: no file, a transparent rectangle (`compose::static_solid`).
+pub const SHAPE_QUAD: &str = "models/util/shapequad.json";
+
+/// WE's light-shaft asset is a bare quad (`"shape": "quad"`) whose `lightshafts` pass draws the rays itself
+/// (`DIRECTDRAW`). It has no image and no size; the quad is the canvas, which is what makes 3684118271's
+/// pair, centred and turned a quarter turn, span it exactly once scaled by 1.545.
+fn resolve_shapes(scene: &mut Scene) {
+    let Some(canvas) = scene.general.orthographic else { return };
+    for object in &mut scene.objects {
+        if object.shape.as_deref() == Some("quad") && object.image.is_none() {
+            object.image = Some(SHAPE_QUAD.to_string());
+            #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near f32's 2^24 exact range")]
+            let size = Vec3 { x: canvas.width as f32, y: canvas.height as f32, z: 0.0 };
+            object.size.get_or_insert(size);
+        }
+    }
 }
 
 /// What can sit beside `value` and turn a plain number into a driven one.
@@ -522,6 +542,9 @@ pub struct Object {
     /// Path to a model JSON, for image layers.
     #[serde(default)]
     pub image: Option<String>,
+    /// A built-in primitive in place of an image; `quad` is the only one in the library.
+    #[serde(default)]
+    pub shape: Option<String>,
     /// The parent puppet's bone this object hangs from, by name; `origin` is then relative to that bone.
     #[serde(default)]
     pub attachment: Option<String>,
