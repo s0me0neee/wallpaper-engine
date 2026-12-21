@@ -50,7 +50,7 @@ const SKIN_SIZE: usize = 32;
 const VERTEX_SIZE_LIT: usize = 80;
 const LIT_VERTEX_PREFIX: i64 = 28;
 const FRAME_SIZE: usize = 36; // 9 floats: translation(3), euler(3), scale(3)
-const BONE_MATRIX_SIZE: usize = 64; // 4x4 f32 bind matrix, unused (bind pose == clip frame 0)
+const BONE_MATRIX_SIZE: usize = 64; // 4x4 f32 bind matrix, relative to the parent
 
 const MAX_VERTICES: usize = 1 << 17;
 const MAX_BONES: usize = 256;
@@ -69,6 +69,9 @@ pub struct Vertex {
 
 pub struct Bone {
     pub parent: i32,
+    /// Where the mesh was bound to the bone, relative to its parent. Clip frame 0 usually repeats it, but a
+    /// piece moved after binding (3340796436's "Lonely Girl Pieces") keeps its texture-atlas spot here.
+    pub bind: Affine,
 }
 
 /// One sampled bone pose: local translation, rotation about Z (radians) and
@@ -81,9 +84,13 @@ pub struct Pose {
     pub rotation: f32,
     pub scale_x: f32,
     pub scale_y: f32,
+    /// Rotation about the X and Y axes, which a flat mesh shows only as y and x squashed by their cosine.
+    /// 3490034653's halo is bound turned half way about X, so leaving these out flips it against its bind.
+    pub tilt_x: f32,
+    pub tilt_y: f32,
 }
 
-pub const POSE_REST: Pose = Pose { x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0 };
+pub const POSE_REST: Pose = Pose { x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, tilt_x: 0.0, tilt_y: 0.0 };
 
 pub struct Animation {
     pub id: u32,
@@ -222,9 +229,9 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
         if matrix_bytes != BONE_MATRIX_SIZE {
             bail!("unexpected puppet bone matrix size ({matrix_bytes} bytes)");
         }
-        skip(&mut cursor, 64)?; // BONE_MATRIX_SIZE
+        let bind = read_matrix(&mut cursor)?;
         read_cstring(&mut cursor)?; // editor metadata: JSON in MDLS0004, empty in MDLS0001
-        bones.push(Bone { parent });
+        bones.push(Bone { parent, bind });
     }
 
     // `MDLS0004` follows its bones with an editor rig section — handle
@@ -242,6 +249,14 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
     };
 
     Ok(Puppet { vertices, triangles, bones, animations })
+}
+
+/// A 4x4 matrix of row vectors as a 2D affine: the first two rows are the images of x and y, the fourth the
+/// translation.
+fn read_matrix(cursor: &mut Cursor<&[u8]>) -> Result<Affine> {
+    let mut matrix = [0f32; 16];
+    cursor.read_f32_into::<LittleEndian>(&mut matrix)?;
+    Ok(Affine { a: matrix[0], b: matrix[1], c: matrix[4], d: matrix[5], tx: matrix[12], ty: matrix[13] })
 }
 
 /// How one vertex is laid out, from the container's format word.
@@ -365,12 +380,13 @@ fn parse_animations(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec
                 let x = cursor.read_f32::<LittleEndian>()?;
                 let y = cursor.read_f32::<LittleEndian>()?;
                 skip(cursor, 4)?; // translation z
-                skip(cursor, 8)?; // euler x, y
+                let tilt_x = cursor.read_f32::<LittleEndian>()?;
+                let tilt_y = cursor.read_f32::<LittleEndian>()?;
                 let rotation = cursor.read_f32::<LittleEndian>()?; // euler z
                 let scale_x = cursor.read_f32::<LittleEndian>()?;
                 let scale_y = cursor.read_f32::<LittleEndian>()?;
                 skip(cursor, 4)?; // scale z
-                poses.push(Pose { x, y, rotation, scale_x, scale_y });
+                poses.push(Pose { x, y, rotation, scale_x, scale_y, tilt_x, tilt_y });
             }
             tracks.push(poses);
         }
@@ -416,11 +432,12 @@ pub const AFFINE_IDENTITY: Affine = Affine { a: 1.0, b: 0.0, c: 0.0, d: 1.0, tx:
 /// local transform in.
 fn affine_trs(pose: Pose) -> Affine {
     let (sin, cos) = pose.rotation.sin_cos();
+    let (scale_x, scale_y) = (pose.scale_x * pose.tilt_y.cos(), pose.scale_y * pose.tilt_x.cos());
     Affine {
-        a: cos * pose.scale_x,
-        b: sin * pose.scale_x,
-        c: -sin * pose.scale_y,
-        d: cos * pose.scale_y,
+        a: cos * scale_x,
+        b: sin * scale_x,
+        c: -sin * scale_y,
+        d: cos * scale_y,
         tx: pose.x,
         ty: pose.y,
     }
@@ -460,10 +477,14 @@ fn affine_apply(m: Affine, x: f32, y: f32) -> (f32, f32) {
 /// World transform per bone, following parents (`parent` is always earlier in
 /// the list, or `-1` for a root).
 fn world_transforms(bones: &[Bone], poses: &[Pose]) -> PerBone<Affine> {
+    accumulate(bones, |index| affine_trs(poses.get(index).copied().unwrap_or(POSE_REST)))
+}
+
+/// Each bone's `local` transform carried through its parents.
+fn accumulate(bones: &[Bone], local: impl Fn(usize) -> Affine) -> PerBone<Affine> {
     let mut world: PerBone<Affine> = smallvec::smallvec![AFFINE_IDENTITY; bones.len()];
     for (index, bone) in bones.iter().enumerate() {
-        let pose = poses.get(index).copied().unwrap_or(POSE_REST);
-        let local = affine_trs(pose);
+        let local = local(index);
         world[index] = if bone.parent >= 0 && (bone.parent as usize) < index {
             affine_mul(world[bone.parent as usize], local)
         } else {
@@ -502,6 +523,8 @@ fn sample_poses(animation: &Animation, time: f32, rate: f32) -> PerBone<Pose> {
             rotation: start.rotation + (end.rotation - start.rotation) * fraction,
             scale_x: start.scale_x + (end.scale_x - start.scale_x) * fraction,
             scale_y: start.scale_y + (end.scale_y - start.scale_y) * fraction,
+            tilt_x: start.tilt_x + (end.tilt_x - start.tilt_x) * fraction,
+            tilt_y: start.tilt_y + (end.tilt_y - start.tilt_y) * fraction,
         })
         .collect()
 }
@@ -520,16 +543,13 @@ fn pick_animation(puppet: &Puppet, animation_id: Option<u32>) -> Option<&Animati
 }
 
 /// One skin transform per bone: maps a bind-pose vertex into its animated
-/// position. Built against clip frame 0, which is the bind pose, so `time = 0`
-/// is an exact identity.
+/// position. Against the skeleton's own bind matrices, not clip frame 0: the two agree except where a piece
+/// was moved after binding, and there frame 0 is where WE draws it.
 pub fn skin_transforms(puppet: &Puppet, animation_id: Option<u32>, time: f32, rate: f32) -> Vec<Affine> {
     let Some(animation) = pick_animation(puppet, animation_id) else {
         return vec![AFFINE_IDENTITY; puppet.bones.len()];
     };
-    let Some(bind) = animation.frames.first() else {
-        return vec![AFFINE_IDENTITY; puppet.bones.len()];
-    };
-    let bind_world = world_transforms(&puppet.bones, bind);
+    let bind_world = accumulate(&puppet.bones, |index| puppet.bones[index].bind);
     let animated_world = world_transforms(&puppet.bones, &sample_poses(animation, time, rate));
     animated_world
         .into_iter()
@@ -784,22 +804,21 @@ mod tests {
     fn bind_pose_is_identity_skinning() {
         // Two bones, one clip whose first frame is the bind pose: at t=0 every
         // skin transform must be identity.
+        let root = Pose { x: 5.0, y: 2.0, rotation: 0.1, ..POSE_REST };
+        let child = Pose { x: 3.0, y: 0.0, rotation: -0.2, ..POSE_REST };
         let puppet = Puppet {
             vertices: vec![],
             triangles: vec![],
-            bones: vec![Bone { parent: -1 }, Bone { parent: 0 }],
+            bones: vec![Bone { parent: -1, bind: affine_trs(root) }, Bone { parent: 0, bind: affine_trs(child) }],
             animations: vec![Animation {
                 id: 1,
                 mirrors: false,
                 fps: 30.0,
                 frames: vec![
+                    vec![root, child],
                     vec![
-                        Pose { x: 5.0, y: 2.0, rotation: 0.1, ..POSE_REST },
-                        Pose { x: 3.0, y: 0.0, rotation: -0.2, ..POSE_REST },
-                    ],
-                    vec![
-                        Pose { x: 9.0, y: 7.0, rotation: 0.4, scale_x: 0.5, scale_y: 0.2 },
-                        Pose { x: 1.0, y: 5.0, rotation: 0.3, scale_x: 1.4, scale_y: 0.0 },
+                        Pose { x: 9.0, y: 7.0, rotation: 0.4, scale_x: 0.5, scale_y: 0.2, ..POSE_REST },
+                        Pose { x: 1.0, y: 5.0, rotation: 0.3, scale_x: 1.4, scale_y: 0.0, ..POSE_REST },
                     ],
                 ],
             }],
@@ -831,13 +850,34 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_moved_after_binding_is_drawn_where_frame_zero_puts_it() {
+        // 3340796436's girl is cut into pieces bound where they sit in the texture, then moved into place:
+        // the bind matrix keeps the texture spot, clip frame 0 the placed one, and WE draws the latter.
+        let puppet = Puppet {
+            vertices: vec![Vertex { x: 10.0, y: 20.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
+            triangles: vec![],
+            bones: vec![Bone { parent: -1, bind: affine_trs(Pose { x: 100.0, y: 0.0, ..POSE_REST }) }],
+            animations: vec![Animation { id: 1, mirrors: false, fps: 30.0, frames: vec![vec![Pose { x: 40.0, y: 5.0, ..POSE_REST }]] }],
+        };
+        let placed = deform(&puppet, &skin_transforms(&puppet, Some(1), 0.0, 1.0));
+        assert!((placed[0].0 + 50.0).abs() < 1e-3 && (placed[0].1 - 25.0).abs() < 1e-3, "got {:?}", placed[0]);
+    }
+
+    #[test]
+    fn a_half_turn_about_x_is_a_vertical_flip() {
+        let flipped = affine_trs(Pose { x: 2.0, y: 3.0, tilt_x: std::f32::consts::PI, ..POSE_REST });
+        let (x, y) = affine_apply(flipped, 1.0, 1.0);
+        assert!((x - 3.0).abs() < 1e-5 && (y - 2.0).abs() < 1e-5, "got {x}, {y}");
+    }
+
+    #[test]
     fn a_scale_only_clip_still_squashes_the_mesh() {
         // How an eye blinks: translation and rotation hold still and `scale_y`
         // collapses. Dropping the scale channel makes such a clip a no-op.
         let puppet = Puppet {
             vertices: vec![Vertex { x: 0.0, y: 10.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
             triangles: vec![],
-            bones: vec![Bone { parent: -1 }],
+            bones: vec![Bone { parent: -1, bind: AFFINE_IDENTITY }],
             animations: vec![Animation {
                 id: 1,
                 mirrors: false,

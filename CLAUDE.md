@@ -270,6 +270,9 @@ evidence.
   sprites per axis.
 - **`g_TexelSize` is one texel of `g_Texture0`**, in WE's texels like `g_TextureNResolution`. Unset it is
   zero, and `bokeh_blur` divides by it: every sample went NaN and the layer flat (3498185307, 3358871872).
+- **Puppets skin against the skeleton's own bind matrices**, which are parent-relative; clip frame 0
+  usually repeats them, but a piece moved after binding does not (3340796436's girl). Frames carry euler
+  X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
 
 ### Verification
 
