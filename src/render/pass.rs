@@ -569,11 +569,14 @@ pub struct RegionCopy {
 const REGION_VERTEX: &str = "#version 330 core\n\
     layout(location = 0) in vec3 a_Position;\n\
     layout(location = 1) in vec2 a_TexCoord;\n\
-    uniform vec2 u_UvOffset;\n\
-    uniform vec2 u_UvScale;\n\
+    uniform vec4 u_Rect;\n\
+    uniform vec2 u_Roll;\n\
+    uniform vec2 u_Source;\n\
     out vec2 v_TexCoord;\n\
     void main() {\n\
-        v_TexCoord = u_UvOffset + a_TexCoord * u_UvScale;\n\
+        vec2 local = (a_TexCoord - 0.5) * u_Rect.zw;\n\
+        vec2 rolled = vec2(local.x * u_Roll.x + local.y * u_Roll.y, -local.x * u_Roll.y + local.y * u_Roll.x);\n\
+        v_TexCoord = (u_Rect.xy + u_Rect.zw * 0.5 + rolled) / u_Source;\n\
         gl_Position = vec4(a_Position, 1.0);\n\
     }\n";
 const REGION_FRAGMENT: &str = "#version 330 core\n\
@@ -588,10 +591,11 @@ pub fn compile_region_copy(gl: &glow::Context) -> Result<RegionCopy> {
     Ok(RegionCopy { program: compile_program(gl, REGION_VERTEX, REGION_FRAGMENT)?, quad: build_quad(gl)? })
 }
 
-/// Fill `region` with the `(left, top, width, height)` rectangle of `source`,
-/// a `source_size` texture in the same row-preserving orientation as the
-/// composite target. Sampling is clamped at the edges, so a rectangle that
-/// hangs off the canvas smears its border rather than wrapping.
+/// Fill `region` with the `(left, top, width, height)` rectangle of `source`, turned `roll` about its centre
+/// the way `composite_layer_blended` turns a quad, from a `source_size` texture in the same row-preserving
+/// orientation as the composite target. A rolled composition layer has to read the pixels it will be drawn
+/// back over, or its content lands rotated against the frame (3308867900's `飘动` layers). Sampling is clamped
+/// at the edges, so a rectangle that hangs off the canvas smears its border rather than wrapping.
 pub fn copy_region(
     gl: &glow::Context,
     copier: &RegionCopy,
@@ -599,14 +603,10 @@ pub fn copy_region(
     source: glow::Texture,
     source_size: (u32, u32),
     (left, top, width, height): (i32, i32, i32, i32),
+    roll: f32,
 ) {
-    #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near f32's 2^24 exact range")]
-    let (source_w, source_h) = (source_size.0 as f32, source_size.1 as f32);
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near f32's 2^24 exact range")]
-    let (offset, scale) = (
-        [left as f32 / source_w, top as f32 / source_h],
-        [width as f32 / source_w, height as f32 / source_h],
-    );
+    let (rect, source_size) = ([left as f32, top as f32, width as f32, height as f32], [source_size.0 as f32, source_size.1 as f32]);
 
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
     let (target_w, target_h) = (region.width as i32, region.height as i32);
@@ -623,11 +623,14 @@ pub fn copy_region(
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Texture") {
             gl.uniform_1_i32(Some(&location), 0);
         }
-        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_UvOffset") {
-            gl.uniform_2_f32_slice(Some(&location), &offset);
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Rect") {
+            gl.uniform_4_f32_slice(Some(&location), &rect);
         }
-        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_UvScale") {
-            gl.uniform_2_f32_slice(Some(&location), &scale);
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Roll") {
+            gl.uniform_2_f32_slice(Some(&location), &[roll.cos(), roll.sin()]);
+        }
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Source") {
+            gl.uniform_2_f32_slice(Some(&location), &source_size);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.bind_vertex_array(None);

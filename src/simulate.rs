@@ -1431,7 +1431,7 @@ fn apply_camera(state: &State) {
 
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
     let whole = (0, 0, width as i32, height as i32);
-    pass::copy_region(&state.gl, &state.region_copy, &camera.scratch, state.composite.texture, state.content_size, window);
+    pass::copy_region(&state.gl, &state.region_copy, &camera.scratch, state.composite.texture, state.content_size, window, 0.0);
     pass::copy_region(
         &state.gl,
         &state.region_copy,
@@ -1439,6 +1439,7 @@ fn apply_camera(state: &State) {
         camera.scratch.texture,
         (camera.scratch.width, camera.scratch.height),
         whole,
+        0.0,
     );
 }
 
@@ -1459,6 +1460,7 @@ fn composite_one(state: &State, layer: &LiveLayer, source: glow::Texture, place:
             state.composite.texture,
             state.content_size,
             backdrop_area,
+            0.0,
         );
     }
     pass::composite_layer_blended(
@@ -1753,6 +1755,7 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
                 state.composite.texture,
                 state.content_size,
                 place.rect,
+                place.roll,
             );
         }
 
