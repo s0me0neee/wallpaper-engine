@@ -64,7 +64,8 @@ fn relax_chunk(
     types: &HashMap<String, Type>,
     signatures: &HashMap<String, Vec<Option<Type>>>,
 ) -> String {
-    let mut out = array_initializers(source);
+    let mut out = drop_flow_attributes(source);
+    out = array_initializers(&out);
     out = bool_in_arithmetic(&out);
     out = float_modulo(&out, types);
     out = match_integer_signedness(&out, types);
@@ -73,6 +74,18 @@ fn relax_chunk(
     out = truncate_mixed_operands(&out, types);
     out = cast_assignments(&out, types);
     cast_initializers(&out)
+}
+
+/// HLSL's hints on a loop or branch — `[loop]`, `[unroll]`, `[unroll(8)]`, `[branch]`, `[flatten]`,
+/// `[fastopt]` — mean nothing to GLSL, which rejects the `[` outright (3749558337's `audio_yuan`). Only a
+/// bracket opening a statement is one: after `;`, a brace or a line start, never after an expression.
+fn drop_flow_attributes(source: &str) -> String {
+    static ATTRIBUTE: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "a fixed literal pattern")]
+    let attribute = ATTRIBUTE.get_or_init(|| {
+        Regex::new(r"(?m)(^|[;{}])(\s*)\[\s*(?:loop|unroll|branch|flatten|fastopt|allow_uav_condition)\s*(?:\(\s*\d*\s*\))?\s*\]").unwrap()
+    });
+    attribute.replace_all(source, "$1$2").into_owned()
 }
 
 /// Chunks that each end just after a brace-depth-0 `}` (so a chunk holds at
@@ -1576,6 +1589,14 @@ mod tests {
         assert_eq!(types.get("g_Scale").map(|t| t.components), Some(2));
         assert_eq!(types.get("n").map(|t| t.components), Some(3));
         assert_eq!(types.get("k").map(|t| t.kind), Some(Kind::Int));
+    }
+
+    #[test]
+    fn a_flow_attribute_is_dropped_and_an_index_is_not() {
+        let source = "void main() {\n    [loop]\n    for (int i = 0; i < 4; i++) { x += a[unroll]; }\n    [unroll(8)] while (b) {}\n}\n";
+        let relaxed = drop_flow_attributes(source);
+        assert!(!relaxed.contains("[loop]") && !relaxed.contains("[unroll(8)]"), "{relaxed}");
+        assert!(relaxed.contains("a[unroll]"), "an array index is not an attribute: {relaxed}");
     }
 }
 
