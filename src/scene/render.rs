@@ -565,6 +565,7 @@ pub fn prepare_effect_chain(
                 let mut floats = uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues);
                 floats.extend(uniform_floats(&fragment_declarations, &effect_pass.constantshadervalues));
 
+                floats.push(("g_TexelSize".to_string(), texel_size(&resolutions, (target_width, target_height), base.texel_scale)));
                 floats.extend(resolutions);
 
                 let ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues)
@@ -596,6 +597,17 @@ pub fn prepare_effect_chain(
         bail!("{}", skipped.join("; "));
     }
     Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false) })
+}
+
+/// `g_TexelSize`: one texel of `g_Texture0`, the pass's source — WE's `downsample_quarter_linear` steps
+/// `g_TexelSize * 2` and `downsample_eighth_blur_v` `* 8`, which only box-filter at the source's scale. A
+/// pass with no `g_Texture0` gets its target's. Left unset it is zero, and `bokeh_blur` divides by it: every
+/// sample went NaN and the layer flat.
+fn texel_size(resolutions: &[(String, Vec<f32>)], (width, height): (u32, u32), (scale_x, scale_y): (f32, f32)) -> Vec<f32> {
+    #[expect(clippy::cast_precision_loss, reason = "target dimensions, nowhere near f32's 2^24 exact range")]
+    let target = [width as f32 * scale_x, height as f32 * scale_y];
+    let source = resolutions.iter().find(|(name, _)| name == "g_Texture0Resolution").map_or(&target[..], |(_, size)| &size[..2]);
+    source.iter().map(|&size| 1.0 / size.max(1.0)).collect()
 }
 
 /// The pixel size a pass renders at: its `fbos` entry's scale divides the

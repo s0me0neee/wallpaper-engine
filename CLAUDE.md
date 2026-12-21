@@ -268,6 +268,8 @@ evidence.
 - **A user-bound value comes from `project.json`** (`general.properties`), coerced to the shape of the
   published value; a hidden parent hides its children; a particle's object scale stretches its
   sprites per axis.
+- **`g_TexelSize` is one texel of `g_Texture0`**, in WE's texels like `g_TextureNResolution`. Unset it is
+  zero, and `bokeh_blur` divides by it: every sample went NaN and the layer flat (3498185307, 3358871872).
 
 ### Verification
 
