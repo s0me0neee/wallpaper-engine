@@ -713,7 +713,18 @@ fn resolve_textures(
 /// Compile a pass as written, or failing that with its HLSL-only forms rewritten; the first error is the one kept.
 fn compile_or_repair(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<pass::Program> {
     pass::compile_program(gl, vertex, fragment).or_else(|error| {
-        pass::compile_program(gl, &crate::shader::hlsl::repair(vertex), &crate::shader::hlsl::repair(fragment)).map_err(|_| error)
+        pass::compile_program(gl, &crate::shader::hlsl::repair(vertex), &crate::shader::hlsl::repair(fragment)).map_err(|_| {
+            // `SIMULATE_TRACE`: the driver's line numbers are into this source, not the package's.
+            if std::env::var_os("SIMULATE_TRACE").is_some() {
+                for (stage, source) in [("vertex", vertex), ("fragment", fragment)] {
+                    eprintln!("    {stage} source of a pass that did not compile:");
+                    for (number, line) in source.lines().enumerate() {
+                        eprintln!("    {:4}| {line}", number + 1);
+                    }
+                }
+            }
+            error
+        })
     })
 }
 
