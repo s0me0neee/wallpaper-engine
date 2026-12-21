@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <link rel="stylesheet" href="/src/styles.css" />
+    <title>Wallpaper Library</title>
+    <script type="module" src="/src/main.ts" defer></script>
+  </head>
+
+  <body>
+    <header class="toolbar">
+      <div class="brand">Wallpaper Library</div>
+      <nav class="tabs"><span class="tab active">Installed <span id="count" class="count"></span></span></nav>
+      <input id="search" class="search" type="search" placeholder="Search titles and tags  ( / )" autocomplete="off" />
+      <div id="kinds" class="chips" role="group" aria-label="Type">
+        <button data-kind="" class="chip active">All</button>
+        <button data-kind="scene" class="chip">Scene</button>
+        <button data-kind="video" class="chip">Video</button>
+        <button data-kind="web" class="chip">Web</button>
+        <button data-kind="application" class="chip">App</button>
+      </div>
+      <label class="toggle"><input id="playable" type="checkbox" /> Playable only</label>
+      <select id="sort" class="select" aria-label="Sort">
+        <option value="added">Recently added</option>
+        <option value="title">Title</option>
+      </select>
+      <button id="refresh" class="icon-button" title="Rescan libraries" aria-label="Rescan libraries">⟳</button>
+    </header>
+
+    <div class="body">
+      <main id="grid" class="grid" tabindex="-1"></main>
+      <aside id="details" class="details"></aside>
+    </div>
+
+    <section id="log" class="log" hidden>
+      <div class="log-head">
+        <span id="log-title">Simulation output</span>
+        <button id="log-close" class="icon-button" aria-label="Close output">✕</button>
+      </div>
+      <pre id="log-lines"></pre>
+    </section>
+
+    <footer class="status">
+      <span id="status-install"></span>
+      <span id="status-assets"></span>
+      <span id="status-engine"></span>
+      <span class="spacer"></span>
+      <span id="status-running"></span>
+      <button id="log-toggle" class="link-button">Output</button>
+    </footer>
+
+    <div id="toast" class="toast" hidden></div>
+  </body>
+</html>

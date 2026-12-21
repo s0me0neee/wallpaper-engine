@@ -3182,6 +3182,20 @@ scenes above one core, none above 1.6). The four below 60, all GPU-bound: ex8 52
 - The masked-pass whitelist is two shaders; `shake`, `waterflow` and
   `foliagesway` are the next candidates, each needing its own identity check.
 
+### 14.8 The library UI
+
+The "library view" and "Tauri app" rows of §14.2, first cut, in `ui/`. It is a browser and a
+launcher only: it scans what WE itself would list (Workshop content in every Steam library, WE's
+`myprojects` and `defaultprojects`), shows each wallpaper's preview, tags and why it cannot play,
+and spawns `simulate` in its own process — so a scene that crashes the renderer cannot take the
+browser down, the same separation §14.3 decided for the daemon. The desktop mode is left out on
+purpose until the daemon exists; launching it from the UI today would tie the background to the
+UI's lifetime, the thing §14.3 rules out.
+
+Open: no per-wallpaper property overrides yet (§14.2, persisted state); unpacked scenes (`defaultprojects`, no `scene.pkg`) need the archive
+layer to read a directory before they can play; the engine binary is found beside the UI or in the
+repo's `target/release`, not yet shipped as a Tauri sidecar.
+
 ## 15. Next round: script-controlled animation, then the rest of §4.37's list
 
 Agreed 2026-10-02: build real animation control in the script host first, then work down the open items

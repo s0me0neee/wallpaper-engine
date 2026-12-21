@@ -1,0 +1,37 @@
+[package]
+name = "wallpaper-engine-ui"
+version = "0.1.0"
+description = "Library browser for the wallpaper-engine renderer"
+edition = "2024"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+# `protocol-asset` serves the wallpapers' own preview images straight from disk.
+tauri = { version = "2", features = ["protocol-asset"] }
+tauri-plugin-opener = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Steam's install and library folders, including the libraryfolders.vdf ones on other drives.
+steamlocate = "2.1"
+# The simulate child: one thread reads its output while another may kill it.
+duct = "1"
+which = "8"
+anyhow = "1"
+
+[lints.clippy]
+pedantic = { level = "deny", priority = -1 }
+unwrap_used = "deny"
+todo = "deny"
+panic = "deny"
+exit = "deny"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
+opt-level = 3
+strip = true
+
+[dev-dependencies]
+tempfile = "3"

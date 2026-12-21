@@ -42,6 +42,24 @@ portable already. Both have been built and run on Linux too (Hyprland/Wayland, M
 EGL pbuffer `export` and a `simulate` dump work unchanged once winit/glutin-winit get their Linux
 windowing features, which `Cargo.toml` enables for non-macOS Unix only.
 
+### The library UI (`ui/`)
+
+```bash
+cargo build --release                      # the UI launches this build's `simulate`
+cd ui && pnpm install && pnpm tauri dev    # or `pnpm tauri build --debug --no-bundle`
+(cd ui/src-tauri && cargo clippy --all-targets && cargo test)
+```
+
+A Tauri 2 app (vanilla TS front end, pnpm) and its own crate, not a workspace member, with the same
+clippy lints. It lists what Wallpaper Engine would — Steam's Workshop folder for app 431960 in every
+library (`steamlocate`), plus WE's `projects/myprojects` and `projects/defaultprojects` — and runs
+`wallpaper-engine simulate` as a child process, one at a time, its output in the Output drawer. Stock
+assets come from `WE_ASSETS`, else `<WE install>/assets`, else none, and then the child also has
+`WE_ASSETS` removed so "stand-ins" means stand-ins. The engine binary is `WALLPAPER_ENGINE_BIN`, else
+beside the UI executable, else this repo's `target/release`, else `PATH`. Wallpaper (desktop) mode is
+deliberately not wired in yet. The bundled default projects are unpacked scenes with no `scene.pkg`,
+so they list as unplayable.
+
 ### Debugging subcommands
 
 The CLI carries the tools each layer was built with; reach for them before adding new scaffolding.
