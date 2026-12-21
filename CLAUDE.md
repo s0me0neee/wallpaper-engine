@@ -277,6 +277,8 @@ evidence.
   point is a bone plus an offset; a child hangs from it (3492627662's hair and hand).
 - **A `"shape": "quad"` object is a canvas-sized transparent layer**, composited additively: WE's light
   shafts, whose `DIRECTDRAW` pass draws the rays itself.
+- **A sampler's annotation default can be a real file** in WE's assets (`gradient/gradient_iridescent`);
+  as a black stand-in it coloured `lightshafts`' rays black.
 
 ### Verification
 

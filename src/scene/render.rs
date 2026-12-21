@@ -769,11 +769,7 @@ fn resolve_slot_texture(
             return Ok((pass::upload_repeating_texture(gl, &noise)?, size, None));
         }
 
-        let texture_path = format!("materials/{name}.tex");
-        let bytes = archive.read(&texture_path).with_context(|| format!("reading {texture_path}"))?;
-        let tex = crate::tex::parse_bytes(&bytes).with_context(|| format!("parsing {texture_path}"))?;
-        let mipmap = crate::tex::largest_mipmap(&tex)?;
-        let decoded = crate::tex::decode_rgba(&tex, mipmap).with_context(|| format!("decoding {texture_path}"))?;
+        let decoded = read_texture(archive, name)?;
         let size = (decoded.width(), decoded.height());
         let support = want_support.then(|| red_support(&decoded));
         return Ok((pass::upload_texture(gl, &decoded)?, size, support));
@@ -784,9 +780,25 @@ fn resolve_slot_texture(
         let size = (noise.width(), noise.height());
         return Ok((pass::upload_repeating_texture(gl, &noise)?, size, None));
     }
+    // A stock default such as `lightshafts`' `gradient/gradient_iridescent` is a real file in WE's assets; as a
+    // black stand-in it coloured every ray black, which drew the shafts as a dark veil (3409595232).
+    if let Some(decoded) = default_name.filter(|name| builtin_solid(name).is_none()).and_then(|name| read_texture(archive, name).ok()) {
+        let size = (decoded.width(), decoded.height());
+        let support = want_support.then(|| red_support(&decoded));
+        return Ok((pass::upload_texture(gl, &decoded)?, size, support));
+    }
     let builtin = default_name.and_then(builtin_solid).unwrap_or([0, 0, 0, 255]);
     let support = (builtin[0] > 0).then_some([0.0, 0.0, 1.0, 1.0]);
     Ok((pass::solid_texture(gl, builtin)?, (1, 1), Some(support)))
+}
+
+/// `materials/<name>.tex`, from the package or else WE's assets, decoded.
+fn read_texture(archive: &mut Archive, name: &str) -> Result<RgbaImage> {
+    let texture_path = format!("materials/{name}.tex");
+    let bytes = archive.read(&texture_path).with_context(|| format!("reading {texture_path}"))?;
+    let tex = crate::tex::parse_bytes(&bytes).with_context(|| format!("parsing {texture_path}"))?;
+    let mipmap = crate::tex::largest_mipmap(&tex)?;
+    crate::tex::decode_rgba(&tex, mipmap).with_context(|| format!("decoding {texture_path}"))
 }
 
 /// Every non-sampler uniform's value, ready for `pass::DrawCall.floats`.
