@@ -1121,7 +1121,7 @@ impl App<'_> {
         let assets = static_scene.assets.as_deref();
         let mut layers = Vec::with_capacity(static_scene.items.len());
         let shake = compose::Shake::of(scene);
-        let gains = shake.map(|_| compose::camera_gains(scene)).unwrap_or_default();
+        let gains = if shake.is_some() { compose::camera_gains(scene) } else { Vec::new() };
         let mut tweak_values = Vec::new();
 
         // Start from what the static pass could not settle, then drop every
