@@ -278,6 +278,13 @@ annotation gets a slider for free.
 `egui_glow` depends on and 0.x crates don't unify across minor versions —
 confirmed a clean drop-in with no code changes elsewhere.
 
+**Removed (2026-10-02).** The panel, `Tweakable` and the `overrides` slice are
+gone, and `egui`/`egui_glow` with them: settings belong to the front end
+(§14.1, §14.8), and the knobs WE itself shows a user are `project.json`'s
+`general.properties`, which already reach the scene, not raw shader ranges.
+A chain that reads no `g_Time` is now simply drawn once. `glow` stays at 0.17;
+nothing forces it there any more.
+
 ### 4.7 Multi-layer scenes: what's still missing
 
 `papers/scene_example2` is the concrete case (§13's "scope gap" scene): 12
@@ -2763,9 +2770,8 @@ assign wallpapers per monitor.
   `render::gpu`, and `simulate.rs`'s redraw loop almost unchanged — the work
   is new window plumbing, not new rendering.
 - **Front end (Tauri).** A webview app for the parts WE's own UI covers:
-  library browsing with thumbnails, a settings panel per wallpaper (the same
-  tweakables `simulate`'s `egui` panel already exposes, just in a web UI
-  instead), per-monitor assignment, autostart.
+  library browsing with thumbnails, a settings panel per wallpaper (its
+  `project.json` user properties), per-monitor assignment, autostart.
 
 ### 14.2 What's missing to get there
 
@@ -2779,7 +2785,7 @@ loop works, not any of the "act like a real wallpaper" behaviour:
 | **Multi-monitor** | `simulate` opens exactly one window on the default display. A real backend needs one window per `NSScreen`, independently sized, reacting to displays connecting/disconnecting/resolution changes. |
 | **Live Video playback, not just Scene** | The GL desktop window only has a renderer for Scene's effect chain. Video-type wallpapers have no live-playback path at all yet — only `export::video`'s file-to-file transcode. Playing one as a live desktop background needs a decode-and-blit loop (e.g. `ffmpeg-next` decoding into a texture) alongside `EffectChain::render`. |
 | **A control channel** | The CLI today is one-shot: run, do one thing, exit. A background renderer the Tauri UI can drive live (switch wallpaper, drag a slider, pause) needs a persistent process with some IPC — a local socket, or Tauri's own command bridge — that doesn't exist yet. |
-| **Persisted state** | Which wallpaper is active per monitor, per-wallpaper tweakable overrides (the `egui` panel's values currently reset every run), and any autostart-at-login flag all need saving and reloading — no config file exists yet. |
+| **Persisted state** | Which wallpaper is active per monitor, per-wallpaper property overrides, and any autostart-at-login flag all need saving and reloading — no config file exists yet. |
 | **A library view** | `info` reports on one wallpaper at a time. Nothing today scans a folder of many wallpapers and produces a browsable list with a thumbnail, title, and type — the data the front end's picker needs. |
 | **Idle/foreground courtesy** | WE pauses rendering when a window is fullscreen over it or the machine is on battery, to avoid burning GPU for nothing. Nothing like that exists — today's renderer always runs full tilt. Not blocking for a first version, but expected of anything calling itself a wallpaper engine. |
 | **The Tauri app itself** | No front-end project exists yet — a from-scratch scaffold, wired to the backend however the control channel above ends up shaped. |

@@ -51,7 +51,7 @@ cargo run --release -- info    papers/scene_example2      # what a wallpaper is,
 cargo run --release -- unpack  papers/scene_example2/scene.pkg -o /tmp/s2
 cargo run --release -- tex     /tmp/s2/materials -o /tmp/tex   # .tex -> PNG, incl. the effect masks
 cargo run --release -- shaders papers/scene_example2 -o /tmp/glsl  # preprocess only, no GPU needed
-cargo run --release -- simulate papers/scene_example2      # live window, egui parameter sliders
+cargo run --release -- simulate papers/scene_example2      # live window
 cargo run --release -- desktop  papers/scene_example2      # same renderer, as the desktop background
 ```
 
@@ -99,8 +99,7 @@ SIMULATE_DUMP=/tmp/frame.png SIMULATE_TIME=2.6 cargo run --release -- simulate p
 ```
 
 It renders the composited frame at a pinned `g_Time` through the *live* pipeline, writes it, and
-exits. Its startup line also reports the tweakable-parameter count and any layer whose effect chain
-failed to compile — a chain silently dropping is the failure mode this catches.
+exits. Its startup lines also report any layer whose effect chain failed to compile — a chain silently dropping is the failure mode this catches.
 It also reports how many of the scene's scripts failed and why; `SIMULATE_CLOCK=<unix seconds>`
 pins the scripts' wall clock (`Date`, `engine.timeOfDay`) so a clock or time-of-day scene can be
 compared against a capture taken at that moment, and `SIMULATE_TRACE=1` prints every scripted
@@ -177,8 +176,8 @@ QuickJS context (`scripting.js` is WE's host API — `engine`, `thisLayer`, `thi
 `WEMath`/`WEVector`/`WEColor`, timers, a pinnable clock), each wrapped in a function of its own as a
 module would be. Every frame it steps them, reads each layer's `visible`/`alpha`/`origin`/`scale`/
 `angles`/`text` back, plays the tracks over that, and re-resolves the parent chain; effect uniforms
-(`effects.N.passes.M.constantshadervalues.KEY`) reach the chain through `render_with`, after the
-panel's tweakables so the wallpaper's own value wins. Scripts see `angles` in degrees. A script that
+(`effects.N.passes.M.constantshadervalues.KEY`) reach the chain through `render_with`, over the
+pass's preset. Scripts see `angles` in degrees. A script that
 throws or overruns its budget is dropped and its value stays where it was.
 
 ### The shader pipeline
@@ -196,8 +195,7 @@ any wallpaper — and is not ours to redistribute. So:
   Conditionals are left to the driver's own compiler.
 - `shader/annotations.rs` — parses the JSON metadata in shader comments
   (`uniform float g_Speed; // {"material":"speed","range":[0.01,50]}`). This drives everything:
-  uniform↔material binding, which combos exist and their defaults, and which parameters get an egui
-  slider for free.
+  uniform↔material binding, and which combos exist and their defaults.
 - `shader/bind.rs` — resolves material values onto uniforms, and derives combo values from which
   texture slots are bound.
 - `shader/hlsl.rs` — workshop shaders are written against HLSL's looser conversions. `relax` always

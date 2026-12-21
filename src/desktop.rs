@@ -19,7 +19,7 @@ use winit::window::Window;
 /// Where a live scene is being drawn.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Presentation {
-    /// A titled, focusable window with the `egui` parameter panel — `simulate`.
+    /// A titled, focusable window — `simulate`.
     Window,
     /// The desktop background, under the icons — `desktop`.
     Background,

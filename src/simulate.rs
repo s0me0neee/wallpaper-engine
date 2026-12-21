@@ -14,8 +14,7 @@
 //! `render::prepare_effect_chain`) happens once when the window opens; only the
 //! per-frame work above repeats. Nothing else Wallpaper Engine feeds a shader —
 //! mouse position, system audio, time of day, now-playing media — is wired up
-//! yet; see plan.md. An `egui` overlay lets you drag any range-annotated shader
-//! parameter away from the wallpaper's own preset, live.
+//! yet; see plan.md.
 
 use crate::desktop::{self, Presentation};
 use crate::export::Resolution;
@@ -34,11 +33,10 @@ use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval
 use glutin_winit::{DisplayBuilder, GlWindow};
 use image::RgbaImage;
 use raw_window_handle::HasWindowHandle;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
 use std::num::NonZeroU32;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use rayon::prelude::*;
@@ -409,7 +407,7 @@ impl LayerTextures {
 /// One scene layer, in z-order, with everything the redraw loop needs.
 struct LiveLayer {
     kind: LiveKind,
-    /// The object's name, for the tweakable panel.
+    /// The object's name, for the profile and roster lines.
     name: String,
     /// The object's index in `scene.objects`, id, and the ids of the other layers its chain samples.
     object_index: usize,
@@ -425,10 +423,8 @@ struct LiveLayer {
     additive: bool,
     /// The layer's own effect chain, compiled once. `None` if it has no effects.
     chain: Option<EffectChain>,
-    /// The panel values `chain`'s output was last drawn with, when `still_chain`.
-    drawn_with: RefCell<Option<Vec<f32>>>,
-    /// This chain's slice of `State::tweak_values`, one entry per tweakable.
-    tweaks: Range<usize>,
+    /// `chain`'s output has been drawn, and so stays as it is when `still_chain`.
+    drawn: Cell<bool>,
     /// The current image: a single texture for `Image`, a re-uploaded ring for
     /// `Puppet` / `Particle`. `None` for `ParticleGpu`, whose pixels are drawn
     /// straight into the shared particle target and never leave the GPU.
@@ -775,15 +771,6 @@ struct State {
     layers: Vec<LiveLayer>,
     /// Indices of the layers another chain samples, each after whatever it samples in turn.
     sampled_order: Vec<usize>,
-    /// `None` on the desktop background, which is click-through and so has
-    /// nothing to drive a slider with.
-    egui: Option<egui_glow::winit::EguiGlow>,
-    /// One live value per tweakable across every chain, concatenated in layer
-    /// order; each `LiveLayer::tweaks` indexes its own span.
-    tweak_values: Vec<f32>,
-    /// `(label, min, max)` per tweakable, in `tweak_values` order — fixed, so
-    /// it is built once rather than reformatted every frame.
-    panel: Vec<(String, f32, f32)>,
     /// Rolling frame counter and per-phase timings for the once-a-second line.
     frames_since: FrameStats,
     /// Frames drawn since the window opened, for `SIMULATE_DUMP`'s warm-up.
@@ -1058,7 +1045,7 @@ impl App<'_> {
         let bloom = compile_bloom(&gl, scene_bloom, width, height, format)?;
         let camera = build_camera(&gl, zoom, width, height, format)?;
 
-        let Built { layers, tweak_values, omissions, particle_scale } = self.build_layers(&gl)?;
+        let Built { layers, omissions, particle_scale } = self.build_layers(&gl)?;
         let particles = compile_particles(&gl, &layers, (width, height), particle_scale)?;
         for note in &omissions {
             println!("  not simulated: {note}");
@@ -1072,12 +1059,7 @@ impl App<'_> {
         if reduced > 0 {
             println!("  {reduced} effect chain(s) run at WE's effect resolution, below the layer's on screen");
         }
-        report_tweakables(&layers, self.presentation);
-        let panel = panel_labels(&layers);
         let sampled_order = sampled_order(&layers);
-
-        let egui = (self.presentation == Presentation::Window)
-            .then(|| egui_glow::winit::EguiGlow::new(event_loop, Arc::clone(&gl), None, None, true));
 
         window.request_redraw();
         Ok(State {
@@ -1101,9 +1083,6 @@ impl App<'_> {
             background,
             layers,
             sampled_order,
-            egui,
-            tweak_values,
-            panel,
             frames_since: FrameStats::new(),
             frames_drawn: 0,
             timers: std::env::var_os("SIMULATE_PROFILE").map(|_| RefCell::new(timer::new())),
@@ -1122,7 +1101,6 @@ impl App<'_> {
         let mut layers = Vec::with_capacity(static_scene.items.len());
         let shake = compose::Shake::of(scene);
         let gains = if shake.is_some() { compose::camera_gains(scene) } else { Vec::new() };
-        let mut tweak_values = Vec::new();
 
         // Start from what the static pass could not settle, then drop every
         // "N effect(s) not applied" note — a chain either runs below or re-adds
@@ -1197,10 +1175,6 @@ impl App<'_> {
             });
 
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);
-            let start = tweak_values.len();
-            if let Some(chain) = &chain {
-                tweak_values.extend(chain.tweakables.iter().map(|tweakable| tweakable.default));
-            }
 
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &kind)?;
@@ -1220,8 +1194,7 @@ impl App<'_> {
                 source: static_scene.sources.contains(&object.id),
                 additive: blend == Blend::Add,
                 chain,
-                drawn_with: RefCell::new(None),
-                tweaks: start..tweak_values.len(),
+                drawn: Cell::new(false),
                 textures,
                 rect,
                 blend_mode: layer_blend_mode(object, item),
@@ -1233,7 +1206,7 @@ impl App<'_> {
             });
         }
 
-        Ok(Built { layers, tweak_values, omissions, particle_scale: gpu_scale })
+        Ok(Built { layers, omissions, particle_scale: gpu_scale })
     }
 }
 
@@ -1623,11 +1596,9 @@ enum Refreshed {
     Shapes(particle::DrawList),
 }
 
-/// `build_layers`' output: the z-ordered layers, the flattened tweakable
-/// values, and the reconciled list of what is still not simulated.
+/// `build_layers`' output: the z-ordered layers and the reconciled list of what is still not simulated.
 struct Built {
     layers: Vec<LiveLayer>,
-    tweak_values: Vec<f32>,
     omissions: Vec<String>,
     /// What fraction of the canvas the shared particle target covers.
     particle_scale: f32,
@@ -1651,10 +1622,9 @@ fn layer_output(
 ) -> Result<Option<glow::Texture>> {
     let Some(textures) = &layer.textures else { return Ok(None) };
     let Some(chain) = &layer.chain else { return Ok(Some(textures.current())) };
-    let tweaks = &state.tweak_values[layer.tweaks.clone()];
     let still = still_chain(layer, chain);
     if still
-        && layer.drawn_with.borrow().as_deref() == Some(tweaks)
+        && layer.drawn.get()
         && let Some(output) = chain.output()
     {
         return Ok(Some(output.texture));
@@ -1686,15 +1656,13 @@ fn layer_output(
         .iter()
         .filter_map(|(binding, pass, uniform)| Some((*pass, uniform.clone(), scripting::floats(values.get(*binding)?)?)));
     let uniforms: Vec<(usize, String, Vec<f32>)> = tracked.chain(scripted).collect();
-    let target = chain.render_with(&state.gl, base, finished, &uniforms, time, tweaks)?;
-    if still {
-        *layer.drawn_with.borrow_mut() = Some(tweaks.to_vec());
-    }
+    let target = chain.render_with(&state.gl, base, finished, &uniforms, time)?;
+    layer.drawn.set(true);
     Ok(Some(target.texture))
 }
 
-/// Whether `chain`'s output depends on nothing but the panel's values: a still image, no `g_Time`, no
-/// scripted or keyframed uniform, no other layer sampled. Such a chain is redrawn only when those move.
+/// Whether `chain`'s output never changes: a still image, no `g_Time`, no scripted or keyframed uniform,
+/// no other layer sampled. Such a chain is drawn once.
 fn still_chain(layer: &LiveLayer, chain: &EffectChain) -> bool {
     matches!(layer.kind, LiveKind::Image)
         && !chain.animated()
@@ -1734,8 +1702,6 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
     if let Some(scripted) = scripted.as_mut() {
         advance_scripts(scripted, scene, time);
     }
-
-    run_panel(state);
 
     let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.px_per_unit)).collect();
     // A layer nobody sees and no chain samples skips its CPU work: a day/night scene's four hidden videos
@@ -1847,12 +1813,6 @@ fn present(state: &mut State) -> Result<()> {
     let window = (size.width as i32, size.height as i32);
     mark(state, || "blit".to_string());
     pass::blit_to_screen(&state.gl, &state.blit, &state.display_quad, state.composite.texture, state.content_size, window, state.fit);
-    if state.egui.is_some() {
-        mark(state, || "egui".to_string());
-    }
-    if let Some(egui) = &mut state.egui {
-        egui.paint(&state.window);
-    }
     if let Some(timers) = &state.timers {
         timer::end_frame(&state.gl, &mut timers.borrow_mut());
     }
@@ -2120,40 +2080,6 @@ fn report_fps(stats: &mut FrameStats) -> bool {
     true
 }
 
-/// Run the egui pass and copy the slider values back into `state.tweak_values`.
-fn run_panel(state: &mut State) {
-    let Some(egui) = &mut state.egui else { return };
-    let panel = &state.panel;
-    let mut values = state.tweak_values.clone();
-    egui.run(&state.window, |ctx| {
-        egui::Window::new("Effect Parameters")
-            .default_open(false)
-            .show(ctx, |ui| {
-                if panel.is_empty() {
-                    ui.label("No tweakable parameters in this scene.");
-                }
-                for ((label, min, max), value) in panel.iter().zip(values.iter_mut()) {
-                    ui.add(egui::Slider::new(value, *min..=*max).text(label));
-                }
-            });
-    });
-    state.tweak_values = values;
-}
-
-/// One `(label, min, max)` per tweakable across every layer's chain, in the
-/// same order as `tweak_values`. Labels are prefixed with the layer name so
-/// sliders from different layers stay apart.
-fn panel_labels(layers: &[LiveLayer]) -> Vec<(String, f32, f32)> {
-    let mut labels = Vec::new();
-    for layer in layers {
-        let Some(chain) = &layer.chain else { continue };
-        for tweakable in &chain.tweakables {
-            labels.push((format!("{} · {}", layer.name, tweakable.label), tweakable.min, tweakable.max));
-        }
-    }
-    labels
-}
-
 /// The composite order, so `SIMULATE_LAYERS` can name an index.
 fn report_layer_roster(layers: &[LiveLayer]) {
     if std::env::var_os("SIMULATE_LAYERS").is_none() {
@@ -2175,18 +2101,6 @@ fn report_layer_roster(layers: &[LiveLayer]) {
             "  [{index:2}] {kind:11} blend {:2} {chain} rect {left},{top} {width}x{height} roll {:.3}  {}",
             layer.blend_mode, layer.roll, layer.name
         );
-    }
-}
-
-fn report_tweakables(layers: &[LiveLayer], presentation: Presentation) {
-    let total: usize = layers.iter().filter_map(|layer| layer.chain.as_ref()).map(|chain| chain.tweakables.len()).sum();
-    if total == 0 {
-        println!("  no tweakable parameters in this scene");
-    } else if presentation == Presentation::Background {
-        // Nothing to drag them with until §14's control channel exists.
-        println!("  {total} tweakable parameter(s), none adjustable on the background");
-    } else {
-        println!("  {total} tweakable parameter(s) — drag them in the Effect Parameters panel");
     }
 }
 
@@ -2213,11 +2127,6 @@ impl ApplicationHandler for App<'_> {
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _id: WindowId, event: WindowEvent) {
         if self.state.is_none() {
             return;
-        }
-        if let Some(state) = &mut self.state
-            && let Some(egui) = &mut state.egui
-        {
-            let _ = egui.on_window_event(&state.window, &event);
         }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
@@ -2287,14 +2196,6 @@ impl ApplicationHandler for App<'_> {
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         state.window.request_redraw();
-    }
-
-    fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
-        if let Some(state) = &mut self.state
-            && let Some(egui) = &mut state.egui
-        {
-            egui.destroy();
-        }
     }
 }
 

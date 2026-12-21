@@ -211,7 +211,7 @@ fn run_layer_chain(
     let base = ChainBase { image: &layer.image, texel_scale: layer.texel_scale, id: layer.object.id };
     let chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
         .context("preparing the effect chain")?;
-    let target = chain.render_with(&gpu.gl, None, finished, &[], time, &[]).context("running the effect chain")?;
+    let target = chain.render_with(&gpu.gl, None, finished, &[], time).context("running the effect chain")?;
     let image = capture::read_rgba(&gpu.gl, target.framebuffer, target.width, target.height)?;
     Ok((image, chain.skipped))
 }
@@ -318,43 +318,6 @@ enum PassTexture {
     Layer(i64),
 }
 
-/// One shader parameter Wallpaper Engine's own Properties panel would show as
-/// a slider — any scalar `float` uniform whose annotation carries a `range`,
-/// e.g. `foliagesway`'s `g_Strength`. `default` is the wallpaper's own preset
-/// value (`scene.json`'s `constantshadervalues`, or the shader's own default
-/// if the scene doesn't override it) — the value a live override replaces.
-pub struct Tweakable {
-    pub label: String,
-    pub min: f32,
-    pub max: f32,
-    pub default: f32,
-    pass_index: usize,
-    uniform_name: String,
-}
-
-/// Every range-annotated scalar float `declarations` names, read back out of
-/// `floats` (already resolved against the wallpaper's own preset) rather than
-/// the shader's own default.
-fn collect_tweakables(declarations: &Declarations, floats: &[(String, Vec<f32>)], pass_index: usize) -> Vec<Tweakable> {
-    declarations
-        .uniforms
-        .iter()
-        .filter(|uniform| uniform.kind == "float")
-        .filter_map(|uniform| {
-            let (min, max) = uniform.range?;
-            let &value = floats.iter().find(|(name, _)| *name == uniform.name)?.1.first()?;
-            Some(Tweakable {
-                label: uniform.material.clone().unwrap_or_else(|| uniform.name.clone()),
-                min,
-                max,
-                default: value,
-                pass_index,
-                uniform_name: uniform.name.clone(),
-            })
-        })
-        .collect()
-}
-
 /// A scene's effect chain, compiled and ready to redraw at any `g_Time`
 /// without touching the archive, the shader preprocessor, or the GL compiler
 /// again — the point of splitting this out of the old one-shot renderer is
@@ -365,7 +328,6 @@ pub struct EffectChain {
     /// The layer image uploaded at prepare time, for `PassTexture::LayerBase`
     /// when the caller does not re-feed one.
     base: glow::Texture,
-    pub tweakables: Vec<Tweakable>,
     /// Effects left out of the chain because this renderer cannot run them, one
     /// note each — the caller folds these into its omissions.
     pub skipped: Vec<String>,
@@ -407,8 +369,7 @@ impl EffectChain {
     /// final pass's target. `base`, when given, is read as `g_Texture0` instead
     /// of the texture baked in at prepare time: a puppet-warp layer's image
     /// changes every frame, so its chain's input has to be re-fed each frame
-    /// rather than uploaded once. `overrides` gives a live value for each of
-    /// `self.tweakables`, in order; `&[]` keeps the wallpaper's own presets.
+    /// rather than uploaded once.
     ///
     /// `layers` holds the current images of the other layers this chain samples, by object id; one it
     /// lacks reads as this chain's own base.
@@ -419,7 +380,6 @@ impl EffectChain {
         layers: &HashMap<i64, glow::Texture>,
         uniforms: &[(usize, String, Vec<f32>)],
         time: f32,
-        overrides: &[f32],
     ) -> Result<&pass::Target> {
         // Over a still base, a pass that copies its input outside `region` only has to redraw where it or
         // any pass before it can have changed: everywhere else its target still holds last frame's pixels,
@@ -443,14 +403,7 @@ impl EffectChain {
             floats.push(("g_PointerPosition".to_string(), vec![0.5, 0.5]));
             // Camera parallax's smoothed cursor, at rest in the centre (`depthparallax` reads it).
             floats.push(("g_ParallaxPosition".to_string(), vec![0.5, 0.5]));
-            for (tweakable, &value) in self.tweakables.iter().zip(overrides) {
-                if tweakable.pass_index == pass_index
-                    && let Some(entry) = floats.iter_mut().find(|(name, _)| *name == tweakable.uniform_name)
-                {
-                    entry.1 = vec![value];
-                }
-            }
-            // A script's value is the wallpaper's own and wins over the panel's.
+            // A script's or keyframe track's value replaces the preset.
             for (_, name, value) in uniforms.iter().filter(|(index, _, _)| *index == pass_index) {
                 match floats.iter_mut().find(|(uniform, _)| uniform == name) {
                     // A script's number spreads over a vector uniform, as it does over a vector property.
@@ -522,7 +475,6 @@ pub fn prepare_effect_chain(
     let mut current = base_texture;
     let mut current_size = (width, height);
     let mut passes = Vec::new();
-    let mut tweakables = Vec::new();
     let mut skipped = Vec::new();
 
     for &(effect_index, effect) in effects {
@@ -613,9 +565,6 @@ pub fn prepare_effect_chain(
                 let mut floats = uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues);
                 floats.extend(uniform_floats(&fragment_declarations, &effect_pass.constantshadervalues));
 
-                tweakables.extend(collect_tweakables(&vertex_declarations, &floats, passes.len()));
-                tweakables.extend(collect_tweakables(&fragment_declarations, &floats, passes.len()));
-
                 floats.extend(resolutions);
 
                 let ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues)
@@ -646,7 +595,7 @@ pub fn prepare_effect_chain(
         }
         bail!("{}", skipped.join("; "));
     }
-    Ok(EffectChain { quad, passes, base: base_texture, tweakables, skipped, drawn: Cell::new(false) })
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false) })
 }
 
 /// The pixel size a pass renders at: its `fbos` entry's scale divides the
