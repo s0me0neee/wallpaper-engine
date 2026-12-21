@@ -25,7 +25,8 @@ scenes at this panel's size, at or above native WE on the same Iris Xe.
   comparison tools, every fix they found with its measured effect, where the
   library sits, and the ranked open list. Read it before touching fidelity.
   §4.33 is camera parallax, measured on native WE on Windows; §4.34 text size,
-  silent captures, and roll's direction; §4.35 camera shake; §4.36 alpha squared and frame 0.
+  silent captures, and roll's direction; §4.35 camera shake; §4.36 alpha squared and frame 0;
+  §4.37 ten user-reported scenes against Proton, with §15 the round planned after it.
 - §14.7 — performance: the WE comparison on the same GPU, what each fix bought,
   and what is still open.
 - `CLAUDE.md` — commands, the debugging hooks (`SIMULATE_DUMP`, `_LAYERS`,
@@ -2398,6 +2399,42 @@ its timing too closely.
 
 ---
 
+### 4.37 Ten wallpapers reported as wrong (2026-10-02)
+
+A user list of seven scenes that "look very wrong" and three "missing effects", each compared against its
+Proton capture (`we_compare`'s single-frame helpers, t = 3 s and 6 s). Eight renderer fixes came out of it;
+a sweep of every captured scene against the previous build moved 23 frame pairs up (by as much as +12 dB),
+4 down (at most −0.64 dB) and left 105 within ±0.3 dB.
+
+| fix | evidence |
+|---|---|
+| `g_TexelSize` bound (one texel of `g_Texture0`) | `bokeh_blur` divided by it: 3498185307 16.4 → 26.9, 3358871872 11.5 → 22.9, 3375392695 20.3 → 32.5 |
+| puppets skin against the stored bind matrices, with euler X/Y as axis flips | 3340796436's girl, cut into pieces and moved after binding, 21.9 → 24.3; 3490034653's halo (bound turned π about X) stays put |
+| `attachment` hangs a child from an `MDAT0001` point | 3492627662's hair and hand, 13.4 → 16.9 |
+| a rolled composition layer copies its rolled rect | 3308867900's `飘动` layers drew rotated slabs of the frame, 15.9 → 20.1 |
+| `"shape": "quad"` is a canvas-sized transparent layer, added | WE's light shafts: Moonlight 24.0 → 26.3 at t=3; additive beat "over" in 5 of 6 frames |
+| sampler defaults that are files are read | `lightshafts`' `gradient/gradient_iridescent` was black, so its rays darkened |
+| `#if` comments are not conditions; HLSL `[loop]`-style attributes dropped | 3749558337's `clipping_mask` and `audio_yuan` compile; the audio ring's white square is gone |
+
+The canvas-sized shape quad is inferred, not read: 3684118271's pair sits at the canvas centre turned a
+quarter turn with one axis scaled 1.545, and 2160 × 1.545 is its 3324-wide canvas to 0.4 %.
+
+**Still open, per scene** (planned in §15):
+
+- 3497488774 (白影轻扬): 26 scripts fail, nearly all in its Noeru Script Library, which drives puppet clips
+  through `getAnimation()` — `frameCount`, `setFrame`, frame and ended callbacks — that the host stubs
+  (`frameCount: 1`). The ground, stump and grass never appear and the clock stays at 12:34. Needs real
+  script-controlled animation layers. Also the 0.5 dB that slipped: its shafts and pose moved.
+- 3438699689 (带你去宇宙): a HUD WE keeps hidden draws in ours. Its pieces are children of a composition
+  layer whose `opacity` pass is driven by `shared.g`; whether WE renders a composition layer's children into
+  it (so the opacity hides them) is unconfirmed.
+- 3749558337: the rain systems (sprite, `spritetrail` and `ropetrail` alike) draw nothing; splashes and fog do.
+- 3778592720 (ATRI): 39 dB against the capture; only the sea's bottom edge moves in WE and not in ours.
+- 3340796436: the girl now assembles but sits right of and larger than WE's.
+- 3498185307: our bokeh is stronger than WE's (the moon blurs), and the date text is smaller.
+- 3516294127: shafts a little stronger and more iridescent than WE's (−0.5 dB against no shafts at all).
+- Attachments are placed at the bone's rest pose; they do not yet follow the bone through its clip.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
@@ -3144,3 +3181,124 @@ scenes above one core, none above 1.6). The four below 60, all GPU-bound: ex8 52
   product decision, not yet taken.
 - The masked-pass whitelist is two shaders; `shake`, `waterflow` and
   `foliagesway` are the next candidates, each needing its own identity check.
+
+## 15. Next round: script-controlled animation, then the rest of §4.37's list
+
+Agreed 2026-10-02: build real animation control in the script host first, then work down the open items
+§4.37 left. Order below is the order to do them in. Every item is measured the way §4.37 was (WE capture vs
+our dump, single frames at t = 3 s and 6 s), and the round closes with a sweep of every capture against the
+build before it — §4.37's sweep is the baseline (132 frame pairs, 66 scenes).
+
+### 15.1 Measuring: keep the helpers
+
+§4.37 ran two throwaway helpers that should live in `tools/` before anything else:
+
+- **`we_side.py <id> [t] [ENV=VALUE ...]`** — one frame of ours beside WE's capture at the same `g_Time`
+  (reusing `we_compare`'s `scene_info`, `first_frame_time`, `decode`, `cover_crop`, `hide_our_windows`), a
+  PSNR, and the startup report saved beside it with `SIMULATE_LAYERS=all` so the roster indices are in hand.
+  Extra `ENV=VALUE` arguments pass through, which is how a layer was isolated (`SIMULATE_LAYERS=6`) and
+  traced (`SIMULATE_TRACE=1`). `BINARY=` picks the build. Note `SIMULATE_LAYERS=1` means "layer 1 only",
+  not "print the roster" — use `all`.
+- **`we_sweep.sh <label> <binary>`** — `we_side` at t = 3 and 6 over every Scene capture, one line per frame,
+  and a summary that lists every pair that moved more than ±0.3 dB. Build the baseline from `HEAD` in a
+  detached worktree with its own `CARGO_TARGET_DIR`.
+
+Run them one at a time: each one adds Hyprland window rules and ends with `hyprctl reload`, so two at once
+can strip the other's hiding rule and put a `simulate` window on the user's screen.
+
+### 15.2 Script-controlled animation
+
+**What scripts reach for.** 19 library scenes call the animation API; 76 values in 18 scenes carry *both* a
+script and a keyframe track. Three different things sit behind it:
+
+| call | what it is | calls in the library |
+|---|---|---|
+| `thisObject.getAnimation()` (also `shared.CAniClass(thisObject…)`) | the keyframe track of the very value the script drives | 83 |
+| `thisLayer.getTextureAnimation()` | a sprite-sheet texture's frames | 25 |
+| `thisLayer.getAnimationLayer(name \| index)`, and scripts on `animationlayers[i].visible`/`rate` whose `thisObject` *is* the layer | a puppet clip | ~28 |
+| `thisLayer.getAnimation()` / `getAnimation("LogoShake")` | the layer's own timeline | 11 |
+
+Methods used, by scenes: `stop` 12, `play` 10, `duration` 8, `setFrame` 6, `rate` 5, `frameCount` 4,
+`getFrame` 4, `addEndedCallback` 3, `blend` 3, `isPlaying` 2, `pause` 2, `removeFrameCallback` 2,
+`playSingleAnimation` 1. Today all of it is a stub (`scripting.js`, `animation()`: `frameCount: 1`, no-op
+methods), which is what kills 3497488774: its Noeru Script Library (NSL 1.4.0) builds a
+`ContinuousAnimation` per value, keys events to frame 0 and to `ani.frameCount`, and throws "An event needs to
+be bound to the last frame" when the stub says the clip is one frame long. 23 of its 26 failures are that, or
+fall out of it. Its tracks are `mode: single`, `startpaused: true` — they hold still until a script plays them.
+
+**Design.**
+
+1. *Loader keeps both.* `hoist_property_scripts` currently gives a value with a script *and* a track to the
+   script alone ("a value that carries a script as well is the script's"). Keep the track too, tied to the
+   script binding, so the host can expose it as that script's `thisObject.getAnimation()`.
+2. *One playback state per animation, owned by the script host.* For each track, puppet animation layer and
+   texture animation: `{ name, fps, frameCount, mode, playing, frame, rate, blend, visible }`, seeded from the
+   scene (`options.startpaused`, `options.mode`, `options.length`/`fps`; the clip's frame count and fps from
+   `puppet.rs`; the texture's frame table). `play/pause/stop/setFrame/getFrame/isPlaying/playSingleAnimation`
+   edit it; `__we.begin(time, dt)` advances every playing one by `dt·fps·rate` *before* the updates run, wraps
+   or holds by mode, and fires `addFrameCallback(frame, fn)` for each frame crossed and `addEndedCallback`
+   on a `single` clip's last frame. `__we.state()` reports each animation's frame back with the layers.
+3. *Rust samples at the script's frame, not the wall clock.* A track with a playback state is sampled at
+   `frame / fps`; a puppet layer's clip at its state's time; a texture animation shows its state's frame.
+   Values with no script keep today's behaviour (§4.31's tracks, `startpaused` honoured).
+4. *Puppet clips need names and layering.* `puppet.rs` reads each clip's name and throws it away ("clip name,
+   unused"); keep it, since `getAnimationLayer('眨眼')` looks clips up by name. And a puppet plays *all* its
+   visible animation layers, not just the first (`model::visible_animation_layer`): a non-additive layer
+   blends toward its pose by `blend`, an additive one adds its offset from its own frame 0. 3492627662's
+   body plays two additive layers; 3490034653's `手` plays a non-additive and an additive one.
+5. *Attachments follow their bone.* With puppet time per frame, `Object::attached` becomes per-frame too:
+   recompute the attachment point from the bone's world transform at the layer's current clip time, and feed
+   it to `anchors_from` the way `simulate` already re-resolves the parent chain for scripts.
+6. *`export` stays published.* The still path keeps today's static values; only the live path plays.
+
+**Done when** 3497488774's script failures go from 26 to 0, its ground, stump and grass appear, and its clock
+runs; every scene among the 19 that use the API is no worse in the sweep; and a scene whose tracks are
+`startpaused` with no script still holds still.
+
+### 15.3 ATRI's missing particles (3778592720)
+
+Reported: at least one particle effect missing. The capture agrees in the one place it disagrees with us at
+all: §4.37's motion map has tiles that move in WE and not in ours along the bottom edge, bottom-left and
+bottom-right — exactly where the two `灰烬大` (`particles/presets/ember.json`) systems sit, at y ≈ −390, just
+below the canvas, one of them mirrored (`scale -1.41 1.77`). So the rising embers are the first suspect.
+
+The preset: `boxrandom` emitter at rate 10, maxcount 40; initializers `lifetimerandom`, `sizerandom`,
+`colorrandom`, `turbulentvelocityrandom`; operators `movement`, `alphafade`, `turbulence`, `oscillatealpha`,
+`sizechange`; one sibling child, `emberglow.json` (rate 1, maxcount 32, the large soft glow).
+Steps: isolate each system (`SIMULATE_LAYERS=2`, `=3`) against the capture's bottom corners over several
+seconds; count live particles (add a `SIMULATE_TRACE` line per system: alive, spawned, culled); check the
+emitter's placement below the canvas (sign of y, the negative x scale), and whether particles are culled as
+they start off-canvas; then `turbulentvelocityrandom`'s direction and magnitude.
+
+### 15.4 Rain that draws nothing (3749558337)
+
+Four rain systems render nothing on their own (`SIMULATE_LAYERS` per layer gave the clear colour), while the
+same scene's splashes and fog do: `Rain downpour` (`sprite`, `sphererandom` at 25000, `oscillateposition`,
+`flags 7`, instanceoverride rate 5 alpha 0.5, visible by `rainonoff1`), `Rain_secondary` (`sprite`,
+`boxrandom` 700, `Rain2.json`), `雨滴屏幕 4k` (`spritetrail`; startup says "rendered without an operator not
+simulated"), `Rope Based Rain` (`ropetrail`). Two plain sprite systems failing points at something shared —
+the material's texture, the emitter's placement, or `flags` — rather than the trail renderers. Same tracing
+as §15.3; then compare against a scene whose rain works.
+
+### 15.5 The overlay WE hides (3438699689)
+
+Its HUD (play/pause/stop, frame lines, a compass) draws in ours and not in WE. The play/pause group hangs
+under `可调整组合层` (650, `composelayer.json`) whose `opacity` pass is scripted to 0 while `shared.g == 0`.
+Hypothesis: WE renders a composition layer's *children* into that composition, so its effects (the opacity)
+apply to them; we draw children as ordinary layers after it. Check before building: survey how many library
+composition layers have children and whether their captures support the hypothesis, then implement and sweep.
+Separately, the compass (`XX`/`YY`, alpha `shared.g == 0 ? 0 : 1`) shows in ours although object 631 sets
+`shared.g = 0` at load; find out why its alpha does not reach the layer.
+
+### 15.6 Smaller residues from §4.37
+
+- **3340796436**: the girl assembles but sits right of and larger than WE's; check `cropoffset`
+  (−750.5, 7.5 on that model, which nothing reads) and the layer's parallax depth (0.6).
+- **3492627662**: the long hair strands at the left are missing (the `右马尾`/`左马尾` subtree, with a
+  workshop `auto_sway` effect), and a speckled block of glyphs sits above the fan.
+- **3498185307**: our bokeh blurs harder than WE's (its moon blurs, WE's does not), and the date text is
+  smaller.
+- **3516294127**: light shafts a little stronger and more iridescent than WE's (−0.5 dB): check which row of
+  the 64×2 gradient is sampled and how the additive composite treats the rays' alpha.
+- **3308867900**: the `TUESDAY` line and the date under the clock are missing.
+- **3497488774**: −0.5 dB in the sweep after the shafts and pose changed; recheck once §15.2 lands.
