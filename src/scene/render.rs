@@ -710,13 +710,19 @@ fn resolve_textures(
     Ok((bound, resolutions, mask))
 }
 
-/// Compile a pass as written, or failing that with its HLSL-only forms rewritten; the first error is the one kept.
+/// Compile a pass as written, or failing that with its HLSL-only forms rewritten, no more than it takes: most
+/// want only the builtins loosened, which cannot change what a line means. The first error is the one kept.
 fn compile_or_repair(gl: &glow::Context, vertex: &str, fragment: &str) -> Result<pass::Program> {
-    pass::compile_program(gl, vertex, fragment).or_else(|error| {
-        pass::compile_program(gl, &crate::shader::hlsl::repair(vertex), &crate::shader::hlsl::repair(fragment)).map_err(|_| {
-            // `SIMULATE_TRACE`: the driver's line numbers are into this source, not the package's.
+    use crate::shader::hlsl::loose_builtins;
+
+    let compiled = pass::compile_program(gl, vertex, fragment);
+    compiled.or_else(|error| pass::compile_program(gl, &loose_builtins(vertex), &loose_builtins(fragment)).map_err(|_| error)).or_else(|error| {
+        let (vertex, fragment) = (crate::shader::hlsl::repair(vertex), crate::shader::hlsl::repair(fragment));
+        pass::compile_program(gl, &vertex, &fragment).map_err(|still| {
+            // `SIMULATE_TRACE`: what the repaired pass fails on; the line numbers are into this source.
             if std::env::var_os("SIMULATE_TRACE").is_some() {
-                for (stage, source) in [("vertex", vertex), ("fragment", fragment)] {
+                eprintln!("    a repaired pass did not compile either: {still:#}");
+                for (stage, source) in [("vertex", &vertex), ("fragment", &fragment)] {
                     eprintln!("    {stage} source of a pass that did not compile:");
                     for (number, line) in source.lines().enumerate() {
                         eprintln!("    {:4}| {line}", number + 1);

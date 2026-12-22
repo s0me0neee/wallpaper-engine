@@ -35,6 +35,7 @@
 
 use regex::Regex;
 use std::collections::{HashMap, HashSet};
+use std::fmt::Write as _;
 use std::sync::OnceLock;
 
 /// Apply every relaxation, innermost constructs first so that the declaration
@@ -179,13 +180,22 @@ fn top_level_chunks(source: &str) -> (Vec<(usize, usize)>, String) {
 /// - `albedo.rgb = mix(albedo, <vec3>, mask)`, a `vec4` blended with a `vec3` into three channels (three
 ///   hue-shift effects); the first argument takes the same swizzle as the target;
 /// - `int bar = step(..); bar *= <float>;`, a compound assignment that HLSL converts and truncates back
-///   into the integer (`Simple_Audio_Bars`); it becomes `bar = int(float(bar) * (..))`;
+///   into the integer (`Simple_Audio_Bars`); it becomes `bar = int(float(bar) * float(..))`;
 /// - `shapeCoord.x += endAngle - startAngle < 0.0;`, a comparison (or a `&&` of them) used as a number in a
-///   compound assignment; it becomes `float(..)`.
+///   compound assignment; it becomes `float(..)`. A bool on its own (`barLeft *= isLeftChannel`) likewise;
+/// - `step(x, 0)`, `clamp(1, a, b)`, `mix(0.5, <vec3>, t)`, `smoothstep(<vec2>, 0.0, <vec2>)`: HLSL promotes
+///   every argument to the widest. NVIDIA's compiler takes no `int` for a `float` here where Mesa does, which
+///   dropped `auto_sway` from 33 layers of the library on it (`loose_builtins`);
+/// - `minAlpha = step(<vec2>, x)`, a wider value assigned to a declared local (`range_scroll`), which HLSL
+///   truncates; it is constructed as the local's type;
+/// - `if (u_flag)` and `spectrum[i]` on a `float`, which HLSL converts;
+/// - `gl_Position` read by a fragment shader, which is where Direct3D keeps what GLSL calls `gl_FragCoord`;
+/// - and preprocessor slips HLSL's compiler shrugs off (`tidy_directives`).
 pub fn repair(glsl: &str) -> String {
+    let glsl = &tidy_directives(glsl);
     // With the combos' `#if`s decided, a local declared one way per branch (`float bar` / `int bar`) has one
     // type, and the typed passes above can act on it.
-    let resolved = resolve_conditionals(glsl).map_or_else(|| glsl.to_string(), |source| relax(&source));
+    let resolved = resolve_conditionals(glsl).map_or_else(|| glsl.clone(), |source| relax(&source));
     // A sampler2D is all WE binds, so texture coordinates past two components are HLSL's truncation.
     let coordinates: HashMap<String, Vec<Option<Type>>> = [("texture", 2), ("textureLod", 3)]
         .into_iter()
@@ -205,12 +215,131 @@ pub fn repair(glsl: &str) -> String {
         types.extend(declared_types(chunk));
         out.push_str(&truncate_call_arguments(&repair_compound_assignments(chunk, &types), &types, &coordinates));
     }
+    loose_builtins(&convert_scalars(&out))
+}
+
+/// Preprocessor lines as HLSL's compiler reads them: a `;` ending a condition or a constant is dropped
+/// (`#elif AUDIOSAMPLES == 32;`, `#define mask 1.0;`), and a macro may be defined again. A name with `__` in it,
+/// which GLSL keeps for itself, loses one of the two (`__vec4`).
+fn tidy_directives(glsl: &str) -> String {
+    static LINE: OnceLock<Regex> = OnceLock::new();
+    static NAME: OnceLock<Regex> = OnceLock::new();
+    static RESERVED: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "fixed literal patterns")]
+    let (line_end, name, reserved) = (
+        LINE.get_or_init(|| Regex::new(r"^(\s*#\s*(?:(?:el)?if\b[^;/]*|define\s+\w+\s+[-\w.]+\s*));\s*(//.*)?$").unwrap()),
+        NAME.get_or_init(|| Regex::new(r"^\s*#\s*define\s+(\w+)").unwrap()),
+        RESERVED.get_or_init(|| Regex::new(r"\b\w*__\w*\b").unwrap()),
+    );
+    let mut defined = HashSet::new();
+    let mut out = String::with_capacity(glsl.len() + 64);
+    for line in glsl.lines() {
+        if let Some(caps) = name.captures(line)
+            && !defined.insert(caps[1].to_string())
+        {
+            out.push_str("#undef ");
+            out.push_str(&caps[1]);
+            out.push('\n');
+        }
+        let line = line_end.replace(line, "$1");
+        // A uniform is bound by its name, and the predefined macros are GLSL's to name so.
+        let line = if line.contains("uniform ") {
+            line
+        } else {
+            let rename = |caps: &regex::Captures| match &caps[0] {
+                kept @ ("__VERSION__" | "__LINE__" | "__FILE__") => kept.to_string(),
+                name => name.replace("__", "_we_"),
+            };
+            reserved.replace_all(&line, rename).into_owned().into()
+        };
+        out.push_str(&line);
+        out.push('\n');
+    }
     out
+}
+
+/// The conversions HLSL makes for a condition, an index and a system value.
+fn convert_scalars(source: &str) -> String {
+    static GROUP: OnceLock<Regex> = OnceLock::new();
+    static POSITION: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "fixed literal patterns")]
+    let (group, position) = (
+        GROUP.get_or_init(|| Regex::new(r"\b(?:if|while)\s*\(|\w\s*\[").unwrap()),
+        POSITION.get_or_init(|| Regex::new(r"\bgl_Position\b").unwrap()),
+    );
+    let mut edits = Vec::new();
+    for found in group.find_iter(source) {
+        let line = source[..found.start()].rfind('\n').map_or(0, |at| at + 1);
+        if in_comment(source, found.start()) || source[line..].trim_start().starts_with('#') {
+            continue;
+        }
+        let (open, kind) = if found.as_str().ends_with('[') { ('[', "int(") } else { ('(', "bool(") };
+        let close = if open == '[' { ']' } else { ')' };
+        let mut depth = 0_i32;
+        let end = source[found.end()..].char_indices().find(|&(_, c)| {
+            depth += i32::from(c == open) - i32::from(c == close);
+            depth < 0
+        });
+        let Some((length, _)) = end else { continue };
+        let inner = source[found.end()..found.end() + length].trim();
+        if inner.is_empty() || inner.bytes().all(|byte| byte.is_ascii_digit()) {
+            continue;
+        }
+        // Around the group rather than over it: a condition may hold an index.
+        edits.push((found.end(), found.end(), kind.to_string()));
+        edits.push((found.end() + length, found.end() + length, ")".to_string()));
+    }
+    let out = splice(source, edits);
+    if out.contains("we_FragColor") { position.replace_all(&out, "gl_FragCoord").into_owned() } else { out }
+}
+
+/// The builtins that take any mix of widths in HLSL, as overloads over every one of them.
+///
+/// NVIDIA's compiler takes no `int` for a `float` in a builtin where Mesa does, and `auto_sway`, 33 layers of the
+/// library, needs nothing else.
+pub fn loose_builtins(source: &str) -> String {
+    const LOOSE: [(&str, usize); 8] =
+        [("step", 2), ("min", 2), ("max", 2), ("pow", 2), ("mod", 2), ("mix", 3), ("clamp", 3), ("smoothstep", 3)];
+    let mut overloads = String::new();
+    let mut names = String::new();
+    for (name, arity) in LOOSE {
+        let calls = |prefix: &str| Regex::new(&format!(r"{prefix}\b{name}\s*\(")).is_ok_and(|pattern| pattern.is_match(source));
+        // One the shader declares itself is its own business.
+        if !calls("") || calls(r"\b(?:float|int|vec[234])\s+") {
+            continue;
+        }
+        let mut define = |result: &str, kinds: &[&str]| {
+            let params: Vec<String> = kinds.iter().zip(["a", "b", "c"]).map(|(kind, param)| format!("{kind} {param}")).collect();
+            let values: Vec<String> = ["a", "b", "c"].iter().take(kinds.len()).map(|param| format!("{result}({param})")).collect();
+            let (params, values) = (params.join(", "), values.join(", "));
+            let _ = writeln!(overloads, "{result} we_{name}({params}) {{ return {name}({values}); }}");
+        };
+        define("float", &["float"; 3][..arity]);
+        if matches!(name, "min" | "max" | "clamp") {
+            define("int", &["int"; 3][..arity]);
+            define("uint", &["uint"; 3][..arity]);
+        }
+        for vector in ["vec2", "vec3", "vec4"] {
+            for wide in 1..1_usize << arity {
+                let kinds: Vec<&str> = (0..arity).map(|at| if wide >> at & 1 == 1 { vector } else { "float" }).collect();
+                define(vector, &kinds);
+            }
+        }
+        let _ = writeln!(names, "#define {name} we_{name}");
+    }
+    // After the directives that must come first.
+    let head = source
+        .match_indices('\n')
+        .map(|(at, _)| at + 1)
+        .take_while(|&end| source[..end].lines().next_back().is_some_and(|line| line.trim().is_empty() || line.starts_with("#version") || line.starts_with("#extension")))
+        .last()
+        .unwrap_or(0);
+    format!("{}{overloads}{names}{}", &source[..head], &source[head..])
 }
 
 /// Run the preprocessor over an assembled shader: macros expanded, dead branches gone, `#version` kept.
 /// `None` when it reports an error, and the source then goes on unresolved.
-fn resolve_conditionals(glsl: &str) -> Option<String> {
+pub fn resolve_conditionals(glsl: &str) -> Option<String> {
     use glsl_lang_pp::processor::event::{DirectiveKind, Event};
 
     let mut out = String::with_capacity(glsl.len());
@@ -231,11 +360,11 @@ fn resolve_conditionals(glsl: &str) -> Option<String> {
     Some(out)
 }
 
-/// The two compound-assignment shapes of `repair`, typed by the chunk's declarations.
+/// `repair`'s assignments, plain and compound, typed by the chunk's declarations.
 fn repair_compound_assignments(source: &str, types: &HashMap<String, Type>) -> String {
     static COMPOUND: OnceLock<Regex> = OnceLock::new();
     let pattern = COMPOUND.get_or_init(|| {
-        Regex::new(r"(?m)^([ \t]*)([A-Za-z_]\w*(?:\.[xyzwrgba]+)?)[ \t]*([-+*])=[ \t]*([^;{}]+);")
+        Regex::new(r"(?m)(^[ \t]*|[;{}][ \t]*)([A-Za-z_]\w*(?:\.[xyzwrgba]+)?)[ \t]*([-+*/]?)=[ \t]*([^=;{}][^;{}]*)")
             .unwrap_or_else(|_| unreachable!("the compound assignment pattern is a literal"))
     });
     pattern
@@ -247,9 +376,15 @@ fn repair_compound_assignments(source: &str, types: &HashMap<String, Type>) -> S
                 && !value.contains(">>")
                 && !value.contains('?');
             match want.kind {
-                Kind::Float if compares => format!("{indent}{target} {op}= {}({value});", spell(want)),
+                // The step of a `for` header, whose `)` is not the value's.
+                _ if value.matches('(').count() != value.matches(')').count() => caps[0].to_string(),
+                _ if op.is_empty() && is_sole_constructor(value, spell(want)) => caps[0].to_string(),
+                _ if op.is_empty() => format!("{indent}{target} = {}({value})", spell(want)),
+                Kind::Float if compares || operand_type(value, types).is_some_and(|given| given.kind == Kind::Bool) => {
+                    format!("{indent}{target} {op}= {}({value})", spell(want))
+                }
                 Kind::Int | Kind::Uint if want.components == 1 && !target.contains('.') => {
-                    format!("{indent}{target} = {}(float({target}) {op} ({value}));", spell(want))
+                    format!("{indent}{target} = {}(float({target}) {op} float({value}))", spell(want))
                 }
                 _ => caps[0].to_string(),
             }
@@ -1435,12 +1570,31 @@ mod tests {
     }
 
     #[test]
+    fn a_repaired_shader_gets_hlsls_conversions() {
+        let out = repair(
+            "#version 330 core\nout vec4 we_FragColor;\nuniform float u_flag;\nuniform float bins[16];\n#define mask 1.0;\n\
+             #define gain 1\n#define gain 2\nvoid main() {\n\tif (u_flag) { discard; }\n\tfloat i = u_flag * mask;\n\
+             \tfloat on = bins[i] * step(i, 0);\n\tbool left = i < 0.5;\n\ton *= left; on *= left;\n\
+             \tvec4 __c = gl_Position;\n\ton = step(u_flag, uv);\n\tfor (int k = 0; k < 4; k += 2) { on += 1.0; }\n}\n",
+        );
+        assert!(out.starts_with("#version 330 core\n"), "got {out}");
+        assert!(out.contains("float we_step(float a, float b) { return step(float(a), float(b)); }"), "got {out}");
+        assert!(out.contains("vec2 we_step(vec2 a, float b)") && out.contains("#define step we_step\n"), "got {out}");
+        assert!(out.contains("if (bool(u_flag))") && out.contains("bins[int(i)]") && out.contains("float bins[16]"), "got {out}");
+        assert_eq!(out.matches("on *= float(left)").count(), 2, "both of the line's assignments: {out}");
+        assert!(out.contains("vec4 _we_c = vec4(gl_FragCoord);"), "got {out}");
+        assert!(out.contains("k += 2)"), "a loop's step is left alone: {out}");
+        assert!(out.contains("\ton = float(step(u_flag, uv));"), "got {out}");
+        assert!(!out.contains("1.0;)") && !out.contains("max("), "got {out}");
+    }
+
+    #[test]
     fn a_repaired_compound_assignment_keeps_the_hlsl_meaning() {
         let source = "void main() {\n\tint bar = int(step(0.5, x));\n\tbar *= 1.0 - smoothstep(0.0, 1.0, y);\n\
             \tvec2 shapeCoord = vec2(0.0);\n\tshapeCoord.x += a - b < 0.0;\n\tshapeCoord.y += 2.0;\n\tfloat clip = 1.0;\n\
             \tclip *= x > 0.0 && y < 1.0;\n}\n";
         let out = repair(source);
-        assert!(out.contains("\tbar = int(float(bar) * (1.0 - smoothstep(0.0, 1.0, y)));"), "got {out}");
+        assert!(out.contains("\tbar = int(float(bar) * float(1.0 - smoothstep(0.0, 1.0, y)));"), "got {out}");
         assert!(out.contains("\tshapeCoord.x += float(a - b < 0.0);"), "got {out}");
         assert!(out.contains("\tshapeCoord.y += 2.0;"), "a float added to a float is left alone: {out}");
         assert!(out.contains("\tclip *= float(x > 0.0 && y < 1.0);"), "got {out}");
