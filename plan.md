@@ -2570,6 +2570,9 @@ turns through a like angle and the trails are arcs of one circle (3354366708, an
 `colorn` twice (3307673833's light; 3497488774 and 3460097090 name both and wear it once; why is unknown). WE's trails
 start almost empty and fill over about 30 s where ours start full.
 
+**Sharpness.** A chain runs at the layer's *authored* size, up or down, and its output is shrunk once, through mipmaps.
+Running it at the size on screen blurred 3354366708.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
@@ -3292,7 +3295,7 @@ none of the five levers above was the first problem, and two things were bugs:
   bit; no WE-capture score moved). No Game No Life 5.8 → 1.0 cores, Shanghai
   3.4 → 1.5.
 - *Chains*: one that reads no `g_Time` over a still image is drawn once (93
-  chains in 29 scenes); a magnified layer's chain runs at WE's effect resolution
+  chains in 29 scenes); a still layer's chain runs at WE's effect resolution, its authored size (§4.40),
   and is stretched, as WE does (ex8's cloud chain 5.8 → 1.3 ms, ex8 39 → 51 fps at
   1440p, WE-capture scores unchanged to 0.01 dB); a masked stock `waterwaves`/
   `twirl` pass over a still base redraws only inside its mask's bounding box

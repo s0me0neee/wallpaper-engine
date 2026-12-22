@@ -1165,7 +1165,7 @@ impl App<'_> {
         }
         let reduced = static_scene_effects(self.static_scene.as_ref());
         if reduced > 0 {
-            println!("  {reduced} effect chain(s) run at WE's effect resolution, below the layer's on screen");
+            println!("  {reduced} effect chain(s) run at WE's effect resolution, not the layer's on screen");
         }
         let sampled_order = sampled_order(&layers);
 
@@ -1358,7 +1358,7 @@ fn spread_rect(rect: (i32, i32, i32, i32), size: (u32, u32), spread: f32) -> ((i
     ((left - (wide - width) / 2, top - (high - height) / 2, wide, high), (grown(size.0), grown(size.1)))
 }
 
-/// How many still layers carry a smaller image for their chain (`StaticImage::effect`).
+/// How many still layers carry an image of another size for their chain (`StaticImage::effect`).
 fn static_scene_effects(static_scene: Option<&compose::StaticScene<'_>>) -> usize {
     static_scene.map_or(0, |scene| {
         scene.items.iter().filter(|item| matches!(item, StaticItem::Image(layer) if layer.effect.is_some())).count()
@@ -1366,7 +1366,7 @@ fn static_scene_effects(static_scene: Option<&compose::StaticScene<'_>>) -> usiz
 }
 
 /// The pixels a layer's chain starts from, and their texel scale: a still layer's chain runs at WE's own
-/// effect resolution when that is smaller, and the compositor stretches its output into the rect on screen.
+/// effect resolution, the authored size, and the compositor fits its output into the rect on screen.
 fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i RgbaImage, (f32, f32)) {
     match &layer.effect {
         Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. }) => (image, *scale),
@@ -1374,7 +1374,7 @@ fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i Rgb
     }
 }
 
-/// What a layer without a chain draws: its full-size pixels, not the smaller ones a chain would have run on.
+/// What a layer without a chain draws: its full-size pixels, not the ones a chain would have run on.
 fn drawn_image(item: &StaticItem, image: Option<RgbaImage>) -> Option<RgbaImage> {
     match item {
         StaticItem::Image(layer) if layer.effect.is_some() => Some(layer.image.clone()),

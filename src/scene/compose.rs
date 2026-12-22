@@ -17,6 +17,7 @@ use super::{particle, puppet, text, video};
 use crate::{export::Resolution, pkg::Archive, render::bloom, tex};
 use anyhow::{Context, Result, bail};
 use glam::{Vec2, Vec3 as GVec3};
+use rayon::prelude::*;
 use image::{Rgba, RgbaImage, imageops};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -170,34 +171,39 @@ pub struct StaticImage<'a> {
     pub roll: f32,
     /// Which way round `image` was turned (`mirror`), for the frames that follow it.
     pub mirror: Anchor,
-    /// For a layer with effects drawn larger than WE runs them: its pixels at WE's effect resolution and
-    /// their texel scale. `simulate` runs the chain over these and stretches the result into the layer's
-    /// rect, as WE does, rather than over `image` (ex8's 3x clouds: 4x the pixels through two blur passes).
+    /// For a layer with effects drawn at another size than WE runs them: its pixels at WE's effect resolution and
+    /// their texel scale. `simulate` runs the chain over these and fits the result into the layer's rect, as WE does,
+    /// rather than over `image` (ex8's 3x clouds: 4x the pixels through two blur passes).
     pub effect: Option<(RgbaImage, (f32, f32))>,
     /// A text layer's box, which `simulate` redraws a scripted string into.
     pub text: Option<text::Frame>,
 }
 
-/// The size WE runs a layer's effects at, and the texel scale left at that size, when it is well under the
-/// layer's `pixels` on screen: an axis drawn magnified (`texel_scale` under 1) shrinks to one texel a pixel.
+/// Past this a side of an effect buffer is left at its size on screen: GL 3.3 promises textures no larger.
+const WIDEST_EFFECT: f32 = 8192.0;
+
+/// The size WE runs a layer's effects at, one texel for each the author drew it with, and the texel scale left at that
+/// size, when it is well away from the layer's `pixels` on screen. A 4K scene on a 1080p display runs them at twice the
+/// pixels a side: shrunk first, 3307673833 and 3492627662 kept 0.4 to 0.7 of the fine detail WE shows.
 #[expect(
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss,
     clippy::cast_precision_loss,
-    reason = "layer sides of at most a few thousand px, scaled down and rounded"
+    reason = "layer sides of at most a few thousand px, scaled and rounded"
 )]
 fn effect_size(pixels: (u32, u32), texel_scale: (f32, f32)) -> Option<((u32, u32), (f32, f32))> {
     let axis = |side: u32, scale: f32| -> (u32, f32) {
-        if scale >= 1.0 {
+        let authored = side as f32 * scale;
+        if authored > WIDEST_EFFECT {
             return (side, scale);
         }
-        let shrunk = ((side as f32 * scale).round() as u32).max(1);
-        (shrunk, side as f32 * scale / shrunk as f32)
+        let authored = (authored.round() as u32).max(1);
+        (authored, side as f32 * scale / authored as f32)
     };
     let ((width, scale_x), (height, scale_y)) = (axis(pixels.0, texel_scale.0), axis(pixels.1, texel_scale.1));
-    // A second image is only worth keeping when it takes a quarter of the pixels or more off the chain.
-    (u64::from(width) * u64::from(height) * 4 <= u64::from(pixels.0) * u64::from(pixels.1) * 3)
-        .then_some(((width, height), (scale_x, scale_y)))
+    // A second image is only worth keeping when it changes the chain's pixels by a quarter or more.
+    let (chain, shown) = (u64::from(width) * u64::from(height), u64::from(pixels.0) * u64::from(pixels.1));
+    (chain * 4 <= shown * 3 || chain * 4 >= shown * 5).then_some(((width, height), (scale_x, scale_y)))
 }
 
 /// A puppet-warp layer: the parsed mesh and everything `warp_frame` needs to
@@ -1071,12 +1077,81 @@ fn to_pixel_size(width: f32, height: f32) -> (u32, u32) {
     (width.round().max(1.0) as u32, height.round().max(1.0) as u32)
 }
 
+/// `texture` shrunk as the GPU shows it to WE: the two mip levels nearest the scale, each sampled linearly, and mixed. At
+/// half size that is every four texels' average, where a resize's wider filter was visibly softer.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "texture sides of at most a few thousand texels, and channels rounded within a byte"
+)]
+fn minified(texture: RgbaImage, width: u32, height: u32) -> RgbaImage {
+    let shrink = (texture.width() as f32 / width as f32).max(texture.height() as f32 / height as f32).max(1.0);
+    let level = shrink.log2();
+    let mut fine = texture;
+    for _ in 0..level as u32 {
+        fine = halved(&fine);
+    }
+    let mix = level.fract();
+    let coarse = (mix > 0.0).then(|| halved(&fine));
+    let mut out = RgbaImage::new(width, height);
+    out.par_chunks_exact_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
+        let v = (y as f32 + 0.5) / height as f32;
+        for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let u = (x as f32 + 0.5) / width as f32;
+            let mut texel = linear_texel(&fine, u, v);
+            if let Some(coarse) = &coarse {
+                texel = texel.lerp(linear_texel(coarse, u, v), mix);
+            }
+            pixel.copy_from_slice(&texel.to_array().map(|channel| channel.round() as u8));
+        }
+    });
+    out
+}
+
+/// The next mip level: each two by two texels' average.
+#[expect(clippy::cast_possible_truncation, reason = "four bytes' average is a byte")]
+fn halved(image: &RgbaImage) -> RgbaImage {
+    let (last_x, last_y) = (image.width() - 1, image.height() - 1);
+    let (width, height) = ((image.width() / 2).max(1), (image.height() / 2).max(1));
+    let mut out = RgbaImage::new(width, height);
+    out.par_chunks_exact_mut(width as usize * 4).zip(0..height).for_each(|(row, y)| {
+        let rows = [(2 * y).min(last_y), (2 * y + 1).min(last_y)];
+        for (pixel, x) in row.as_chunks_mut::<4>().0.iter_mut().zip(0u32..) {
+            let columns = [(2 * x).min(last_x), (2 * x + 1).min(last_x)];
+            let four = rows.map(|y| columns.map(|x| image.get_pixel(x, y).0));
+            for (channel, out) in pixel.iter_mut().enumerate() {
+                *out = ((four.iter().flatten().map(|texel| u32::from(texel[channel])).sum::<u32>() + 2) / 4) as u8;
+            }
+        }
+    });
+    out
+}
+
+/// `image` at `(u, v)`, between the four texels around it, as `GL_LINEAR` clamped to the edge.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "texture coordinates clamped to the image"
+)]
+fn linear_texel(image: &RgbaImage, u: f32, v: f32) -> glam::Vec4 {
+    let (last_x, last_y) = (image.width() - 1, image.height() - 1);
+    let (x, y) = ((u * image.width() as f32 - 0.5).max(0.0), (v * image.height() as f32 - 0.5).max(0.0));
+    let (left, top) = ((x as u32).min(last_x), (y as u32).min(last_y));
+    let at = |x: u32, y: u32| glam::Vec4::from_array(image.get_pixel(x.min(last_x), y.min(last_y)).0.map(f32::from));
+    let across = |y: u32| at(left, y).lerp(at(left + 1, y), x.fract());
+    across(top).lerp(across(top + 1), y.fract())
+}
+
 /// The layer's source texture scaled to its on-canvas pixel extent and tinted.
 fn scaled_tinted(object: &Object, texture: RgbaImage, pixel_width: u32, pixel_height: u32) -> RgbaImage {
     let mut image = if texture.width() == pixel_width && texture.height() == pixel_height {
         texture
+    } else if texture.width() >= pixel_width && texture.height() >= pixel_height {
+        minified(texture, pixel_width, pixel_height)
     } else {
-        // Triangle, not Lanczos: WE samples a mipmapped texture linearly, and its frames are that soft.
+        // Triangle, not Lanczos: WE samples linearly, and its frames are that soft.
         imageops::resize(&texture, pixel_width, pixel_height, imageops::FilterType::Triangle)
     };
     apply_tint(&mut image, object.color, object.brightness, object.alpha);
@@ -2150,6 +2225,27 @@ mod tests {
         let mut layer = RgbaImage::from_pixel(1, 1, Rgba([200, 100, 50, 200]));
         apply_tint(&mut layer, Vec3::splat(1.0), 0.5, 0.5);
         assert_eq!(layer.get_pixel(0, 0).0, [100, 50, 25, 100]);
+    }
+
+    /// Effects run on the pixels the author drew, whichever way the screen scales them.
+    #[test]
+    fn effects_run_at_the_authored_size() {
+        assert_eq!(super::effect_size((960, 540), (2.0, 2.0)), Some(((1920, 1080), (1.0, 1.0))));
+        assert_eq!(super::effect_size((3000, 3000), (0.5, 0.5)), Some(((1500, 1500), (1.0, 1.0))));
+        assert_eq!(super::effect_size((1000, 1000), (1.05, 1.05)), None);
+        assert_eq!(super::effect_size((1920, 1080), (5.0, 1.0)), None, "past what every GPU can hold");
+    }
+
+    #[test]
+    fn a_texture_shrinks_by_averaging_without_moving() {
+        // Alternate black and white columns: half size is flat grey, and a third keeps its place about the middle.
+        let stripes = RgbaImage::from_fn(12, 12, |x, _| Rgba([if x % 2 == 0 { 0 } else { 255 }; 4]));
+        assert!(super::minified(stripes, 6, 6).pixels().all(|pixel| pixel.0 == [128; 4]));
+        let step = RgbaImage::from_fn(12, 12, |x, _| Rgba([if x < 6 { 0 } else { 255 }; 4]));
+        let shrunk = super::minified(step, 4, 4);
+        let row: Vec<u8> = (0..4).map(|x| shrunk.get_pixel(x, 1).0[0]).collect();
+        assert!(row[1].abs_diff(255 - row[2]) <= 1, "{row:?}");
+        assert!(row[0] == 0 && row[3] == 255, "{row:?}");
     }
 
     #[test]

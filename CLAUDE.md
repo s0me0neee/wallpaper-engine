@@ -179,8 +179,8 @@ preprocessor or the GL compiler again — that split is why the live simulator i
 `simulate` departs from `export` in ways that are only about speed (plan.md §14.7), each checked to
 leave the frame the same or closer to WE: puppets are skinned on the GPU (`render/skin.rs`) and 4:2:0
 videos converted on it (`render/yuv.rs`); particles resume each frame from a per-layer `SimCache` on a
-fixed 1/60 s grid, where `export` re-integrates from birth; a magnified still layer runs its chain at
-WE's effect resolution (`StaticImage::effect`); a chain that reads no `g_Time` is drawn once; a masked
+fixed 1/60 s grid, where `export` re-integrates from birth; a still layer runs its chain at
+WE's effect resolution, its authored size (`StaticImage::effect`); a chain that reads no `g_Time` is drawn once; a masked
 stock `waterwaves`/`twirl` pass over a still base redraws only inside its mask; and a layer that is
 hidden or at zero alpha skips its work entirely unless another chain samples it.
 
