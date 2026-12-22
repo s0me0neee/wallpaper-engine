@@ -594,6 +594,47 @@ pub fn camera_gains(scene: &Scene) -> Vec<(f32, f32)> {
         .collect()
 }
 
+/// The turning and scaling a parent chain adds up to, as the columns of a 2×2 matrix.
+///
+/// Scales alone do not multiply once a child is turned inside a parent scaled unevenly: 3438699689's panel border is
+/// lines turned a quarter under a parent of 0.135 × 0.01, and along the wrong axis they came out 13 times too long.
+#[derive(Debug, Clone, Copy)]
+struct Linear {
+    x: (f32, f32),
+    y: (f32, f32),
+}
+
+impl Default for Linear {
+    fn default() -> Self {
+        Linear { x: (1.0, 0.0), y: (0.0, 1.0) }
+    }
+}
+
+impl Linear {
+    fn apply(self, x: f32, y: f32) -> (f32, f32) {
+        (self.x.0 * x + self.y.0 * y, self.x.1 * x + self.y.1 * y)
+    }
+
+    /// With something turned by `roll` and scaled by `scale` inside it.
+    fn then(self, roll: f32, scale: (f32, f32)) -> Self {
+        let (sin, cos) = roll.sin_cos();
+        Linear { x: self.apply(cos * scale.0, sin * scale.0), y: self.apply(-sin * scale.1, cos * scale.1) }
+    }
+
+    /// Correct `anchor`, whose scales are products and whose roll is a sum, to what the matrix does. Any slant is
+    /// dropped, keeping the area: a layer is a turned rectangle. A flip across stays one, not half a turn.
+    fn settle(self, anchor: &mut Anchor) {
+        let width = self.x.0.hypot(self.x.1);
+        if anchor.roll.sin().abs() < 1e-6 && self.x.1.abs() < 1e-6 && self.y.0.abs() < 1e-6 || width < 1e-6 {
+            return;
+        }
+        let across = width.copysign(anchor.scale.x);
+        anchor.scale.x = across;
+        anchor.scale.y = (self.x.0 * self.y.1 - self.x.1 * self.y.0) / across;
+        anchor.roll = (self.x.1 / across).atan2(self.x.0 / across);
+    }
+}
+
 /// Resolve every object's parent chain, index-aligned with `scene.objects`.
 pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
     anchors_from(&scene.objects, Parallax::of(scene), |_, object| Node::of(object))
@@ -630,24 +671,23 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
         }
 
         let mut anchor = Anchor::default();
+        let mut linear = Linear::default();
         for node in chain.iter().rev() {
             // The bone point sits in the parent's frame, so it turns with the parent like any offset.
             if let Some((x, y, roll)) = node.bone {
-                let (sin, cos) = anchor.roll.sin_cos();
-                let (local_x, local_y) = (anchor.scale.x * x, anchor.scale.y * y);
-                anchor.origin.x += cos * local_x - sin * local_y;
-                anchor.origin.y += sin * local_x + cos * local_y;
+                let (dx, dy) = linear.apply(x, y);
+                anchor.origin.x += dx;
+                anchor.origin.y += dy;
+                linear = linear.then(roll, (1.0, 1.0));
                 anchor.roll += roll;
             }
             // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
             // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
-            let (sin, cos) = anchor.roll.sin_cos();
-            let (local_x, local_y) = (anchor.scale.x * node.origin.x, anchor.scale.y * node.origin.y);
-            anchor.origin = Vec3 {
-                x: anchor.origin.x + cos * local_x - sin * local_y,
-                y: anchor.origin.y + sin * local_x + cos * local_y,
-                z: anchor.origin.z + anchor.scale.z * node.origin.z,
-            };
+            let (dx, dy) = linear.apply(node.origin.x, node.origin.y);
+            anchor.origin.x += dx;
+            anchor.origin.y += dy;
+            anchor.origin.z += anchor.scale.z * node.origin.z;
+            linear = linear.then(node.roll, (node.scale.x, node.scale.y));
             anchor.scale = Vec3 {
                 x: anchor.scale.x * node.scale.x,
                 y: anchor.scale.y * node.scale.y,
@@ -656,6 +696,7 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
             anchor.roll += node.roll;
             anchor.visible &= node.visible;
         }
+        linear.settle(&mut anchor);
         anchors.push(anchor);
     }
     anchors
@@ -1809,6 +1850,25 @@ mod tests {
         let anchors = resolve_anchors(&scene);
         assert!((anchors[1].origin.x - 960.0).abs() < 1e-3, "got {}", anchors[1].origin.x);
         assert!((anchors[1].origin.y - 640.0).abs() < 1e-3, "got {}", anchors[1].origin.y);
+    }
+
+    #[test]
+    fn a_child_turned_inside_an_uneven_parent_scales_along_its_own_axes() {
+        // 3438699689's border: a line turned a quarter, 12.84 long and 0.07 thick, under a 0.135 × 0.01 parent.
+        let scene = scene_of(
+            r#"[{"id":1,"scale":"0.13469 0.01 1.0"},
+                {"id":2,"parent":1,"scale":"12.84253 0.07425 1.0","angles":"0.0 0.0 -1.5707964"},
+                {"id":3,"scale":"-1.0 1.0 1.0"},{"id":4,"parent":3,"angles":"0.0 0.0 0.3"}]"#,
+        );
+        let anchors = resolve_anchors(&scene);
+        let near = |got: f32, want: f32| assert!((got - want).abs() < 1e-4, "got {got}, not {want}");
+        near(anchors[1].scale.x, 0.128_425);
+        near(anchors[1].scale.y, 0.010_001);
+        near(anchors[1].roll, -std::f32::consts::FRAC_PI_2);
+        // Seen in a mirror, a turn goes the other way.
+        near(anchors[3].scale.x, -1.0);
+        near(anchors[3].scale.y, 1.0);
+        near(anchors[3].roll, -0.3);
     }
 
     #[test]
