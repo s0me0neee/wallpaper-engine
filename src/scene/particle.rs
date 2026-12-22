@@ -230,7 +230,9 @@ enum Emitter {
         distancemax: model::Vec3,
         #[serde(default = "in_plane")]
         directions: model::Vec3,
-        /// Per axis, which side of the origin to stay on: `0 0 1` puts the snow between the canvas and the viewer.
+        /// Per axis, which side of the origin to stay on: `0 0 1` puts the snow between the canvas and the viewer. Only 1
+        /// and -1 say a side: 2994243715's rain asks for `10 10 10` and in its preview falls on every side, half as
+        /// thick as when kept to one (3.1 % of the picture lit by more than 4 levels, ours 3.1 % and before that 7.7 %).
         #[serde(default)]
         sign: model::Vec3,
         /// How fast a particle leaves the middle, any way as likely as any other: `directions` shapes the sphere and not
@@ -249,7 +251,7 @@ enum Emitter {
     BoxRandom {
         #[serde(default)]
         origin: model::Vec3,
-        #[serde(default = "vec3_one")]
+        #[serde(default = "box_extent")]
         distancemax: model::Vec3,
         #[serde(default = "vec3_one")]
         directions: model::Vec3,
@@ -262,6 +264,12 @@ enum Emitter {
     },
     #[serde(other)]
     Unknown,
+}
+
+/// A box emitter's `distancemax` when it names none. No preset of the library's 174 writes 256 out, and at 256 the shooting
+/// stars of 3497595750 come down all over its sky, as in its preview; 2911866381's all fell down one line at 1.
+fn box_extent() -> model::Vec3 {
+    model::Vec3::splat(256.0)
 }
 
 /// A sphere emitter naming no `directions` fills a disc.
@@ -877,7 +885,7 @@ fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> (Vec3, Vec3) {
             // thick in the middle as to the sides, where this gives 1.8 and an even distance 2.5.
             let radius = rpow(rng, distancemin.x, distancemax.x, 0.5);
             let way = rand_unit(rng, directions.z == 0.0);
-            let sided = |off: f32, sign: f32| if sign == 0.0 { off } else { off.abs().copysign(sign) };
+            let sided = |off: f32, sign: f32| if (sign.abs() - 1.0).abs() < 1e-3 { off.abs() * sign } else { off };
             let way = Vec3::new(sided(way.x, sign.x), sided(way.y, sign.y), sided(way.z, sign.z));
             let launch = if *speedmin == 0.0 && *speedmax == 0.0 { 0.0 } else { rrange(rng, *speedmin, *speedmax) };
             (xyz(*origin) + way * xyz(*directions) * radius, way * launch)
@@ -1617,8 +1625,8 @@ fn sprite_of<'a>(
 ///
 /// A sheet plays `sequencemultiplier` times in a life, however long its frames say they last: stock lightning has 64 frames
 /// for a life of 0.2 to 0.3 s, and `birds` 30 for 25 s, a wingbeat of 1.2 a second. `randomframe` instead freezes each
-/// particle on a cell of its own. `n` is the particle's global emission index, so the choice is stable across
-/// frames without storing anything.
+/// particle on a cell of its own, and the preset's `flags & 2` cuts from frame to frame. `n` is the particle's global
+/// emission index, so the choice is stable across frames without storing anything.
 fn sheet_cells(preset: &Preset, cells: usize, through: f32, salt: u64, n: u64) -> (usize, usize, f32) {
     if cells <= 1 {
         return (0, 0, 0.0);
@@ -1635,6 +1643,9 @@ fn sheet_cells(preset: &Preset, cells: usize, through: f32, salt: u64, n: u64) -
     let at = (through * plays).fract() * cells as f32;
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most the cell count, and positive")]
     let cell = (at as usize).min(cells - 1);
+    if preset.flags & 2 != 0 {
+        return (cell, cell, 0.0);
+    }
     (cell, (cell + 1).min(cells - 1), at.fract())
 }
 
@@ -2487,6 +2498,24 @@ mod tests {
     }
 
     #[test]
+    fn a_sign_other_than_one_names_no_side() {
+        let p = preset(r#"{"emitter":[{"name":"sphererandom","distancemax":100,"directions":"1 1 1","sign":"10 10 -1"}]}"#);
+        let mut rng = seed(1, 7);
+        let at: Vec<Vec3> = (0..64).map(|_| emitter_sample(&p.emitter[0], &mut rng).0).collect();
+        assert!(at.iter().any(|at| at.x < 0.0) && at.iter().any(|at| at.y < 0.0) && at.iter().all(|at| at.z <= 0.0));
+        assert!(at.iter().all(|at| at.length() < 100.1), "and stretches nothing");
+    }
+
+    #[test]
+    fn a_box_that_gives_no_size_is_not_a_point() {
+        let p = preset(r#"{"emitter":[{"name":"boxrandom","directions":"1 5 0"}]}"#);
+        let mut rng = seed(1, 7);
+        let at: Vec<Vec3> = (0..64).map(|_| emitter_sample(&p.emitter[0], &mut rng).0).collect();
+        let reach = at.iter().fold(Vec3::ZERO, |most, at| most.max(at.abs()));
+        assert!((200.0..=256.0).contains(&reach.x) && (1000.0..=1280.0).contains(&reach.y) && reach.z == 0.0, "{reach}");
+    }
+
+    #[test]
     fn an_emitter_direction_mask_flattens_the_sphere() {
         // `"1 0.2 0"` is a flat horizontal band; ignoring it emits a circle.
         let p = preset(r#"{"emitter":[{"name":"sphererandom","distancemax":100,"directions":"1 0.2 0","rate":1}]}"#);
@@ -2777,6 +2806,13 @@ mod tests {
         assert!((first, second) == (3, 4) && (mix - 0.25).abs() < 1e-3);
         let (first, second, _) = cells(15.5 / 480.0);
         assert_eq!((first, second), (15, 15));
+    }
+
+    #[test]
+    fn a_sheet_can_ask_to_cut_between_its_frames() {
+        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"flags":2}"#, 16);
+        let (first, second, mix) = sheet_cells(&p, 16, 3.25 / 16.0, 0, 0);
+        assert!((first, second) == (3, 3) && mix == 0.0);
     }
 
     #[test]

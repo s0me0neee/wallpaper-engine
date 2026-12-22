@@ -355,7 +355,7 @@ fn gpu_particle(
         let shading = particle::shading(&presets, &table, slot);
         let refraction = match &shading {
             Some(shading) if shading.refracts => {
-                let upload = |(image, zero)| anyhow::Ok((pass::upload_texture(gl, image)?, zero));
+                let upload = |(image, zero)| anyhow::Ok((mesh::upload_texture(gl, image, false)?, zero));
                 Some(particles::Refraction { normal: shading.normal.map(upload).transpose()?, amount: shading.amount })
             }
             _ => None,

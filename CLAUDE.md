@@ -320,6 +320,8 @@ evidence.
   each frame fading into the next (plan.md §4.41).
 - **A negative scale mirrors what a layer's effects made**, not the picture they start from: masks and centres are the
   picture's own (`compose::flips`, plan.md §4.41).
+- **An emitter's `sign` names a side only at 1 or -1** (rain writes `10 10 10`), a box emitter without `distancemax` reaches
+  256 a side, and a preset's `flags & 2` cuts between sheet frames instead of fading (§4.41).
 - **Without `perspectiveoverridefov`, perspective particles are seen at 95°**, not at the scene's `fov` (§4.41, inferred).
 - **A particle system's `starttime` is a head start, not a delay**, and `alphafade`'s times are fractions of a life:
   in until `fadeintime`, out *from* `fadeouttime` (plan.md §4.39).

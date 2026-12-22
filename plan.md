@@ -2622,11 +2622,19 @@ particles were.
 
 2742178624, 2772653062 and 2240586573 have no recording of WE; the rules above come from scenes that do, bar the last.
 
-A second round of comparisons:
+A second round (3669681034, 3450697231, 2994243715, 2911866381):
 
 | finding | evidence |
 |---|---|
 | **A mirrored layer is turned after its effects**, not before | 3450697231's two rings of cards: `spin`'s centre is the picture's own, and so mapped both lie on one point behind the angel, where WE's cards circle; ours circled out to the sides |
+| **A box emitter naming no `distancemax` reaches 256 a side** | inferred: no preset writes 256 out, and 3497595750's shooting stars then cross its sky as in its preview. At the 1 we had, 2911866381's all fell down one line |
+| **An emitter's `sign` means a side only at 1 or -1** | 2994243715's rain writes `10 10 10`. Lit by more than 4, 10 and 15 levels, its preview has 3.1, 1.1 and 0.6 % of the picture, ours 3.1, 1.2 and 0.6 %, and kept to one side 7.7, 3.3 and 1.8 %. 3749558337's recording agrees by region |
+| A preset's `flags & 2` cuts between a sheet's frames instead of fading | not checked against a recording |
+| Refraction maps are mipmapped like the sprites they go with | WE's textures carry them; a slight change |
+
+3669681034's shafts were found as bright as WE's: `lightshafts`' arithmetic fits its preview best at a strength of exactly 1.
+They drift over many minutes, so two runs begun at different times differ. `oscillateposition`'s `mask` stays a plain
+multiplier: read as at most 1, too little of 3749558337's rain reaches the upper sky.
 
 ## 5. The `common.h` problem
 
