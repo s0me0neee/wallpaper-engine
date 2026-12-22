@@ -566,6 +566,8 @@ struct LiveLayer {
     /// the entire field about the canvas centre instead of about the emitter —
     /// that rotation belongs in the placement and is applied there.
     roll: f32,
+    /// See `compose::StaticImage::flip`.
+    flip: (bool, bool),
     /// A keyframe track on the layer's alpha (and its place in `Object::tracks`), and the static value already
     /// baked into its pixels — the compositor multiplies by their ratio so a
     /// fading layer fades. `scene_example8`'s intro watermark is one.
@@ -1303,8 +1305,7 @@ impl App<'_> {
                         *note != format!("{}: keyframe animation not applied", model::label(puppet.object))
                     });
                     let (image, left, top) = compose::warp_frame(puppet, 0.0);
-                    let rect = rect_of(left, top, &image);
-                    let size = image.dimensions();
+                    let (rect, size) = (rect_of(left, top, &image), image.dimensions());
                     let skin = Box::new(skin::build(gl, &puppet.puppet, &puppet.texture, size)?);
                     let kind = LiveKind::Puppet { item: index, skin };
                     (Some(image), size, rect, puppet.blend, kind, puppet.object, puppet.texel_scale)
@@ -1378,6 +1379,7 @@ impl App<'_> {
                 blend_mode: object.color_blend_mode,
                 backdrop,
                 roll: item_roll(item),
+                flip: if let StaticItem::Image(layer) = item { layer.flip } else { (false, false) },
                 alpha_track: alpha_track(object),
                 alpha_static: object.alpha,
                 camera,
@@ -1687,6 +1689,14 @@ fn apply_camera(state: &State) {
     );
 }
 
+/// A layer's rectangle as its quad is drawn: from the far side back, along each axis it is mirrored on
+/// (`compose::StaticImage::flip`).
+fn mirrored((left, top, width, height): (i32, i32, i32, i32), (across, down): (bool, bool)) -> (i32, i32, i32, i32) {
+    let (left, width) = if across { (left + width, -width) } else { (left, width) };
+    let (top, height) = if down { (top + height, -height) } else { (top, height) };
+    (left, top, width, height)
+}
+
 /// Draw one finished layer into the composite under its blend mode.
 ///
 /// `premultiplied` is true for what was drawn onto transparent black: the
@@ -1721,7 +1731,7 @@ fn composite_one(
         &state.compositor,
         target,
         source,
-        place.rect,
+        mirrored(place.rect, layer.flip),
         backdrop_area,
         layer.additive,
         layer.blend_mode,
@@ -2130,7 +2140,7 @@ impl Stack<'_> {
         if layer.chain.is_none() {
             mesh::shrink_smoothly(&self.state.gl, source, matches!(layer.kind, LiveKind::Image) && layer.drawn.replace(true));
         }
-        let world = stand * flat_place(layer.rect, self.state.content_size);
+        let world = stand * flat_place(mirrored(layer.rect, layer.flip), self.state.content_size);
         let blend = if layer.additive { Blend::Add } else { Blend::Over };
         mesh::draw(&self.state.gl, depth.space, target, None, world, depth.eye, &mesh::Paint::flat(source, alpha, blend, premultiplied));
         true
@@ -2163,7 +2173,9 @@ impl Stack<'_> {
             content = group;
         }
         mark(state, || format!("{} copy", layer.name));
-        pass::copy_region(gl, &state.region_copy, region, content.texture, state.content_size, place.rect, place.roll, *isolated);
+        // Read as mirrored as it will be drawn: the frame comes back the right way round, and only the effects are turned.
+        let rect = mirrored(place.rect, layer.flip);
+        pass::copy_region(gl, &state.region_copy, region, content.texture, state.content_size, rect, place.roll, *isolated);
         Ok(())
     }
 }

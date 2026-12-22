@@ -318,6 +318,8 @@ evidence.
 - **An object's `rate` override is how fast its particle system plays**, children included, not how much it emits; `speed`
   scales velocity and spin. A sprite sheet plays `sequencemultiplier` times in a particle's life, not by its frame times,
   each frame fading into the next (plan.md §4.41).
+- **A negative scale mirrors what a layer's effects made**, not the picture they start from: masks and centres are the
+  picture's own (`compose::flips`, plan.md §4.41).
 - **Without `perspectiveoverridefov`, perspective particles are seen at 95°**, not at the scene's `fov` (§4.41, inferred).
 - **A particle system's `starttime` is a head start, not a delay**, and `alphafade`'s times are fractions of a life:
   in until `fadeintime`, out *from* `fadeouttime` (plan.md §4.39).

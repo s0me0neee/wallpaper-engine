@@ -19,6 +19,7 @@ use anyhow::{Context, Result, bail};
 use glam::{Mat4, Vec2, Vec3 as GVec3};
 use rayon::prelude::*;
 use image::{Rgba, RgbaImage, imageops};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -57,6 +58,8 @@ pub struct PreparedLayer<'a> {
     pub texel_scale: (f32, f32),
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
+    /// See `StaticImage::flip`. A puppet's raster is turned already.
+    pub flip: (bool, bool),
     /// For a puppet with effects, whose chain runs before the warp.
     pub warp: Option<Box<Unwarped>>,
 }
@@ -181,8 +184,8 @@ pub struct StaticImage<'a> {
     pub video: Option<Vec<u8>>,
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
-    /// Which way round `image` was turned (`mirror`), for the frames that follow it.
-    pub mirror: Anchor,
+    /// Whether the finished layer is drawn mirrored, across and down (`flips`). `image` is not: effects run before it.
+    pub flip: (bool, bool),
     /// For a layer with effects drawn at another size than WE runs them: its pixels at WE's effect resolution and
     /// their texel scale. `simulate` runs the chain over these and fits the result into the layer's rect, as WE does,
     /// rather than over `image` (ex8's 3x clouds: 4x the pixels through two blur passes).
@@ -233,8 +236,8 @@ pub struct StaticPuppet<'a> {
     pub margin: (f32, f32),
     /// See `StaticImage::texel_scale`.
     pub texel_scale: (f32, f32),
-    /// Where the layer sits, for `mirror` to flip each fresh raster by.
-    pub mirror: Anchor,
+    /// Which way each fresh raster is turned (`flips`).
+    pub flip: (bool, bool),
     pub blend: Blend,
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
@@ -448,22 +451,26 @@ pub fn apply_tint(layer: &mut RgbaImage, color: Vec3, brightness: f32, alpha: f3
     }
 }
 
-/// Flip `image` along each axis the object's accumulated scale is negative on.
+/// Which axes the object's accumulated scale is negative on, and so mirrors it along.
 ///
-/// A negative scale mirrors in Wallpaper Engine, and 32 wallpapers in a real
-/// Workshop library mirror 101 layers that way, often through a parent group
-/// (`组件镜像`, "component mirror"). The extent is taken as a magnitude and the
-/// content flipped here, which is scale-then-rotate as the compositor's roll expects.
-fn mirror(image: &mut RgbaImage, anchor: &Anchor) {
-    if anchor.scale.x < 0.0 {
+/// 32 wallpapers in a real Workshop library mirror 101 layers that way, often through a parent group (`组件镜像`,
+/// "component mirror"). The extent is taken as a magnitude and what the layer comes to is turned round as it is drawn,
+/// after its effects, whose masks and centres are the picture's own: 3450697231's two rings of cards spin about one
+/// point behind the angel, and about two points well to its sides when the picture was mirrored first.
+fn flips(anchor: &Anchor) -> (bool, bool) {
+    (anchor.scale.x < 0.0, anchor.scale.y < 0.0)
+}
+
+fn mirror(image: &mut RgbaImage, flip: (bool, bool)) {
+    if flip.0 {
         imageops::flip_horizontal_in_place(image);
     }
-    if anchor.scale.y < 0.0 {
+    if flip.1 {
         imageops::flip_vertical_in_place(image);
     }
 }
 
-/// The layer's extent in scene units, from `size` when given; a magnitude, see `mirror`.
+/// The layer's extent in scene units, from `size` when given; a magnitude, see `flips`.
 fn extent(object: &Object, anchor: &Anchor, texture: &RgbaImage) -> (f32, f32) {
     // Texture dimensions, nowhere near f32's 2^24 exact-integer range.
     #[expect(clippy::cast_precision_loss, reason = "image dimensions, nowhere near 2^24")]
@@ -830,7 +837,6 @@ fn static_composition<'a>(
     #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
     let full = (canvas.ortho.width as f32, canvas.ortho.height as f32);
     let (extent_x, extent_y) = match object.size {
-        // A magnitude and no flip: the content is the frame beneath, sampled in screen space.
         Some(size) if !fullscreen && size.x > 0.0 && size.y > 0.0 => {
             ((size.x * anchor.scale.x).abs(), (size.y * anchor.scale.y).abs())
         }
@@ -867,7 +873,7 @@ fn static_composition<'a>(
         texel_scale: texel_scale(canvas, if fullscreen { (1.0, 1.0) } else { (anchor.scale.x, anchor.scale.y) }),
         video: None,
         roll: anchor.roll,
-        mirror: *anchor,
+        flip: if fullscreen { (false, false) } else { flips(anchor) },
         effect: None,
         text: None,
     })
@@ -906,7 +912,8 @@ fn static_text<'a>(
         texel_scale: texel_scale(canvas, (anchor.scale.x, anchor.scale.y)),
         video: None,
         roll: anchor.roll,
-        mirror: *anchor,
+        // `text::draw` turns its glyphs itself.
+        flip: (false, false),
         effect: None,
     })
 }
@@ -975,7 +982,7 @@ fn static_solid<'a>(
         texel_scale: scale,
         video: None,
         roll: anchor.roll,
-        mirror: *anchor,
+        flip: flips(anchor),
         effect,
         text: None,
     })
@@ -1234,7 +1241,7 @@ fn static_image_or_puppet<'a>(
                     rect_left,
                     rect_top,
                     texel_scale: texel_scale(canvas, (anchor.scale.x, anchor.scale.y)),
-                    mirror: *anchor,
+                    flip: flips(anchor),
                     blend,
                     roll: anchor.roll,
                 })));
@@ -1247,13 +1254,10 @@ fn static_image_or_puppet<'a>(
     let scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
     let effect = model::visible_effects(object).next().and_then(|_| effect_size((pixel_width, pixel_height), scale)).map(
         |((width, height), effect_scale)| {
-            let mut image = scaled_tinted(object, texture.clone(), width, height);
-            mirror(&mut image, anchor);
-            (image, effect_scale)
+            (scaled_tinted(object, texture.clone(), width, height), effect_scale)
         },
     );
-    let mut image = scaled_tinted(object, texture, pixel_width, pixel_height);
-    mirror(&mut image, anchor);
+    let image = scaled_tinted(object, texture, pixel_width, pixel_height);
     Ok(Some(StaticItem::Image(StaticImage {
         object,
         image,
@@ -1265,7 +1269,7 @@ fn static_image_or_puppet<'a>(
         texel_scale: scale,
         video,
         roll: anchor.roll,
-        mirror: *anchor,
+        flip: flips(anchor),
         effect,
         text: None,
     })))
@@ -1358,11 +1362,9 @@ fn load_sheet(archive: &mut Archive, model_path: &str) -> Option<Arc<tex::Sheet>
     tex::Sheet::new(tex::parse_bytes(&archive.read(&path).ok()?).ok()?).map(Arc::new)
 }
 
-/// Frame `index` of an animated layer at `size`: placed, tinted and mirrored as its first one was.
+/// Frame `index` of an animated layer at `size`: placed and tinted as its first one was.
 pub fn sheet_frame(layer: &StaticImage, sheet: &tex::Sheet, index: usize, size: (u32, u32)) -> Result<RgbaImage> {
-    let mut image = scaled_tinted(layer.object, sheet.cell(index)?, size.0, size.1);
-    mirror(&mut image, &layer.mirror);
-    Ok(image)
+    Ok(scaled_tinted(layer.object, sheet.cell(index)?, size.0, size.1))
 }
 
 /// Read and parse a puppet `.mdl`, rejecting an empty mesh.
@@ -1384,7 +1386,7 @@ pub struct Warp {
     map: (f32, f32, f32, f32),
     rect_px: (f32, f32),
     margin: (f32, f32),
-    mirror: Anchor,
+    flip: (bool, bool),
 }
 
 impl Warp {
@@ -1397,7 +1399,7 @@ impl Warp {
             map: puppet::rect_map(&item.puppet, item.object.size.map(|size| (size.x, size.y))),
             rect_px: item.rect_px,
             margin: item.margin,
-            mirror: item.mirror,
+            flip: item.flip,
         }
     }
 
@@ -1416,7 +1418,7 @@ impl Warp {
             ((margin.0 + u) * rect_px.0, (margin.1 + v) * rect_px.1)
         };
         let mut image = puppet::rasterize(&self.puppet, &self.positions, self.alphas.as_deref(), texture, out_w, out_h, place);
-        mirror(&mut image, &self.mirror);
+        mirror(&mut image, self.flip);
         image
     }
 }
@@ -1467,7 +1469,7 @@ pub fn warp_mesh(item: &StaticPuppet, clips: &[ClipPose]) -> WarpMesh {
     let (rect_px, margin) = (item.rect_px, item.margin);
     let (out_w, out_h) = ((rect_px.0 * (1.0 + 2.0 * margin.0)).ceil(), (rect_px.1 * (1.0 + 2.0 * margin.1)).ceil());
     // `mirror` flips pixel `p` to `side - 1 - p`, which moves a pixel centre `x` to `side - x`.
-    let flip = (item.mirror.scale.x < 0.0, item.mirror.scale.y < 0.0);
+    let flip = item.flip;
     let mut positions = Vec::with_capacity(deformed.len() * 2);
     for &(x, y) in &deformed {
         let px = (margin.0 + u_slope * x + u_intercept) * rect_px.0;
@@ -1770,6 +1772,7 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                 composition: image.composition,
                 texel_scale: image.texel_scale,
                 roll: image.roll,
+                flip: image.flip,
                 warp: None,
             },
             StaticItem::Puppet(puppet) => {
@@ -1785,6 +1788,7 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                     composition: false,
                     texel_scale: puppet.texel_scale,
                     roll: puppet.roll,
+                    flip: (false, false),
                     warp: chain_base(puppet)
                         .map(|(image, texel_scale)| Box::new(Unwarped { image, texel_scale, warp: Warp::of(puppet, time) })),
                 }
@@ -1811,6 +1815,7 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                             texel_scale: (1.0, 1.0),
                             // Rolled inside the simulation, about the emitter.
                             roll: 0.0,
+                            flip: (false, false),
                             warp: None,
                         }
                     }
@@ -1941,9 +1946,13 @@ pub fn flatten(layered: &Layered) -> RgbaImage {
         if layer.composition || layered.sources.contains(&layer.object.id) {
             continue;
         }
-        match rolled(&layer.image, layer.roll) {
+        let mut image = Cow::Borrowed(&layer.image);
+        if layer.flip != (false, false) {
+            mirror(image.to_mut(), layer.flip);
+        }
+        match rolled(&image, layer.roll) {
             Some((image, dx, dy)) => blit(&mut output, &image, layer.left + dx, layer.top + dy, layer.blend),
-            None => blit(&mut output, &layer.image, layer.left, layer.top, layer.blend),
+            None => blit(&mut output, &image, layer.left, layer.top, layer.blend),
         }
     }
     output
@@ -2043,6 +2052,41 @@ mod tests {
             r#"{{"general":{{"orthogonalprojection":{{"width":1920,"height":1080}}}},"objects":{objects}}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_mirrored_layer_is_turned_as_it_is_drawn() {
+        let scene = scene_of(r#"[{"id":1,"origin":"0 0 0","scale":"-1 1 1"},{"id":2,"parent":1,"origin":"0 0 0","scale":"2 -1 1"}]"#);
+        let anchors = resolve_anchors(&scene);
+        assert_eq!((flips(&anchors[0]), flips(&anchors[1])), ((true, false), (true, true)));
+
+        let (red, blue) = (image::Rgba([255, 0, 0, 255]), image::Rgba([0, 0, 255, 255]));
+        let mut picture = RgbaImage::from_pixel(2, 1, red);
+        picture.put_pixel(1, 0, blue);
+        let layer = PreparedLayer {
+            object: &scene.objects[0],
+            image: picture,
+            left: 0,
+            top: 0,
+            blend: Blend::Over,
+            warped: false,
+            warp_error: None,
+            composition: false,
+            texel_scale: (1.0, 1.0),
+            roll: 0.0,
+            flip: (true, false),
+            warp: None,
+        };
+        let layered = Layered {
+            width: 2,
+            height: 1,
+            background: image::Rgba([0, 0, 0, 255]),
+            layers: vec![layer],
+            omissions: Vec::new(),
+            sources: HashSet::new(),
+        };
+        let drawn = flatten(&layered);
+        assert_eq!((*drawn.get_pixel(0, 0), *drawn.get_pixel(1, 0)), (blue, red));
     }
 
     #[test]

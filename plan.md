@@ -2622,6 +2622,12 @@ particles were.
 
 2742178624, 2772653062 and 2240586573 have no recording of WE; the rules above come from scenes that do, bar the last.
 
+A second round of comparisons:
+
+| finding | evidence |
+|---|---|
+| **A mirrored layer is turned after its effects**, not before | 3450697231's two rings of cards: `spin`'s centre is the picture's own, and so mapped both lie on one point behind the angel, where WE's cards circle; ours circled out to the sides |
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
