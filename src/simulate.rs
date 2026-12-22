@@ -251,13 +251,20 @@ fn gpu_particle(
     for slot in 0..particle::sprite_count(&table) {
         // A preset with no sprite still takes a slot: the draw list indexes
         // this by number, so skipping one would shift every sprite after it.
-        let sprite = match particle::sprite_rgba(&presets, &table, slot) {
-            Some(image) => {
-                particles::Sprite { texture: pass::upload_texture(gl, &image)?, size: image.dimensions() }
-            }
-            None => particles::Sprite { texture: pass::solid_texture(gl, [0, 0, 0, 0])?, size: (1, 1) },
+        let (texture, size) = match particle::sprite_rgba(&presets, &table, slot) {
+            Some(image) => (pass::upload_texture(gl, &image)?, image.dimensions()),
+            None => (pass::solid_texture(gl, [0, 0, 0, 0])?, (1, 1)),
         };
-        sprites.push(sprite);
+        let shading = particle::shading(&presets, &table, slot);
+        let refraction = match &shading {
+            Some(shading) if shading.refracts => {
+                let upload = |(image, zero)| anyhow::Ok((pass::upload_texture(gl, image)?, zero));
+                Some(particles::Refraction { normal: shading.normal.map(upload).transpose()?, amount: shading.amount })
+            }
+            _ => None,
+        };
+        let overbright = shading.map_or(1.0, |shading| shading.overbright);
+        sprites.push(particles::Sprite { texture, size, overbright, refraction });
     }
     // Drawing onto the frame means drawing at the frame's resolution — which
     // is also the sharpest these have ever been, the CPU raster having had to
@@ -1047,7 +1054,7 @@ impl App<'_> {
         let camera = build_camera(&gl, zoom, width, height, format)?;
 
         let Built { layers, omissions, particle_scale } = self.build_layers(&gl)?;
-        let particles = compile_particles(&gl, &layers, (width, height), particle_scale)?;
+        let particles = compile_particles(&gl, &layers, (width, height), particle_scale, format)?;
         for note in &omissions {
             println!("  not simulated: {note}");
         }
@@ -1152,7 +1159,7 @@ impl App<'_> {
                     // alpha track scales the layer as a whole, so both need the
                     // system on a layer of its own before it meets the frame.
                     let layered =
-                        layer_blend_mode(system.object, item) != 0 || system.object.alphatrack.is_some();
+                        system.object.color_blend_mode != 0 || system.object.alphatrack.is_some();
                     let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered)?;
                     (None, (static_scene.width, static_scene.height), full_rect, system.blend, kind, system.object, (1.0, 1.0))
                 }
@@ -1179,7 +1186,7 @@ impl App<'_> {
 
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &kind)?;
-            let backdrop = blend_backdrop(gl, object, item, size, (static_scene.width, static_scene.height))?;
+            let backdrop = blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?;
             let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index, &kind));
             layers.push(LiveLayer {
                 kind,
@@ -1198,7 +1205,7 @@ impl App<'_> {
                 drawn: Cell::new(false),
                 textures,
                 rect,
-                blend_mode: layer_blend_mode(object, item),
+                blend_mode: object.color_blend_mode,
                 backdrop,
                 roll: item_roll(item),
                 alpha_track: object.alphatrack.clone(),
@@ -1322,6 +1329,8 @@ struct LiveParticles {
     /// `None` when every particle layer blends straight onto the frame, which
     /// is the common case and costs no memory at all.
     target: Option<pass::Target>,
+    /// The frame as it stood before a refracting system, for its particles to show; `None` when none refracts.
+    behind: Option<pass::Target>,
     /// The target's size as a fraction of the canvas, so a rectangle in target
     /// pixels can be scaled back up to scissor the composite.
     scale: f32,
@@ -1339,6 +1348,7 @@ fn compile_particles(
     layers: &[LiveLayer],
     (width, height): (u32, u32),
     scale: f32,
+    format: pass::Format,
 ) -> Result<Option<LiveParticles>> {
     if !layers.iter().any(|layer| matches!(layer.kind, LiveKind::ParticleGpu { .. })) {
         return Ok(None);
@@ -1347,8 +1357,14 @@ fn compile_particles(
     let layered = layers.iter().any(|layer| {
         matches!(layer.kind, LiveKind::ParticleGpu { ground: particles::Ground::Fresh, .. })
     });
+    let refracts = layers
+        .iter()
+        .any(|layer| matches!(&layer.kind, LiveKind::ParticleGpu { sprites, .. } if particles::refracts(sprites)));
+    let behind = refracts
+        .then(|| pass::Target::with_format(gl, width, height, format).context("allocating the frame refracting particles show"))
+        .transpose()?;
     if !layered {
-        return Ok(Some(LiveParticles { program, target: None, scale }));
+        return Ok(Some(LiveParticles { program, target: None, behind, scale }));
     }
     let scaled = |side: u32| -> u32 {
         #[expect(
@@ -1361,7 +1377,7 @@ fn compile_particles(
     };
     let target = pass::Target::new(gl, scaled(width), scaled(height))
         .context("allocating the particle target")?;
-    Ok(Some(LiveParticles { program, target: Some(target), scale }))
+    Ok(Some(LiveParticles { program, target: Some(target), behind, scale }))
 }
 
 /// Compile the scene's bloom post-process, when it asks for one.
@@ -1494,16 +1510,24 @@ fn composite_particles(
 ) {
     let (Some(live), Some(list)) = (&state.particles, shapes) else { return };
     let alpha = place.alpha;
+    let behind = live.behind.as_ref().filter(|_| particles::refracts(sprites));
+    if let Some(behind) = behind {
+        let (width, height) = state.content_size;
+        #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
+        let all = (0, 0, width as i32, height as i32);
+        pass::copy_region(&state.gl, &state.region_copy, behind, state.composite.texture, state.content_size, all, 0.0);
+    }
+    let behind = behind.map(|target| target.texture);
 
     // Straight onto the frame: the particles *are* the composite, so there is
     // no second pass and the layer's alpha rides on each quad instead.
     if ground == particles::Ground::Over {
-        particles::draw(&state.gl, &live.program, &state.composite, list, sprites, alpha, ground);
+        particles::draw(&state.gl, &live.program, &state.composite, list, sprites, alpha, ground, behind);
         return;
     }
 
     let Some(target) = &live.target else { return };
-    let Some(rect) = particles::draw(&state.gl, &live.program, target, list, sprites, 1.0, ground) else {
+    let Some(rect) = particles::draw(&state.gl, &live.program, target, list, sprites, 1.0, ground, behind) else {
         return;
     };
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
@@ -1547,33 +1571,15 @@ fn item_roll(item: &StaticItem) -> f32 {
     }
 }
 
-/// How this layer meets the frame beneath it, in `weBlendColor`'s numbering.
-///
-/// Normally the object's own `colorBlendMode`. A refracting particle system
-/// overrides it with multiply: `genericparticle.frag` under `#if REFRACT` ends
-/// with `color.rgb *= <frame>`, and multiplying the layer in — `mix(dst,
-/// dst*src, src.a)` — is that same thing one level up, minus the screen-space
-/// offset the normal map would add. It is what makes `scene_example8`'s wet
-/// snow disappear against a dark sky, as it does in Wallpaper Engine, instead
-/// of covering it in white discs.
-fn layer_blend_mode(object: &model::Object, item: &StaticItem) -> i32 {
-    const MULTIPLY: i32 = 2;
-    match item {
-        StaticItem::Particle(system) if system.refract => MULTIPLY,
-        _ => object.color_blend_mode,
-    }
-}
-
 /// A scratch target for the frame beneath a `colorBlendMode` layer, or `None`
 /// when the layer composites plain alpha-over and needs no backdrop.
 fn blend_backdrop(
     gl: &glow::Context,
     object: &model::Object,
-    item: &StaticItem,
     (width, height): (u32, u32),
     canvas: (u32, u32),
 ) -> Result<Option<pass::Target>> {
-    if layer_blend_mode(object, item) == 0 {
+    if object.color_blend_mode == 0 {
         return Ok(None);
     }
     // Capped at the canvas: what gets copied in is `pass::backdrop_rect`, which

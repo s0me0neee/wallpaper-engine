@@ -19,7 +19,7 @@
 //! effect chains already run in.
 
 use crate::render::pass::{self, Program, Target};
-use crate::scene::particle::{DrawList, Shape};
+use crate::scene::particle::DrawList;
 use anyhow::Result;
 use glam::Vec2;
 use glow::HasContext;
@@ -28,6 +28,17 @@ use glow::HasContext;
 pub struct Sprite {
     pub texture: glow::Texture,
     pub size: (u32, u32),
+    /// WE's `g_Overbright`: scales the colour, not the alpha.
+    pub overbright: f32,
+    pub refraction: Option<Refraction>,
+}
+
+/// A `REFRACT` material: its particles show the frame behind them through their colour, bent by a normal map
+/// whose x, y and mask are in red, green and blue (`sprite::NormalMap`).
+#[derive(Clone, Copy)]
+pub struct Refraction {
+    pub normal: Option<(glow::Texture, [f32; 2])>,
+    pub amount: f32,
 }
 
 /// The compiled program and the two buffers a frame's instances stream through.
@@ -39,55 +50,64 @@ pub struct Particles {
 }
 
 /// Per-instance attributes, in the order the vertex shader declares them.
-///
-/// `roll.w` is the sprite's vertical squash after its roll (`Shape::Sprite`).
-/// `roll.z` is the pattern mode, not a third axis: a sprite quad carries its
-/// pattern with it as it rolls, while a trail's pattern stays pinned to the
-/// head's rect in canvas space. That is tiny-skia's own split — `fill_rect`
-/// gets the rotation, `stroke_path` gets the identity — and the tail picking
-/// up the sprite's clamped edge is what makes a trail fade.
 #[repr(C)]
 struct Instance {
-    rect: [f32; 4],
-    roll: [f32; 4],
-    uv_rect: [f32; 4],
+    /// The centre, and the sprite's first and last row shown.
+    place: [f32; 4],
+    /// From the centre to the middle of the right edge, and of the bottom one.
+    axes: [f32; 4],
     color: [f32; 4],
 }
 
-/// Four `vec4` attributes of four bytes each.
-const INSTANCE_STRIDE: i32 = 4 * 4 * 4;
+/// Three `vec4` attributes of four bytes each.
+const ATTRIBUTES: u32 = 3;
+const INSTANCE_STRIDE: i32 = 3 * 4 * 4;
 
 const VERTEX: &str = "#version 330 core\n\
     layout(location = 0) in vec2 a_Corner;\n\
-    layout(location = 1) in vec4 i_Rect;\n\
-    layout(location = 2) in vec4 i_Roll;\n\
-    layout(location = 3) in vec4 i_UvRect;\n\
-    layout(location = 4) in vec4 i_Color;\n\
+    layout(location = 1) in vec4 i_Place;\n\
+    layout(location = 2) in vec4 i_Axes;\n\
+    layout(location = 3) in vec4 i_Color;\n\
     uniform vec2 u_Target;\n\
     out vec2 v_TexCoord;\n\
     out vec4 v_Color;\n\
+    flat out vec4 v_Tangents;\n\
     void main() {\n\
-        vec2 local = a_Corner * i_Rect.zw * 2.0;\n\
-        vec2 rolled = vec2(local.x * i_Roll.x - local.y * i_Roll.y,\n\
-                           (local.x * i_Roll.y + local.y * i_Roll.x) * i_Roll.w);\n\
-        vec2 pixel = i_Rect.xy + rolled;\n\
-        vec2 pattern = mix(local, pixel - i_UvRect.xy, i_Roll.z);\n\
-        v_TexCoord = pattern / (i_UvRect.zw * 2.0) + 0.5;\n\
+        vec2 pixel = i_Place.xy + (i_Axes.xy * a_Corner.x + i_Axes.zw * a_Corner.y) * 2.0;\n\
+        v_TexCoord = vec2(a_Corner.x + 0.5, mix(i_Place.z, i_Place.w, a_Corner.y + 0.5));\n\
         v_Color = i_Color;\n\
+        // `ComputeScreenRefractionTangents`: the particle's right and up as the view sees them, y up.\n\
+        vec2 right = i_Axes.xy / max(length(i_Axes.xy), 1e-6);\n\
+        vec2 up = -i_Axes.zw / max(length(i_Axes.zw), 1e-6);\n\
+        v_Tangents = vec4(right.x, up.x, -right.y, -up.y);\n\
         gl_Position = vec4(pixel / u_Target * 2.0 - 1.0, 0.0, 1.0);\n\
     }\n";
 
-/// `clamp` is `SpreadMode::Pad`: a trail reaches well outside the head's rect
-/// and must find the sprite's edge texel there, not a repeat of it.
 const FRAGMENT: &str = "#version 330 core\n\
     in vec2 v_TexCoord;\n\
     in vec4 v_Color;\n\
+    flat in vec4 v_Tangents;\n\
     out vec4 o_Color;\n\
     uniform sampler2D u_Sprite;\n\
+    uniform sampler2D u_Normal;\n\
+    uniform sampler2D u_Frame;\n\
+    uniform vec2 u_Target;\n\
+    uniform vec2 u_NormalZero;\n\
+    uniform float u_Amount;\n\
+    uniform float u_Overbright;\n\
+    uniform int u_Refract;\n\
     void main() {\n\
         vec4 texel = texture(u_Sprite, clamp(v_TexCoord, 0.0, 1.0));\n\
         float alpha = texel.a * v_Color.a;\n\
-        o_Color = vec4(texel.rgb * v_Color.rgb * alpha, alpha);\n\
+        vec3 color = texel.rgb * v_Color.rgb * u_Overbright;\n\
+        if (u_Refract != 0) {\n\
+            // `genericparticle.frag`: a y-up offset, added to a coordinate whose y runs down.\n\
+            vec3 map = texture(u_Normal, clamp(v_TexCoord, 0.0, 1.0)).rgb;\n\
+            vec2 bend = map.xy * 2.0 - u_NormalZero;\n\
+            bend = v_Tangents.xz * bend.x + v_Tangents.yw * bend.y;\n\
+            color *= texture(u_Frame, gl_FragCoord.xy / u_Target + bend * u_Amount * map.z * v_Color.a).rgb;\n\
+        }\n\
+        o_Color = vec4(color * alpha, alpha);\n\
     }\n";
 
 pub fn compile(gl: &glow::Context) -> Result<Particles> {
@@ -115,7 +135,7 @@ pub fn compile(gl: &glow::Context) -> Result<Particles> {
         gl.vertex_attrib_pointer_f32(0, 2, glow::FLOAT, false, 2 * 4, 0);
 
         gl.bind_buffer(glow::ARRAY_BUFFER, Some(instances));
-        for slot in 0..4 {
+        for slot in 0..ATTRIBUTES {
             let location = 1 + slot;
             gl.enable_vertex_attrib_array(location);
             gl.vertex_attrib_pointer_f32(location, 4, glow::FLOAT, false, INSTANCE_STRIDE, slot.cast_signed() * 4 * 4);
@@ -160,10 +180,13 @@ pub enum Ground {
 
 /// Draw `list` into `target` at `alpha`, returning the rectangle it touched.
 ///
+/// `behind` is a copy of the frame for refracting sprites to show, needed only when `refracts` says so.
+///
 /// `None` means nothing was drawn — an empty system, or one whose particles
 /// have not been emitted yet — and the caller can skip the composite entirely.
 /// On `Ground::Fresh` the target is cleared inside that rectangle only, never
 /// all of it.
+#[expect(clippy::too_many_arguments, reason = "one system's full draw state")]
 pub fn draw(
     gl: &glow::Context,
     particles: &Particles,
@@ -172,6 +195,7 @@ pub fn draw(
     sprites: &[Sprite],
     alpha: f32,
     ground: Ground,
+    behind: Option<glow::Texture>,
 ) -> Option<Rect> {
     let sizes: Vec<(u32, u32)> = sprites.iter().map(|sprite| sprite.size).collect();
     let (instances, batches, bounds) = build(list, &sizes, alpha.clamp(0.0, 1.0));
@@ -204,9 +228,11 @@ pub fn draw(
         if let Some(location) = gl.get_uniform_location(particles.program.handle, "u_Target") {
             gl.uniform_2_f32_slice(Some(&location), &size);
         }
-        if let Some(location) = gl.get_uniform_location(particles.program.handle, "u_Sprite") {
-            gl.uniform_1_i32(Some(&location), 0);
+        for (unit, name) in [(0, "u_Sprite"), (1, "u_Normal"), (2, "u_Frame")] {
+            gl.uniform_1_i32(gl.get_uniform_location(particles.program.handle, name).as_ref(), unit);
         }
+        gl.active_texture(glow::TEXTURE2);
+        gl.bind_texture(glow::TEXTURE_2D, behind);
         gl.active_texture(glow::TEXTURE0);
         gl.enable(glow::BLEND);
 
@@ -221,6 +247,7 @@ pub fn draw(
             let Some(sprite) = sprites.get(batch.sprite) else { continue };
             if bound != Some(batch.sprite) {
                 gl.bind_texture(glow::TEXTURE_2D, Some(sprite.texture));
+                shade(gl, particles, sprite, behind.is_some());
                 bound = Some(batch.sprite);
             }
             if blend != Some(batch.additive) {
@@ -246,8 +273,8 @@ pub fn draw(
                 reason = "instance counts are bounded by the presets' own maxcount"
             )]
             let (base, count) = ((batch.start as i32) * INSTANCE_STRIDE, batch.count as i32);
-            for slot in 0..4 {
-                #[expect(clippy::cast_possible_wrap, reason = "four fixed attribute slots")]
+            for slot in 0..ATTRIBUTES {
+                #[expect(clippy::cast_possible_wrap, reason = "three fixed attribute slots")]
                 let offset = base + slot as i32 * 4 * 4;
                 gl.vertex_attrib_pointer_f32(1 + slot, 4, glow::FLOAT, false, INSTANCE_STRIDE, offset);
             }
@@ -263,6 +290,32 @@ pub fn draw(
         gl.bind_framebuffer(glow::FRAMEBUFFER, None);
     }
     Some(rect)
+}
+
+/// Whether any of a system's sprites shows the frame behind it.
+pub fn refracts(sprites: &[Sprite]) -> bool {
+    sprites.iter().any(|sprite| sprite.refraction.is_some())
+}
+
+/// Set the bound program up for `sprite`'s material, leaving texture unit 0 active.
+fn shade(gl: &glow::Context, particles: &Particles, sprite: &Sprite, behind: bool) {
+    let handle = particles.program.handle;
+    let refraction = sprite.refraction.filter(|_| behind);
+    // Without a normal map nothing bends, whatever the unbound sampler reads.
+    let (normal, zero, amount) = match refraction {
+        Some(Refraction { normal: Some((texture, zero)), amount }) => (Some(texture), zero, amount),
+        _ => (None, [0.0; 2], 0.0),
+    };
+    // Safety: the caller has this program bound on the current context.
+    unsafe {
+        gl.active_texture(glow::TEXTURE1);
+        gl.bind_texture(glow::TEXTURE_2D, normal);
+        gl.active_texture(glow::TEXTURE0);
+        gl.uniform_1_i32(gl.get_uniform_location(handle, "u_Refract").as_ref(), i32::from(refraction.is_some()));
+        gl.uniform_1_f32(gl.get_uniform_location(handle, "u_Amount").as_ref(), amount);
+        gl.uniform_1_f32(gl.get_uniform_location(handle, "u_Overbright").as_ref(), sprite.overbright);
+        gl.uniform_2_f32(gl.get_uniform_location(handle, "u_NormalZero").as_ref(), zero[0], zero[1]);
+    }
 }
 
 /// GL measures the scissor box from the bottom row; our rectangles, like every
@@ -308,74 +361,25 @@ fn build(
         let Some(&sprite) = sizes.get(item.sprite) else { continue };
         let additive = matches!(item.blend, crate::scene::model::Blend::Add);
         let start = instances.len();
-        match &item.shape {
-            Shape::Sprite { center, radius, rotation, squash } => {
-                let half = half_extent(sprite, *radius);
-                instances.push(Instance {
-                    rect: [center.x, center.y, half.x, half.y],
-                    roll: [rotation.cos(), rotation.sin(), 0.0, *squash],
-                    uv_rect: [center.x, center.y, half.x, half.y],
-                    color: [item.color.x, item.color.y, item.color.z, item.weight.clamp(0.0, 1.0) * alpha],
-                });
-                grow(&mut bounds, *center, half.length() * squash.max(1.0));
-            }
-            Shape::Trail { points, radius } => {
-                let Some(head) = points.last() else { continue };
-                let width = radius.max(1.0);
-                let uv = half_extent(sprite, width);
-                for pair in points.windows(2) {
-                    let (from, to) = (pair[0], pair[1]);
-                    let span = to - from;
-                    let length = span.length();
-                    if length <= f32::EPSILON {
-                        continue;
-                    }
-                    let along = span / length;
-                    // Extended by a half-width at each end: tiny-skia strokes
-                    // these with round caps, and a bare segment would leave a
-                    // notch at every joint.
-                    let half = Vec2::new(length.mul_add(0.5, width * 0.5), width * 0.5);
-                    let center = (from + to) * 0.5;
-                    instances.push(Instance {
-                        rect: [center.x, center.y, half.x, half.y],
-                        roll: [along.x, along.y, 1.0, 1.0],
-                        uv_rect: [head.x, head.y, uv.x, uv.y],
-                        color: [item.color.x, item.color.y, item.color.z, item.weight.clamp(0.0, 1.0) * alpha],
-                    });
-                    grow(&mut bounds, center, half.length());
-                }
-            }
-        }
-        let count = instances.len() - start;
-        if count == 0 {
-            continue;
-        }
+        let shape = &item.shape;
+        let down = shape.down_of(sprite);
+        instances.push(Instance {
+            place: [shape.center.x, shape.center.y, shape.rows.0, shape.rows.1],
+            axes: [shape.right.x, shape.right.y, down.x, down.y],
+            color: [item.color.x, item.color.y, item.color.z, item.weight.clamp(0.0, 1.0) * alpha],
+        });
+        grow(&mut bounds, shape.center, shape.right.abs() + down.abs());
         match batches.last_mut() {
-            Some(open) if open.sprite == item.sprite && open.additive == additive => open.count += count,
-            _ => batches.push(Batch { sprite: item.sprite, additive, start, count }),
+            Some(open) if open.sprite == item.sprite && open.additive == additive => open.count += 1,
+            _ => batches.push(Batch { sprite: item.sprite, additive, start, count: 1 }),
         }
     }
     (instances, batches, bounds)
 }
 
-/// The sprite's rect at `radius`: the longer side is `radius`, the sprite's own
-/// aspect sets the other. Squashing a 256x1280 rain streak into a square turns
-/// a falling line into a blob (plan.md §4.10).
-fn half_extent(sprite: (u32, u32), radius: f32) -> Vec2 {
-    #[expect(clippy::cast_precision_loss, reason = "sprite sides are at most a few thousand")]
-    let size = Vec2::new(sprite.0 as f32, sprite.1 as f32);
-    let longest = size.x.max(size.y);
-    if longest <= 0.0 {
-        return Vec2::ZERO;
-    }
-    size * (radius / longest)
-}
-
-/// Extend `bounds` by a quad at `center` whose corners all sit within
-/// `circumradius` — true at any roll, which is why the box is not computed
-/// from the rotated corners.
-fn grow(bounds: &mut Option<(Vec2, Vec2)>, center: Vec2, circumradius: f32) {
-    let (low, high) = (center - circumradius, center + circumradius);
+/// Extend `bounds` by a box reaching `half` to every side of `center`.
+fn grow(bounds: &mut Option<(Vec2, Vec2)>, center: Vec2, half: Vec2) {
+    let (low, high) = (center - half, center + half);
     match bounds {
         Some((min, max)) => {
             *min = min.min(low);
@@ -401,7 +405,7 @@ fn instance_bytes(instances: &[Instance]) -> &[u8] {
 mod tests {
     use super::*;
     use crate::scene::model::Blend;
-    use crate::scene::particle::{DrawItem, DrawList};
+    use crate::scene::particle::{DrawItem, DrawList, Shape};
 
     /// Only the sizes matter to `build`; the textures belong to the draw call.
     const SPRITES: [(u32, u32); 2] = [(256, 1280), (64, 64)];
@@ -414,18 +418,21 @@ mod tests {
         DrawList { canvas_px: (1920, 1080), items, unsupported: Vec::new() }
     }
 
+    fn square(center: Vec2, half: f32) -> Shape {
+        Shape { center, right: Vec2::new(half, 0.0), down: Vec2::new(0.0, half), rows: (0.0, 1.0), aspect: true }
+    }
+
     #[test]
-    fn a_sprite_keeps_its_own_aspect() {
-        // 256x1280 at radius 100 is a 20x100 half-extent, not 100x100 — the
-        // streak/blob distinction §4.10 settled.
-        let half = half_extent(SPRITES[0], 100.0);
-        assert!((half.x - 20.0).abs() < 1e-4, "{half:?}");
-        assert!((half.y - 100.0).abs() < 1e-4, "{half:?}");
+    fn a_sprite_is_as_wide_as_its_size_and_as_tall_as_its_aspect_makes_it() {
+        // `ComputeParticlePosition` scales only the height by the texture's ratio: a 256x1280 streak is five times
+        // as tall as it is wide, not a fifth as wide.
+        let (instances, _, _) = build(&list(vec![item(0, Blend::Add, square(Vec2::ZERO, 20.0))]), &SPRITES, 1.0);
+        assert!((instances[0].axes[0] - 20.0).abs() < 1e-4 && (instances[0].axes[3] - 100.0).abs() < 1e-4);
     }
 
     #[test]
     fn consecutive_items_sharing_a_sprite_and_blend_share_a_draw_call() {
-        let shape = || Shape::Sprite { center: Vec2::new(10.0, 10.0), radius: 4.0, rotation: 0.0, squash: 1.0 };
+        let shape = || square(Vec2::splat(10.0), 4.0);
         let (instances, batches, _) = build(
             &list(vec![
                 item(0, Blend::Add, shape()),
@@ -445,7 +452,7 @@ mod tests {
 
     #[test]
     fn a_blend_change_breaks_the_batch() {
-        let shape = || Shape::Sprite { center: Vec2::ZERO, radius: 4.0, rotation: 0.0, squash: 1.0 };
+        let shape = || square(Vec2::ZERO, 4.0);
         let (_, batches, _) = build(
             &list(vec![item(0, Blend::Add, shape()), item(0, Blend::Over, shape())]),
             &SPRITES,
@@ -455,28 +462,10 @@ mod tests {
     }
 
     #[test]
-    fn a_trail_becomes_one_quad_per_segment() {
-        let points = vec![Vec2::new(0.0, 0.0), Vec2::new(30.0, 0.0), Vec2::new(60.0, 0.0)];
-        let (instances, batches, _) = build(
-            &list(vec![item(1, Blend::Add, Shape::Trail { points, radius: 8.0 })]),
-            &SPRITES,
-            1.0,
-        );
-        assert_eq!(instances.len(), 2);
-        assert_eq!(batches.len(), 1);
-        // Both segments anchor their pattern on the head, which is what makes
-        // the tail fade into the sprite's clamped edge rather than repeat it.
-        assert!((instances[0].uv_rect[0] - 60.0).abs() < 1e-4);
-        assert!((instances[1].uv_rect[0] - 60.0).abs() < 1e-4);
-        // Mode 1: the pattern stays in canvas space as the quad turns.
-        assert!((instances[0].roll[2] - 1.0).abs() < f32::EPSILON);
-    }
-
-    #[test]
     fn the_dirty_rectangle_covers_every_particle_and_stops_at_the_canvas() {
         let items = vec![
-            item(1, Blend::Add, Shape::Sprite { center: Vec2::new(-20.0, 40.0), radius: 10.0, rotation: 0.0, squash: 1.0 }),
-            item(1, Blend::Add, Shape::Sprite { center: Vec2::new(500.0, 400.0), radius: 10.0, rotation: 0.0, squash: 1.0 }),
+            item(1, Blend::Add, square(Vec2::new(-20.0, 40.0), 10.0)),
+            item(1, Blend::Add, square(Vec2::new(500.0, 400.0), 10.0)),
         ];
         let (_, _, bounds) = build(&list(items), &SPRITES, 1.0);
         let (min, max) = bounds.expect("two particles have a bounding box");

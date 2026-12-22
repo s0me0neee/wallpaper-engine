@@ -677,6 +677,8 @@ pub struct InstanceOverride {
     #[serde(default = "one")]
     pub speed: f32,
     #[serde(default = "one")]
+    pub lifetime: f32,
+    #[serde(default = "one")]
     pub alpha: f32,
     /// Multiplies the particle's colour, and goes well past 1: `scene_example8`
     /// drives its orange snow at 10, which is what turns a dim sprite into an
@@ -705,6 +707,7 @@ impl Default for InstanceOverride {
             rate: 1.0,
             size: 1.0,
             speed: 1.0,
+            lifetime: 1.0,
             alpha: 1.0,
             brightness: 1.0,
             colorn: None,
@@ -977,17 +980,24 @@ pub struct MaterialPass {
     /// Combo values the material pins on its shader.
     #[serde(default)]
     pub combos: Map<String, Value>,
+    #[serde(default)]
+    pub constantshadervalues: Map<String, Value>,
 }
 
 /// The texture the layer is actually made of: slot 0 of the first pass.
 pub fn base_texture(material: &Material) -> Option<&str> {
-    material
-        .passes
-        .first()?
-        .textures
-        .first()?
-        .as_deref()
-        .filter(|name| !name.is_empty())
+    texture_slot(material, 0)
+}
+
+/// What the first pass binds at `slot`.
+pub fn texture_slot(material: &Material, slot: usize) -> Option<&str> {
+    material.passes.first()?.textures.get(slot)?.as_deref().filter(|name| !name.is_empty())
+}
+
+/// A number the first pass sets on its shader.
+#[expect(clippy::cast_possible_truncation, reason = "shader values are f32 on the GPU anyway")]
+pub fn shader_value(material: &Material, key: &str) -> Option<f32> {
+    material.passes.first()?.constantshadervalues.get(key)?.as_f64().map(|value| value as f32)
 }
 
 /// How a layer's pixels combine with what is already on the canvas.
@@ -1019,10 +1029,11 @@ pub fn base_blend(material: &Material) -> Blend {
 ///
 /// `genericparticle.frag` under `#if REFRACT` binds `_rt_FullFrameBuffer` and
 /// finishes with `color.rgb *= texSample2D(g_Texture3, refractTexCoord).rgb` —
-/// the particle *multiplies* what is behind it rather than covering it. A white
-/// sprite over a dark sky therefore disappears, which is why `scene_example8`'s
-/// wet snow is invisible in Wallpaper Engine and was a field of white discs
-/// here. Nine of `scene_example6`'s particle materials declare it too.
+/// the particle shows what is behind it, bent by its normal map, rather than
+/// covering it. A white sprite over a dark sky therefore disappears, which is
+/// why `scene_example8`'s wet snow is invisible in Wallpaper Engine and was a
+/// field of white discs here. Nine of `scene_example6`'s particle materials
+/// declare it too.
 pub fn base_refracts(material: &Material) -> bool {
     material.passes.first().is_some_and(|pass| {
         pass.combos.get("REFRACT").and_then(Value::as_i64).unwrap_or(0) != 0

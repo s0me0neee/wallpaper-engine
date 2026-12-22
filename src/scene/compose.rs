@@ -187,9 +187,6 @@ pub struct StaticParticle<'a> {
     pub preset_path: String,
     pub place: particle::Placement,
     pub blend: Blend,
-    /// The system's material refracts, so the layer multiplies the frame
-    /// behind it instead of covering it — see `model::base_refracts`.
-    pub refract: bool,
 }
 
 /// The visible rectangle, in scene units.
@@ -1418,8 +1415,7 @@ fn static_particle<'a>(
     let rendered = particle::render_system(archive, assets, &preset_path, &place, 0.0)
         .with_context(|| format!("simulating {preset_path}"))?;
 
-    let refract = particle::layer_refracts(archive, &preset_path);
-    Ok((StaticParticle { object, preset_path, place, blend, refract }, rendered.unsupported))
+    Ok((StaticParticle { object, preset_path, place, blend }, rendered.unsupported))
 }
 
 /// `omissions_for` flags every object with animation layers as "keyframe

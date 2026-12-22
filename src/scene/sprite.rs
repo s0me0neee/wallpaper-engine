@@ -59,12 +59,14 @@ const EMBEDDED: [(&str, &[u8]); 11] = [
 #[derive(Debug)]
 pub struct Sprite {
     pub frames: Vec<Pixmap>,
+    /// Each frame's `[x, y, width, height]` as fractions of the texture, which a normal map shares.
+    pub cells: Vec<[f32; 4]>,
     /// One full cycle of the sheet, in seconds; 0 when there is nothing to cycle.
     pub seconds: f32,
 }
 
 fn still(pixmap: Pixmap) -> Sprite {
-    Sprite { frames: vec![pixmap], seconds: 0.0 }
+    Sprite { frames: vec![pixmap], cells: vec![[0.0, 0.0, 1.0, 1.0]], seconds: 0.0 }
 }
 
 /// Resolve one texture name to a sprite.
@@ -127,15 +129,60 @@ fn from_tex(bytes: &[u8]) -> Option<Sprite> {
     // The mask test is the *sheet's*, since a single cell can be accidentally
     // opaque in a texture that is not a luminance mask at all.
     let mask = is_coverage_mask(&image);
-    let frames: Vec<Pixmap> = texture
+    #[expect(clippy::cast_precision_loss, reason = "texture sides, far below 2^24")]
+    let (width, height) = (image.width() as f32, image.height() as f32);
+    let (frames, cells): (Vec<Pixmap>, Vec<[f32; 4]>) = texture
         .frames
         .iter()
         .filter_map(|frame| {
             let cell = cut(&image, frame)?;
-            remap(&cell, mask)
+            Some((remap(&cell, mask)?, [frame.x / width, frame.y / height, frame.width / width, frame.height / height]))
         })
-        .collect();
-    (!frames.is_empty()).then_some(Sprite { frames, seconds })
+        .unzip();
+    (!frames.is_empty()).then_some(Sprite { frames, cells, seconds })
+}
+
+/// How a refracting material bends the frame behind its particles: one image per frame of its sprite, holding the
+/// normal's x and y in red and green and the strength it is masked by in blue.
+#[derive(Debug)]
+pub struct NormalMap {
+    pub frames: Vec<image::RgbaImage>,
+    /// What `x` and `y` read, doubled, where the normal points straight out.
+    pub zero: [f32; 2],
+}
+
+impl NormalMap {
+    /// The map as one of its sprite's frames sees it.
+    pub fn frame(&self, cell: usize) -> Option<(&image::RgbaImage, [f32; 2])> {
+        Some((self.frames.get(cell)?, self.zero))
+    }
+}
+
+/// Read the normal map `name`, cut the way `sprite` is, since WE samples both at one coordinate.
+///
+/// The channels are `DecompressNormalWithMask`'s: x in alpha, y in green and the mask in red, but x and y in red and
+/// green for an `RG88`. A compressed x is centred a little low there, and ours follows.
+pub fn normal_map(archive: &mut Archive, name: &str, sprite: &Sprite) -> Option<NormalMap> {
+    let texture = tex::parse_bytes(&archive.read(&format!("materials/{name}.tex")).ok()?).ok()?;
+    let mut image = tex::decode_rgba(&texture, tex::largest_mipmap(&texture).ok()?).ok()?;
+    for pixel in image.pixels_mut() {
+        let [r, g, _, a] = pixel.0;
+        pixel.0 = if texture.format == tex::Format::Rg88 { [r, g, 255, 255] } else { [a, g, r, 255] };
+    }
+    let compressed = matches!(texture.format, tex::Format::Dxt1 | tex::Format::Dxt3 | tex::Format::Dxt5);
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "fractions of a texture side, clamped to it"
+    )]
+    let part = |fraction: f32, side: u32| ((fraction * side as f32).round().max(0.0) as u32).min(side);
+    let frames = sprite.cells.iter().map(|&[x, y, width, height]| {
+        let (sheet_w, sheet_h) = image.dimensions();
+        let (width, height) = (part(width, sheet_w).max(1), part(height, sheet_h).max(1));
+        image::imageops::crop_imm(&image, part(x, sheet_w), part(y, sheet_h), width, height).to_image()
+    });
+    Some(NormalMap { frames: frames.collect(), zero: [if compressed { 0.965 } else { 1.0 }, 1.0] })
 }
 
 #[expect(

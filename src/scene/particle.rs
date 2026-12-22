@@ -38,12 +38,11 @@ use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64Mcg;
 use serde::Deserialize;
 use std::collections::HashMap;
-use std::f32::consts::TAU;
+use std::f32::consts::{FRAC_PI_2, TAU};
 use std::path::Path;
 use super::sprite;
 use tiny_skia::{
-    BlendMode, FilterQuality, LineCap, Paint, PathBuilder, Pattern, Pixmap, Point,
-    PremultipliedColorU8, Rect, SpreadMode, Stroke, Transform,
+    BlendMode, FilterQuality, Paint, Pattern, Pixmap, PremultipliedColorU8, Rect, SpreadMode, Transform,
 };
 
 /// Resolve an initializer's optional bounds: an absent `max` is fixed at `min`,
@@ -75,39 +74,33 @@ const SIM_HZ: f32 = 60.0;
 /// frame (once the cap bites, the step count is fixed and the path stays
 /// frame-to-frame stable, just coarser).
 const MAX_STEPS: u32 = 4096;
-/// Recursion cap for child systems (presets in the wild nest one level).
-const MAX_DEPTH: u32 = 2;
-/// Turbulence-noise sample rate and the pixel speed one unit of noise implies.
-const TURB_INIT_SPEED: f32 = 40.0;
+/// Recursion cap for child systems: WE's own `rain_screen_4k` nests two levels.
+const MAX_DEPTH: u32 = 3;
 /// What a preset's `size` has to be divided by to land on screen, beyond the
-/// object's own scale and the scene's pixels-per-unit.
+/// object's own scale and the scene's pixels-per-unit: a quad is half its
+/// `size` across.
 ///
-/// **Measured, not derived** (plan.md §4.20). Taking `size` at face value draws
-/// `scene_example3`'s fog 2-4x wider than the whole canvas. Three independent
-/// routes give the same correction:
+/// Read off native captures (plan.md §4.20, §4.38). 3689822347's bokeh is
+/// authored 512 to 1025 across a disc that fills 62% of its sprite, so 2 draws
+/// discs of 80 to 160 px at 1080p; Wallpaper Engine's run from about 90 to 140,
+/// where the 3.22 this used to be could reach only 99. 3749558337's rain
+/// disturbs 3.1% of the picture there, 3.2% here at 2 and 2.1% at 2.5.
 ///
-/// - Wallpaper Engine ships 66 preset showcases (`assets/presets/*/preview*/`),
-///   each a small canvas holding one system and nothing else. At no correction,
-///   four of them draw the sprite larger than its own frame — `previewfog1` at
-///   3.2 canvas *widths*. Nobody frames a showcase with the artwork three times
-///   off the edge. The smallest divisor for which **none** of the 66 overflows
-///   is 3.22, and `previewfog1` and `previewfog2` put the ceiling within 4% of
-///   each other from different sizes and different authored scales.
-/// - The veil it causes is +32 levels of white where the capture wants +3.
-///   Deposit goes as area, so 10.2x of area is 3.2x of radius.
-/// - Fitting against five real Wallpaper Engine captures improves all five,
-///   over a peak so flat (0.013 dB across 3.6-4.8) that it cannot choose
-///   between them — so the showcases, not the fit, set the value.
-///
-/// What it *means* is still open, and the precision here is weaker than the
-/// digits suggest: the derivation assumes `previewfog1` fills its frame
-/// exactly, and 90% or 110% instead would swing this between 2.9 and 3.5. That
-/// range covers pi, which is why this is not written as pi.
-const SIZE_DIVISOR: f32 = 3.22;
+/// The 3.22 was the smallest value at which none of WE's own preset showcases
+/// overflows its frame, but a fog bank wider than its frame is just fog.
+const SIZE_DIVISOR: f32 = 2.0;
 
 // ---------------------------------------------------------------------------
 // Preset schema
 // ---------------------------------------------------------------------------
+
+/// A `REFRACT` material's own values.
+#[derive(Debug)]
+struct Refraction {
+    /// `None` without a normal map, where the particle tints what is straight behind it.
+    normal: Option<sprite::NormalMap>,
+    amount: f32,
+}
 
 #[derive(Debug, Deserialize)]
 pub struct Preset {
@@ -128,6 +121,8 @@ pub struct Preset {
     material: String,
     #[serde(default = "one")]
     maxcount: f32,
+    /// How long the system has already been running when the scene opens. Read as a delay, it left 3490034653's sky
+    /// without snow for 15 s; WE shows a system's particles, spread through their lives, from the first frame.
     #[serde(default)]
     starttime: f32,
     /// Blend the preset's own material asks for, resolved at collect time.
@@ -152,6 +147,12 @@ pub struct Preset {
     /// collect time from the material's first texture slot.
     #[serde(skip)]
     sprite: Option<sprite::Sprite>,
+    /// Set when the material refracts the frame behind each particle.
+    #[serde(skip)]
+    refraction: Option<Refraction>,
+    /// `g_Overbright`, which scales the colour and not the alpha.
+    #[serde(skip, default = "one")]
+    overbright: f32,
 }
 
 fn additive() -> model::Blend {
@@ -161,8 +162,34 @@ fn additive() -> model::Blend {
 #[derive(Debug, Deserialize)]
 struct Child {
     name: String,
+    /// What starts it: nothing (it runs beside its parent system), or each of the parent's particles by being alive
+    /// (`eventfollow`), being born (`eventspawn`) or dying (`eventdeath`).
     #[serde(default)]
-    r#type: String,
+    r#type: Option<String>,
+    /// Where it sits in its parent's space. 3307673833's magic circle nests the same swirl twice, once at 0.55.
+    #[serde(default)]
+    origin: Option<model::Vec3>,
+    #[serde(default)]
+    scale: Option<model::Vec3>,
+    #[serde(default)]
+    angles: Option<model::Vec3>,
+    /// How often its event starts it.
+    #[serde(default)]
+    probability: Option<f32>,
+}
+
+impl Child {
+    /// Its placement when it starts at `at`, a point of its parent system's space.
+    fn place(&self, parent: &Placement, at: Vec2) -> Placement {
+        let turn = Vec2::from_angle(self.angles.map_or(0.0, |angles| angles.z));
+        let roll = turn.rotate(Vec2::from(parent.roll));
+        Placement {
+            origin_px: to_screen(parent, at + self.origin.map_or(Vec2::ZERO, xy)),
+            scale: parent.scale * self.scale.map_or(Vec2::ONE, xy),
+            roll: (roll.x, roll.y),
+            ..parent.clone()
+        }
+    }
 }
 
 /// A named point the operators can steer particles toward.
@@ -183,6 +210,9 @@ struct ControlPoint {
 
 #[derive(Debug, Deserialize)]
 #[serde(tag = "name", rename_all = "lowercase")]
+/// `audioprocessingmode` ties an emitter's rate, or an operator's strength, to what the machine is playing. We play
+/// every scene as if in silence, where such an element does nothing: 3450697231's red `reactive Stars` are not there
+/// in a muted capture.
 enum Emitter {
     /// `directions` scales the random unit direction per axis, so the emission
     /// sphere becomes an ellipse: twenty-five of the corpus's thirty-five
@@ -197,8 +227,12 @@ enum Emitter {
         distancemax: model::Vec3,
         #[serde(default = "vec3_one")]
         directions: model::Vec3,
-        #[serde(default = "one")]
+        #[serde(default = "emitter_rate")]
         rate: f32,
+        #[serde(default)]
+        instantaneous: f32,
+        #[serde(default)]
+        audioprocessingmode: u32,
     },
     BoxRandom {
         #[serde(default)]
@@ -207,11 +241,27 @@ enum Emitter {
         distancemax: model::Vec3,
         #[serde(default = "vec3_one")]
         directions: model::Vec3,
-        #[serde(default = "one")]
+        #[serde(default = "emitter_rate")]
         rate: f32,
+        #[serde(default)]
+        instantaneous: f32,
+        #[serde(default)]
+        audioprocessingmode: u32,
     },
     #[serde(other)]
     Unknown,
+}
+
+impl Emitter {
+    /// Whether it waits for sound, which never comes.
+    fn is_silent(&self) -> bool {
+        match self {
+            Emitter::SphereRandom { audioprocessingmode, .. } | Emitter::BoxRandom { audioprocessingmode, .. } => {
+                *audioprocessingmode != 0
+            }
+            Emitter::Unknown => false,
+        }
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -262,11 +312,20 @@ enum Initializer {
         #[serde(default)]
         max: Option<model::Vec3>,
     },
+    /// A launch in a cone about straight up: `scale` 1 opens it to the horizontal on every side, and `offset` turns
+    /// the whole of it, in radians. The stock embers (`0.1`, `-0.5`) climb at a slant and the stock leaves (`0.5`,
+    /// `3`) come down.
     TurbulentVelocityRandom {
         #[serde(default = "one")]
         scale: f32,
         #[serde(default)]
         offset: f32,
+        #[serde(default = "launch_min")]
+        speedmin: f32,
+        #[serde(default = "launch_max")]
+        speedmax: f32,
+        #[serde(default)]
+        audioprocessingmode: u32,
     },
     /// Initial roll about z, in radians.
     ///
@@ -326,19 +385,13 @@ enum Operator {
         #[serde(default)]
         drag: f32,
     },
-    /// An omitted fade time is one second, not zero.
-    ///
-    /// Wallpaper Engine leaves out any field still holding its default, the
-    /// same convention the initializers follow. Of the corpus's forty-four
-    /// `alphafade` operators, twenty-eight name no `fadeouttime` and fourteen
-    /// name neither field — reading those as zero makes the operator a no-op,
-    /// and a no-op is not something a scene serializes fourteen times. An
-    /// *explicit* zero still means no fade, which is the distinction serde's
-    /// `default` draws for free.
+    /// Both times are fractions of the particle's life: it fades in until the first and out from the second to its
+    /// death. None of the library's 457 goes past 1, and 3307673833's glyph (`0.1`, `0.1`, two seconds) flares for
+    /// 0.2 s in WE and wanes for the other 1.8.
     AlphaFade {
-        #[serde(default = "one")]
+        #[serde(default = "half")]
         fadeintime: f32,
-        #[serde(default = "one")]
+        #[serde(default = "half")]
         fadeouttime: f32,
     },
     OscillateAlpha {
@@ -380,17 +433,25 @@ enum Operator {
         #[serde(default = "one")]
         scalemax: f32,
     },
+    /// A push of `speed` units/s² in the direction a flow field has where the particle is. `phase` sets particles
+    /// apart in the field, `timescale` scrolls it.
     Turbulence {
         #[serde(default = "vec3_one")]
         mask: model::Vec3,
-        #[serde(default = "one")]
+        #[serde(default = "flow_scale")]
         scale: f32,
-        #[serde(default)]
+        #[serde(default = "flow_speed_min")]
         speedmin: f32,
-        #[serde(default = "one")]
+        #[serde(default = "flow_speed_max")]
         speedmax: f32,
         #[serde(default)]
+        phasemin: f32,
+        #[serde(default)]
         phasemax: f32,
+        #[serde(default = "flow_timescale")]
+        timescale: f32,
+        #[serde(default)]
+        audioprocessingmode: u32,
     },
     ControlPointAttract {
         /// Which control point to pull toward. Every one of the corpus's seven
@@ -453,6 +514,8 @@ enum Operator {
         speedinner: f32,
         #[serde(default)]
         speedouter: f32,
+        #[serde(default)]
+        audioprocessingmode: u32,
     },
     /// Angular acceleration about z, in radians per second squared.
     AngularMovement {
@@ -469,15 +532,15 @@ enum Operator {
 #[serde(tag = "name", rename_all = "lowercase")]
 enum Renderer {
     Sprite,
-    /// `length` scales the trail by the particle's speed; `maxlength` caps it
-    /// in sprite-widths. Nine corpus renderers write `maxlength` and only five
-    /// write `length` — four name `maxlength` alone, so reading `length` on its
-    /// own leaves those four with no trail at all.
+    /// The sprite turned along the particle's velocity and stretched by its speed times `length`, held between
+    /// `minlength` and `maxlength` (`ComputeParticleTrailTangents`).
     SpriteTrail {
-        #[serde(default)]
+        #[serde(default = "default_trail_length")]
         length: f32,
-        #[serde(default)]
+        #[serde(default = "default_trail_max")]
         maxlength: f32,
+        #[serde(default)]
+        minlength: f32,
     },
     /// A trail through the particle's own recent path rather than straight back
     /// along its velocity, so a curving particle leaves a curve. `length` is in
@@ -494,6 +557,51 @@ enum Renderer {
 
 fn default_segments() -> u32 {
     16
+}
+
+fn default_trail_length() -> f32 {
+    0.05
+}
+
+fn default_trail_max() -> f32 {
+    10.0
+}
+
+// What the two turbulences do with a value left out. 3778592720's embers name no launch speed and no flow scale, and
+// climb as high and as many as in its capture with these; the flow's speeds and timescale are assumed.
+fn launch_min() -> f32 {
+    100.0
+}
+
+fn launch_max() -> f32 {
+    250.0
+}
+
+fn flow_scale() -> f32 {
+    0.01
+}
+
+fn flow_speed_min() -> f32 {
+    500.0
+}
+
+fn flow_speed_max() -> f32 {
+    1000.0
+}
+
+fn flow_timescale() -> f32 {
+    20.0
+}
+
+/// What an emitter that names no rate emits in a second. Of WE's own presets `dust_motes_0` and `ember_small` name
+/// none: at 1 a second 3438699689's sky had a third of the dust its capture shows, and from 10 up the system is full
+/// and has all of it.
+fn emitter_rate() -> f32 {
+    10.0
+}
+
+fn half() -> f32 {
+    0.5
 }
 
 fn one() -> f32 {
@@ -546,11 +654,15 @@ pub const EXACT_SIM_STEPS: u32 = MAX_STEPS;
 
 /// A live particle's local position (sim units) to an output-pixel point.
 fn to_screen(place: &Placement, local: Vec2) -> Vec2 {
-    // Roll in the system's own (Y-up) space, before the flip to image rows.
+    place.origin_px + to_screen_vector(place, local)
+}
+
+/// The same for a direction or an extent: scaled by the object, then rolled with it, as WE's model matrix does it,
+/// both in the system's own (Y-up) space before the flip to image rows.
+fn to_screen_vector(place: &Placement, local: Vec2) -> Vec2 {
     let (cos, sin) = place.roll;
-    let rolled = Vec2::new(local.x * cos - local.y * sin, local.x * sin + local.y * cos);
-    let scaled = Vec2::new(rolled.x * place.scale.x, -rolled.y * place.scale.y) * place.px_per_unit;
-    place.origin_px + scaled
+    let scaled = local * place.scale;
+    Vec2::new(scaled.x * cos - scaled.y * sin, -(scaled.x * sin + scaled.y * cos)) * place.px_per_unit
 }
 
 // ---------------------------------------------------------------------------
@@ -566,6 +678,8 @@ struct Rolled {
     color: Vec3,
     turb_speed: f32,
     turb_phase: f32,
+    /// When it was born, for what follows the scene's clock and not its own.
+    birth: f32,
     osc_alpha_freq: f32,
     osc_alpha_phase: f32,
     osc_pos_freq: f32,
@@ -613,7 +727,7 @@ fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> Vec2 {
 
 /// Roll a particle's birth state. The draw order is fixed given the preset, so
 /// a given global index `n` always yields the same particle.
-fn roll(preset: &Preset, emitter: &Emitter, flow: &Perlin, mut rng: Pcg64Mcg) -> Rolled {
+fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
     let start = emitter_sample(emitter, &mut rng);
 
     let mut r = Rolled {
@@ -625,6 +739,7 @@ fn roll(preset: &Preset, emitter: &Emitter, flow: &Perlin, mut rng: Pcg64Mcg) ->
         color: Vec3::ONE,
         turb_speed: 0.0,
         turb_phase: 0.0,
+        birth: 0.0,
         osc_alpha_freq: 0.0,
         osc_alpha_phase: 0.0,
         osc_pos_freq: 0.0,
@@ -667,9 +782,12 @@ fn roll(preset: &Preset, emitter: &Emitter, flow: &Perlin, mut rng: Pcg64Mcg) ->
                     rrange(&mut rng, min.y, max.y),
                 );
             }
-            Initializer::TurbulentVelocityRandom { scale, offset } => {
-                let p = r.start * *scale + Vec2::splat(*offset * 100.0);
-                r.velocity += flow_at(flow, p) * TURB_INIT_SPEED;
+            Initializer::TurbulentVelocityRandom { scale, offset, speedmin, speedmax, audioprocessingmode: 0 } => {
+                // Off straight up by `lean`, towards any side: only the part across the screen shows.
+                let lean = frand(&mut rng) * scale * FRAC_PI_2;
+                let side = (frand(&mut rng) * TAU).cos();
+                let launch = Vec2::new(lean.sin() * side, lean.cos()) * rrange(&mut rng, *speedmin, *speedmax);
+                r.velocity += Vec2::from_angle(*offset).rotate(launch);
             }
             Initializer::RotationRandom { min, max } => {
                 let (low, high) = spin_bounds(*min, *max, FULL_TURN);
@@ -679,15 +797,15 @@ fn roll(preset: &Preset, emitter: &Emitter, flow: &Perlin, mut rng: Pcg64Mcg) ->
                 let (low, high) = spin_bounds(*min, *max, DEFAULT_SPIN);
                 r.spin = rrange(&mut rng, low, high);
             }
-            Initializer::Unknown => {}
+            Initializer::TurbulentVelocityRandom { .. } | Initializer::Unknown => {}
         }
     }
 
     for op in &preset.operator {
         match op {
-            Operator::Turbulence { speedmin, speedmax, phasemax, .. } => {
+            Operator::Turbulence { speedmin, speedmax, phasemin, phasemax, .. } => {
                 r.turb_speed = rrange(&mut rng, *speedmin, *speedmax);
-                r.turb_phase = rrange(&mut rng, 0.0, phasemax.max(0.0));
+                r.turb_phase = rrange(&mut rng, *phasemin, phasemax.max(*phasemin));
             }
             Operator::OscillateAlpha { frequencymin, frequencymax, .. } => {
                 r.osc_alpha_freq = rrange(&mut rng, *frequencymin, frequencymax.max(*frequencymin));
@@ -711,10 +829,11 @@ fn roll(preset: &Preset, emitter: &Emitter, flow: &Perlin, mut rng: Pcg64Mcg) ->
     r
 }
 
-fn flow_at(flow: &Perlin, p: Vec2) -> Vec2 {
-    let x = flow.get([f64::from(p.x) * 0.01, f64::from(p.y) * 0.01]) as f32;
-    let y = flow.get([f64::from(p.x) * 0.01 + 41.7, f64::from(p.y) * 0.01 - 17.3]) as f32;
-    Vec2::new(x, y)
+/// The flow field's direction at `(x, y)`, in noise units: a unit vector in space, of which the screen sees two parts.
+fn flow_at(flow: &Perlin, x: f64, y: f64) -> Vec2 {
+    let part = |from: f64| flow.get([x + from, y - from]) as f32;
+    let (across, up, away) = (part(0.0), part(41.7), part(83.1));
+    Vec2::new(across, up) / (across * across + up * up + away * away).sqrt().max(1e-6)
 }
 
 // ---------------------------------------------------------------------------
@@ -769,6 +888,7 @@ fn control_points(preset: &Preset, place: &Placement) -> ControlPoints {
 
 /// Integrate a particle to `age` seconds, then apply the display-only
 /// operators (fades, oscillators, size ramp) as closed-form functions of age.
+#[expect(clippy::too_many_arguments, reason = "one particle's whole context, passed straight through")]
 fn simulate(
     preset: &Preset,
     r: &Rolled,
@@ -777,9 +897,10 @@ fn simulate(
     speed: f32,
     age: f32,
     max_steps: u32,
+    tint: Option<Vec3>,
 ) -> Live {
     let path = integrate(preset, r, flow, points, speed, age, max_steps);
-    display(preset, r, age, path)
+    display(preset, r, age, path, tint)
 }
 
 /// The stepped half: forces on velocity, velocity on position, torque on roll.
@@ -809,7 +930,7 @@ fn integrate(
     });
     let rope_every = rope.map_or(1, |(_, segments)| (steps.saturating_sub(rope_from) / segments).max(1));
 
-    let mut motion = Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin };
+    let mut motion = Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 };
     for step in 0..steps {
         advance(preset, r, flow, points, speed, &mut motion, dt);
         if step >= rope_from && (step - rope_from) % rope_every == 0 {
@@ -840,7 +961,7 @@ fn integrate_stepped(
     let dt = 1.0 / SIM_HZ;
     let (mut motion, mut steps) = match prior {
         Some((motion, steps)) if steps <= whole => (motion, steps),
-        _ => (Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin }, 0),
+        _ => (Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 }, 0),
     };
     while steps < whole {
         advance(preset, r, flow, points, speed, &mut motion, dt);
@@ -876,19 +997,22 @@ struct Motion {
     vel: Vec2,
     rotation: f32,
     spin: f32,
+    age: f32,
 }
 
 /// One integration step of `dt`: forces on velocity, velocity on position, torque on roll.
 fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, speed: f32, motion: &mut Motion, dt: f32) {
-    let Motion { mut pos, mut vel, mut rotation, mut spin } = *motion;
+    let Motion { mut pos, mut vel, mut rotation, mut spin, age } = *motion;
     for op in &preset.operator {
         match op {
             Operator::Movement { gravity, drag } => {
                 vel += xy(*gravity) * dt;
                 vel *= (-drag * dt).exp();
             }
-            Operator::Turbulence { mask, scale, .. } => {
-                let force = flow_at(flow, pos * *scale + Vec2::splat(r.turb_phase));
+            Operator::Turbulence { mask, scale, timescale, audioprocessingmode: 0, .. } => {
+                let scroll = f64::from(r.turb_phase) + f64::from(*timescale) * f64::from(r.birth + age);
+                let scale = f64::from(*scale) * 2.0;
+                let force = flow_at(flow, (f64::from(pos.x) + scroll) * scale, f64::from(pos.y) * scale);
                 vel += force * xy(*mask) * (r.turb_speed * speed) * dt;
             }
             Operator::ControlPointAttract { controlpoint, origin, scale, threshold } => {
@@ -904,7 +1028,7 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
                     }
                 }
             }
-            Operator::Vortex { distanceinner, distanceouter, speedinner, speedouter } => {
+            Operator::Vortex { distanceinner, distanceouter, speedinner, speedouter, audioprocessingmode: 0 } => {
                 // Tangential, about the same system origin: the radius picks
                 // the speed, and the sign of the speed picks the direction.
                 let radius = pos.length();
@@ -925,26 +1049,30 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
     }
     pos += vel * dt;
     rotation += spin * dt;
-    *motion = Motion { pos, vel, rotation, spin };
+    *motion = Motion { pos, vel, rotation, spin, age: age + dt };
 }
 
 /// The closed-form half: fades, oscillators and `*change` ramps, each a
 /// function of age alone.
-fn display(preset: &Preset, r: &Rolled, age: f32, path: Integrated) -> Live {
+///
+/// `tint` is the object's `colorn`, which takes the place of every colour the preset names: the one its particles
+/// are born with, and both ends of a `colorchange` over that. So a system that ramps its colour wears the tint
+/// twice — 3307673833's magic circle adds light in the ratio 0.042 : 0.064 : 1, its override squared.
+fn display(preset: &Preset, r: &Rolled, age: f32, path: Integrated, tint: Option<Vec3>) -> Live {
     let mut size = r.size;
     let mut alpha = r.alpha;
-    let mut color = r.color;
+    let mut color = tint.unwrap_or(r.color);
     let mut draw_pos = path.pos;
     let life_frac = (age / r.lifetime).clamp(0.0, 1.0);
 
     for op in &preset.operator {
         match op {
             Operator::AlphaFade { fadeintime, fadeouttime } => {
-                if *fadeintime > 0.0 {
-                    alpha *= (age / fadeintime).clamp(0.0, 1.0);
+                if life_frac < *fadeintime {
+                    alpha *= life_frac / fadeintime;
                 }
-                if *fadeouttime > 0.0 {
-                    alpha *= ((r.lifetime - age) / fadeouttime).clamp(0.0, 1.0);
+                if life_frac > *fadeouttime {
+                    alpha *= (1.0 - life_frac) / (1.0 - fadeouttime);
                 }
             }
             Operator::OscillateAlpha { scalemin, scalemax, .. } => {
@@ -968,11 +1096,11 @@ fn display(preset: &Preset, r: &Rolled, age: f32, path: Integrated) -> Live {
             }
             Operator::ColorChange { starttime, endtime, startvalue, endvalue } => {
                 let (from, to) = (*startvalue, *endvalue);
-                color *= Vec3::new(
+                color *= tint.unwrap_or_else(|| Vec3::new(
                     ramp(life_frac, *starttime, *endtime, from.x, to.x),
                     ramp(life_frac, *starttime, *endtime, from.y, to.y),
                     ramp(life_frac, *starttime, *endtime, from.z, to.z),
-                );
+                ));
             }
             _ => {}
         }
@@ -1004,27 +1132,49 @@ fn ramp(life_frac: f32, starttime: f32, endtime: f32, from: f32, to: f32) -> f32
 struct Emission {
     rate: f32,
     maxcount: u32,
-    starttime: f32,
+    /// How many it emits at once as it begins, before settling to its rate.
+    burst: u32,
+    /// When it began emitting: before the scene opened, for a system with a `starttime`.
+    began: f32,
+    /// Whether it asks for more than its slots hold. It then fills at once, and a slot waits for its own particle to
+    /// die: `birds` asks for 80 a second into 30 slots that keep a bird 25 s each, and recycling a slot any sooner
+    /// drew no bird at all (plan.md §4.27).
+    full: bool,
 }
 
-fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, starttime: f32) -> Emission {
-    let base_rate = match emitter {
-        Emitter::SphereRandom { rate, .. } | Emitter::BoxRandom { rate, .. } => *rate,
-        Emitter::Unknown => 0.0,
+/// How long the `n`th particle of a system lives. It has a stream of its own so that a full system can walk a slot's
+/// successive occupants without rolling the rest of them.
+fn lifetime(preset: &Preset, over: &InstanceOverride, salt: u64, n: u64) -> f32 {
+    let mut rng = seed(salt.rotate_left(17), n);
+    let rolled = preset.initializer.iter().rev().find_map(|init| match init {
+        Initializer::LifeTimeRandom { min, max, exponent } => {
+            let (low, high) = bounds(*min, *max, 1.0);
+            Some(rpow(&mut rng, low, high, *exponent))
+        }
+        _ => None,
+    });
+    (rolled.unwrap_or(3.0) * over.lifetime.max(0.0)).max(0.01)
+}
+
+fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, began: f32) -> Emission {
+    let (base_rate, instantaneous) = match emitter {
+        Emitter::SphereRandom { rate, instantaneous, .. } | Emitter::BoxRandom { rate, instantaneous, .. } => {
+            (*rate, *instantaneous)
+        }
+        Emitter::Unknown => (0.0, 0.0),
     };
     let count = over.count.max(0.0);
-    let maxcount = ((preset.maxcount * count).round() as u32).max(1);
-    let asked = (base_rate * over.rate.max(0.0) * count).max(1e-4);
+    let asked = base_rate * over.rate.max(0.0) * count;
+    let whole = |number: f32| (number * count).round() as u32;
+    let idle = emitter.is_silent() || (asked <= 0.0 && instantaneous <= 0.0);
+    let maxcount = if idle { 0 } else { whole(preset.maxcount).max(1) };
     Emission {
-        // A full system stops emitting, so a slot cannot be reused before its
-        // occupant dies: the steady-state rate is capped at `maxcount /
-        // lifetime` however fast the emitter asks to run. `birds` asks for 80 a
-        // second into 30 slots that hold their particles for 25 s, and without
-        // the cap every bird is recycled at 0.375 s old — still inside the
-        // 64-unit emission sphere, which sits off the canvas (plan.md §4.27).
-        rate: asked.min(maxcount_f32(maxcount) / nominal_lifetime(preset)),
+        // A burst alone never comes again: a rate this low is after the last frame.
+        rate: asked.max(1e-9),
         maxcount,
-        starttime,
+        burst: if instantaneous > 0.0 { whole(instantaneous).clamp(1, maxcount.max(1)) } else { 0 },
+        began,
+        full: asked * nominal_lifetime(preset) * over.lifetime.max(0.0) >= maxcount_f32(maxcount),
     }
 }
 
@@ -1052,8 +1202,8 @@ fn nominal_lifetime(preset: &Preset) -> f32 {
 }
 
 /// The longest lifetime the preset can roll: `roll` takes it from `lifetimerandom` alone, 3 s without one.
-fn longest_lifetime(preset: &Preset) -> f32 {
-    preset
+fn longest_lifetime(preset: &Preset, over: &InstanceOverride) -> f32 {
+    let rolled = preset
         .initializer
         .iter()
         .filter_map(|init| match init {
@@ -1064,51 +1214,73 @@ fn longest_lifetime(preset: &Preset) -> f32 {
             _ => None,
         })
         .reduce(f32::max)
-        .unwrap_or(3.0)
-        .max(0.01)
+        .unwrap_or(3.0);
+    (rolled * over.lifetime.max(0.0)).max(0.01)
 }
 
-/// The slots whose particle can still be alive at `time`, in slot order: those holding an emission from
-/// the last `longest` seconds. Everything older is dead whatever it rolled, and `slot_particle` maps each
-/// slot here to exactly the emission a full scan would. 2582765611's `count` of 25 makes 625,000 slots of
-/// which a few percent are ever alive, and rolling every one of them each frame was most of 8 ms.
-fn live_slots(em: &Emission, time: f32, longest: f32) -> Vec<u32> {
-    let newest = ((time - em.starttime) * em.rate).floor();
-    if time < em.starttime || newest < 0.0 {
+/// How many of a slot's lives a full system draws the lengths of; it lives them over and over.
+const LIVES: usize = 8;
+
+/// One emission of a system: its index, and when it is born and for how long.
+#[derive(Clone, Copy, Debug)]
+struct Born {
+    n: u64,
+    birth: f32,
+    lifetime: f32,
+}
+
+impl Born {
+    fn death(&self) -> f32 {
+        self.birth + self.lifetime
+    }
+}
+
+/// Everything born by `time` that lives past `time - window`: with no window, what is alive. `life` gives the `n`th
+/// particle's lifetime and `longest` bounds it, so that 2582765611, whose `count` of 25 makes 625,000 slots of which a
+/// few percent are ever filled, looks only at the last few seconds' emissions.
+fn emitted(em: &Emission, time: f32, window: f32, longest: f32, life: impl Fn(u64) -> f32 + Sync) -> Vec<Born> {
+    if em.maxcount == 0 || time < em.began {
         return Vec::new();
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "emission counts, non-negative")]
-    let (newest, oldest) = (newest as u64, (((time - em.starttime - longest) * em.rate).floor() - 1.0).max(0.0) as u64);
-    let modulus = u64::from(em.maxcount);
-    if newest - oldest.min(newest) + 1 >= modulus {
-        return (0..em.maxcount).collect();
+    if em.full {
+        return (0..em.maxcount).flat_map(|slot| slot_lives(em, slot, time, window, &life)).collect();
     }
-    #[expect(clippy::cast_possible_truncation, reason = "a remainder below maxcount, a u32")]
-    let mut slots: Vec<u32> = (oldest.min(newest)..=newest).map(|n| (n % modulus) as u32).collect();
-    slots.sort_unstable();
-    slots
+    let spread = u64::from(em.burst.saturating_sub(1));
+    let since = |span: f32| (((time - em.began - span) * em.rate).floor().max(0.0)) as u64;
+    let newest = since(0.0) + spread;
+    let oldest = match since(longest + window) {
+        0 => 0,
+        steady => steady + spread - 1,
+    };
+    (oldest..=newest)
+        .map(|n| Born { n, birth: em.began + n.saturating_sub(spread) as f32 / em.rate, lifetime: life(n) })
+        .filter(|born| born.death() > time - window)
+        .collect()
 }
 
-/// The particle occupying `slot` at `time`, as `(global index, birth time)` —
-/// the newest emission congruent to `slot` mod `maxcount` whose birth is not
-/// in the future. Whether it is still alive is the caller's check.
-fn slot_particle(em: &Emission, slot: u32, time: f32) -> Option<(u64, f32)> {
-    if time < em.starttime {
-        return None;
+/// `emitted` for one slot of a full system, which refills as each occupant dies.
+fn slot_lives(em: &Emission, slot: u32, time: f32, window: f32, life: impl Fn(u64) -> f32) -> Vec<Born> {
+    let first = em.began + maxcount_f32(slot.saturating_sub(em.burst.saturating_sub(1))) / em.rate;
+    if time < first {
+        return Vec::new();
     }
-    let newest = ((time - em.starttime) * em.rate).floor();
-    if newest < 0.0 {
-        return None;
+    let lives: [f32; LIVES] = std::array::from_fn(|turn| life(u64::from(slot) + turn as u64 * u64::from(em.maxcount)));
+    let round: f32 = lives.iter().sum();
+    let skipped = ((time - window - first) / round).floor().max(0.0);
+    let mut born = Born { n: 0, birth: first + skipped * round, lifetime: 0.0 };
+    let mut held = Vec::new();
+    for turn in skipped as usize * LIVES.. {
+        born.n = u64::from(slot) + turn as u64 * u64::from(em.maxcount);
+        born.lifetime = lives[turn % LIVES];
+        if born.birth > time {
+            break;
+        }
+        if born.death() > time - window {
+            held.push(born);
+        }
+        born.birth = born.death();
     }
-    let newest = newest as u64;
-    let modulus = u64::from(em.maxcount);
-    let slot = u64::from(slot);
-    if newest < slot {
-        return None;
-    }
-    let n = newest - (newest - slot) % modulus;
-    let birth = em.starttime + n as f32 / em.rate;
-    Some((n, birth))
+    held
 }
 
 // ---------------------------------------------------------------------------
@@ -1121,20 +1293,31 @@ fn slot_particle(em: &Emission, slot: u32, time: f32) -> Option<(u64, f32)> {
 /// the live window feeds them to the GPU as instanced quads, the still
 /// exporter fills them with tiny-skia. They were the same code until the CPU
 /// fill turned out to be the entire live frame budget (plan.md §4.16).
-pub enum Shape {
-    /// `radius` sets the longer side of the sprite's rect and its own aspect
-    /// sets the other; `rotation` rolls it about its centre, in radians, and
-    /// `squash` then scales the rolled quad vertically by that much.
-    ///
-    /// WE builds the quad in the system's own space and only then applies the
-    /// object's scale, so a `10 1 1` fog (1195626192) is ten times wider than it
-    /// is tall, and a rolled sprite under it shears. 208 of a 596-system library
-    /// scale their axes unequally.
-    Sprite { center: Vec2, radius: f32, rotation: f32, squash: f32 },
-    /// A stroke through `points`, `radius` wide, painted with the sprite
-    /// pattern anchored on the head's own rect — so the tail carries the
-    /// sprite's clamped edge, not a repeat of it.
-    Trail { points: Vec<Vec2>, radius: f32 },
+///
+/// A parallelogram with the sprite on it. WE builds each quad in the system's
+/// own space and only then applies the object's scale and roll, so a `10 1 1`
+/// fog (1195626192) is ten times wider than it is tall, and a rolled sprite
+/// under it shears. 208 of a 596-system library scale their axes unequally.
+#[derive(Debug, Clone, Copy)]
+pub struct Shape {
+    pub center: Vec2,
+    /// From the centre to the middle of the sprite's right edge, and to the middle of its bottom one.
+    pub right: Vec2,
+    pub down: Vec2,
+    /// The part of the sprite shown, from its top (0) to its bottom (1).
+    pub rows: (f32, f32),
+    /// Whether `down` still wants the sprite's height over its width: a quad is as wide as the particle's size,
+    /// whatever the sprite, but a rope's length is its path's.
+    pub aspect: bool,
+}
+
+impl Shape {
+    /// `down` as drawn with a sprite `size` pixels large.
+    pub fn down_of(&self, (width, height): (u32, u32)) -> Vec2 {
+        #[expect(clippy::cast_precision_loss, reason = "sprite sides are at most a few thousand")]
+        let ratio = if self.aspect { height as f32 / width.max(1) as f32 } else { 1.0 };
+        self.down * ratio
+    }
 }
 
 pub struct DrawItem {
@@ -1239,6 +1422,28 @@ fn sheet_cell(preset: &Preset, cells: usize, age: f32, salt: u64, n: u64) -> usi
     cell.min(cells - 1)
 }
 
+/// How the `slot`th sprite's material shades it, beyond its texture.
+pub struct Shading<'a> {
+    pub overbright: f32,
+    /// Whether it shows the frame behind it.
+    pub refracts: bool,
+    pub amount: f32,
+    /// `NormalMap::frame` for this slot, where it bends that frame.
+    pub normal: Option<(&'a RgbaImage, [f32; 2])>,
+}
+
+pub fn shading<'a>(presets: &'a HashMap<String, Preset>, table: &SpriteTable, slot: usize) -> Option<Shading<'a>> {
+    let (key, cell) = table.slots.get(slot)?;
+    let preset = presets.get(key)?;
+    let refraction = preset.refraction.as_ref();
+    Some(Shading {
+        overbright: preset.overbright,
+        refracts: refraction.is_some(),
+        amount: refraction.map_or(0.0, |refraction| refraction.amount),
+        normal: refraction.and_then(|refraction| refraction.normal.as_ref()?.frame(*cell)),
+    })
+}
+
 /// The `slot`th sprite as straight-alpha RGBA, for a GL upload.
 pub fn sprite_rgba(
     presets: &HashMap<String, Preset>,
@@ -1300,8 +1505,7 @@ fn channel(value: u8, factor: f32) -> u8 {
     (f32::from(value) * factor.clamp(0.0, 1.0)).round() as u8
 }
 
-/// Turn one live particle into the shapes that draw it: an optional trail,
-/// then the sprite itself, in that order.
+/// Turn one live particle into the shapes that draw it: a sprite, or a rope's segments.
 fn push_particle(
     out: &mut DrawList,
     sprite: usize,
@@ -1311,45 +1515,54 @@ fn push_particle(
     blend: model::Blend,
 ) {
     let over = &place.overrides;
-    let center = to_screen(place, live.pos);
-    // `0.5` is the diameter-to-radius halving; `SIZE_DIVISOR` is the measured
-    // correction that keeps a fog puff inside the frame at all.
-    let radius = 0.5 * live.size * place.scale.x.abs() * over.size.max(0.0) * place.px_per_unit
-        / SIZE_DIVISOR;
-    let squash = place.scale.y.abs() / place.scale.x.abs();
-    if radius < 0.25 || !squash.is_finite() || live.alpha <= 0.001 {
+    // `0.5` is the width-to-extent halving, on top of the size's own.
+    let half = 0.5 * live.size * over.size.max(0.0) / SIZE_DIVISOR;
+    let drawn = half * place.scale.abs().max_element() * place.px_per_unit;
+    if drawn.is_nan() || drawn < 0.25 || live.alpha <= 0.001 {
         return;
     }
 
-    let color = over.colorn.map_or(live.color, |c| Vec3::new(c.x, c.y, c.z))
-        * place.tint
-        * over.brightness.max(0.0);
+    let color = live.color * place.tint * over.brightness.max(0.0);
     let weight = live.alpha * place.alpha * over.alpha.max(0.0);
-    let mut push = |shape, weight| out.items.push(DrawItem { sprite, blend, color, weight, shape });
+    let mut push = |shape| out.items.push(DrawItem { sprite, blend, color, weight, shape });
+    let quad = |right: Vec2, up: Vec2| Shape {
+        center: to_screen(place, live.pos),
+        right: to_screen_vector(place, right * half),
+        down: to_screen_vector(place, up * -half),
+        rows: (0.0, 1.0),
+        aspect: true,
+    };
 
     match renderer {
-        Renderer::SpriteTrail { length, maxlength } => {
-            // `length` is seconds of travel; `maxlength` caps the result in
-            // sprite radii, and stands alone in four corpus renderers.
-            let vel_px = Vec2::new(live.velocity.x * place.scale.x.abs(), -live.velocity.y * place.scale.y.abs())
-                * place.px_per_unit;
-            let by_speed = if *length > 0.0 { length * vel_px.length() } else { f32::INFINITY };
-            let by_cap = if *maxlength > 0.0 { maxlength * radius } else { f32::INFINITY };
-            let back = by_speed.min(by_cap);
-            if back.is_finite() && back > 1.0 {
-                let dir = vel_px.normalize_or_zero();
-                let tail = center - dir * back;
-                push(Shape::Trail { points: vec![tail, center], radius }, weight * 0.6);
+        Renderer::SpriteTrail { length, maxlength, minlength } => {
+            let speed = live.velocity.length();
+            // At rest WE's own tangents are undefined and nothing shows.
+            if speed > 1e-4 {
+                let up = live.velocity / speed;
+                push(quad(Vec2::new(up.y, -up.x), up * (speed * length).min(*maxlength).max(*minlength)));
             }
         }
-        Renderer::RopeTrail { .. } if live.trail.len() > 1 => {
-            let points = live.trail.iter().map(|p| to_screen(place, *p)).collect();
-            push(Shape::Trail { points, radius }, weight * 0.6);
+        // A ribbon down the particle's own path, the sprite's top at the particle and its bottom at the far end. Its
+        // width is not halved about the centre line: `genericropeparticle` goes a whole size to either side.
+        Renderer::RopeTrail { .. } => {
+            let last = (live.trail.len().max(2) - 1) as f32;
+            for (n, pair) in live.trail.windows(2).rev().enumerate() {
+                let (far, near) = (pair[0], pair[1]);
+                let Some(along) = (far - near).try_normalize() else { continue };
+                push(Shape {
+                    center: to_screen(place, (near + far) * 0.5),
+                    right: to_screen_vector(place, Vec2::new(-along.y, along.x) * half * 2.0),
+                    down: to_screen_vector(place, (far - near) * 0.5),
+                    rows: (n as f32 / last, (n + 1) as f32 / last),
+                    aspect: false,
+                });
+            }
         }
-        _ => {}
+        _ => {
+            let (sin, cos) = live.rotation.sin_cos();
+            push(quad(Vec2::new(cos, -sin), Vec2::new(sin, cos)));
+        }
     }
-
-    push(Shape::Sprite { center, radius, rotation: live.rotation, squash }, weight);
 }
 
 /// Fill a draw list with tiny-skia.
@@ -1369,102 +1582,31 @@ pub fn rasterize(
     for item in &list.items {
         let Some(base) = sprite_of(presets, table, item.sprite) else { continue };
         let sprite = tinted_sprite(tints, item.sprite as u64, base, item.color);
-        match &item.shape {
-            Shape::Sprite { center, radius, rotation, squash } => {
-                let head = Point::from_xy(center.x, center.y);
-                let Some(rect) = sprite_rect(sprite, head, *radius) else { continue };
-                let Some(paint) = sprite_paint(sprite, item.weight, rect, item.blend) else { continue };
-                // Rolled about the sprite's own centre. tiny-skia applies the
-                // transform to the pattern as well as to the rectangle, so the
-                // sprite turns with it.
-                let transform = Transform::from_translate(-head.x, -head.y)
-                    .post_rotate(rotation.to_degrees())
-                    .post_scale(1.0, *squash)
-                    .post_translate(head.x, head.y);
-                pixmap.fill_rect(rect, &paint, transform, None);
-            }
-            Shape::Trail { points, radius } => {
-                let points: Vec<Point> = points.iter().map(|p| Point::from_xy(p.x, p.y)).collect();
-                stroke_trail(&mut pixmap, sprite, &points, *radius, item.weight, item.blend);
-            }
-        }
+        draw_shape(&mut pixmap, sprite, &item.shape, item.weight, item.blend);
     }
     Ok(pixmap_to_rgba(&pixmap))
 }
 
-/// Stroke a sprite-coloured line through `points` — how both trail renderers
-/// draw, differing only in the path they hand over.
-fn stroke_trail(
-    pixmap: &mut Pixmap,
-    sprite: &Pixmap,
-    points: &[Point],
-    radius: f32,
-    weight: f32,
-    blend: model::Blend,
-) {
-    let Some(head) = points.last() else { return };
-    let Some(paint) = sprite_rect(sprite, *head, radius.max(1.0))
-        .and_then(|rect| sprite_paint(sprite, weight, rect, blend))
-    else {
-        return;
-    };
-    let mut pb = PathBuilder::new();
-    let Some((first, rest)) = points.split_first() else { return };
-    pb.move_to(first.x, first.y);
-    for point in rest {
-        pb.line_to(point.x, point.y);
-    }
-    if let Some(path) = pb.finish() {
-        let stroke = Stroke { width: radius.max(1.0), line_cap: LineCap::Round, ..Stroke::default() };
-        pixmap.stroke_path(&path, &paint, &stroke, Transform::identity(), None);
-    }
-}
-
-/// The particle's on-screen rectangle: `radius` sets the longer side, and the
-/// sprite's own aspect sets the other.
-///
-/// Squashing every sprite into a square turns a streak into a blob.
-/// `scene_example8`'s rain uses a 256x1280 sheet — five times taller than it is
-/// wide — and Wallpaper Engine draws it as the thin falling line it is.
-fn sprite_rect(sprite: &Pixmap, center: Point, radius: f32) -> Option<Rect> {
-    #[expect(clippy::cast_precision_loss, reason = "sprite sides are at most 1024")]
-    let (sw, sh) = (sprite.width() as f32, sprite.height() as f32);
-    if sw <= 0.0 || sh <= 0.0 {
-        return None;
-    }
-    let longest = sw.max(sh);
-    let (half_w, half_h) = (radius * sw / longest, radius * sh / longest);
-    Rect::from_xywh(center.x - half_w, center.y - half_h, half_w * 2.0, half_h * 2.0)
-}
-
-/// Paint that maps `sprite` onto `rect`, at `weight` opacity.
-fn sprite_paint(
-    sprite: &Pixmap,
-    weight: f32,
-    rect: Rect,
-    blend: model::Blend,
-) -> Option<Paint<'_>> {
-    #[expect(clippy::cast_precision_loss, reason = "sprite sides are at most 1024")]
-    let (sw, sh) = (sprite.width() as f32, sprite.height() as f32);
-    if sw <= 0.0 || sh <= 0.0 {
-        return None;
-    }
-    let transform = Transform::from_row(
-        rect.width() / sw,
-        0.0,
-        0.0,
-        rect.height() / sh,
-        rect.x(),
-        rect.y(),
-    );
+/// Fill one shape: the sprite's own pixel rectangle, carried onto the parallelogram by a transform, which tiny-skia
+/// applies to the pattern as well.
+fn draw_shape(pixmap: &mut Pixmap, sprite: &Pixmap, shape: &Shape, weight: f32, blend: model::Blend) {
+    #[expect(clippy::cast_precision_loss, reason = "sprite sides are at most a few thousand")]
+    let (width, height) = (sprite.width() as f32, sprite.height() as f32);
+    let (top, bottom) = (shape.rows.0 * height, shape.rows.1 * height);
+    let Some(rect) = Rect::from_ltrb(0.0, top, width, bottom) else { return };
+    let (right, down) = (shape.right, shape.down_of((sprite.width(), sprite.height())));
+    let (across, along) = (right * 2.0 / width, down * 2.0 / (bottom - top));
+    let corner = shape.center - right - down - along * top;
+    let transform = Transform::from_row(across.x, across.y, along.x, along.y, corner.x, corner.y);
     let shader = Pattern::new(
         sprite.as_ref(),
         SpreadMode::Pad,
         FilterQuality::Bilinear,
         weight.clamp(0.0, 1.0),
-        transform,
+        Transform::identity(),
     );
-    Some(Paint { shader, blend_mode: blend_mode(blend), anti_alias: true, ..Paint::default() })
+    let paint = Paint { shader, blend_mode: blend_mode(blend), anti_alias: true, ..Paint::default() };
+    pixmap.fill_rect(rect, &paint, transform, None);
 }
 
 /// `Plus` sums overlapping particles, which is what an additive material does;
@@ -1480,8 +1622,8 @@ fn blend_mode(blend: model::Blend) -> BlendMode {
 /// Collect one preset and its child systems into `out`.
 ///
 /// A plain (sibling) child system is independent of the parent's particles and
-/// is rendered **once**; an `eventfollow` child rides each parent particle, so
-/// it is rendered once per live parent with its origin moved to that particle.
+/// is rendered **once**; an `event*` child is rendered once per parent particle
+/// that has started it.
 #[expect(clippy::too_many_arguments, reason = "recursion carries the full collect context")]
 fn collect_preset(
     presets: &HashMap<String, Preset>,
@@ -1490,7 +1632,7 @@ fn collect_preset(
     out: &mut DrawList,
     place: &Placement,
     time: f32,
-    starttime: f32,
+    began: f32,
     salt: u64,
     depth: u32,
     mut cache: Option<&mut SimCache>,
@@ -1505,18 +1647,23 @@ fn collect_preset(
 
     let renderer = preset.renderer.first().unwrap_or(&Renderer::Sprite);
     let flow = Perlin::new((salt & 0xFFFF_FFFF) as u32);
-    let em = emission(preset, emitter, &place.overrides, starttime);
+    let em = emission(preset, emitter, &place.overrides, began);
     let speed = place.overrides.speed.max(0.0);
-    let children = preset.children.iter().flatten();
+    let tint = place.overrides.colorn.map(|c| Vec3::new(c.x, c.y, c.z));
+    let children: Vec<(u64, &Child)> = if depth + 1 < MAX_DEPTH {
+        preset.children.iter().flatten().enumerate().map(|(at, child)| (child_salt(salt, at, child), child)).collect()
+    } else {
+        Vec::new()
+    };
+
+    // The object's rate is its root system's alone: 3749558337 slows its running drops to a fifth, and the still
+    // ones its child system scatters over the glass stay as many as ever in WE.
+    let below = Placement { overrides: InstanceOverride { rate: 1.0, ..place.overrides }, ..place.clone() };
 
     // Sibling child systems: rendered once, alongside the parent system.
-    if depth + 1 < MAX_DEPTH {
-        for child in children.clone().filter(|child| child.r#type != "eventfollow") {
-            collect_preset(
-                presets, table, &child.name, out, place, time, starttime,
-                salt ^ fnv1a(&child.name), depth + 1, cache.as_deref_mut(),
-            );
-        }
+    for (salt, child) in children.iter().filter(|(_, child)| child.r#type.as_deref().unwrap_or_default().is_empty()) {
+        let place = child.place(&below, Vec2::ZERO);
+        collect_preset(presets, table, &child.name, out, &place, time, began, *salt, depth + 1, cache.as_deref_mut());
     }
 
     // Each slot's whole trajectory is re-integrated from birth (the stateless
@@ -1527,20 +1674,23 @@ fn collect_preset(
     let points = control_points(preset, place);
     // A rope needs its path's history, which only the from-birth integration keeps.
     let known = cache.as_deref().filter(|_| !matches!(renderer, Renderer::RopeTrail { .. }));
-    let alive: Vec<Alive> = live_slots(&em, time, longest_lifetime(preset))
+    let longest = longest_lifetime(preset, &place.overrides);
+    let life = |n| lifetime(preset, &place.overrides, salt, n);
+    let rolled = |born: &Born| Rolled { lifetime: born.lifetime, birth: born.birth, ..roll(preset, emitter, seed(salt, born.n)) };
+    let alive: Vec<Alive> = emitted(&em, time, 0.0, longest, life)
         .into_par_iter()
-        .filter_map(|slot| {
-            let (n, birth) = slot_particle(&em, slot, time)?;
+        .map(|born| {
+            let Born { n, birth, .. } = born;
             let age = time - birth;
-            let rolled = roll(preset, emitter, &flow, seed(salt, n));
-            (age < rolled.lifetime).then(|| match known {
+            let rolled = rolled(&born);
+            match known {
                 Some(known) => {
                     let prior = known.states.get(&(salt, n)).map(|&(resume, _)| resume);
                     let (path, resume) = integrate_stepped(preset, &rolled, &flow, &points, speed, age, prior);
-                    (n, birth, display(preset, &rolled, age, path), resume)
+                    (n, birth, display(preset, &rolled, age, path, tint), resume)
                 }
-                None => (n, birth, simulate(preset, &rolled, &flow, &points, speed, age, place.max_sim_steps), None),
-            })
+                None => (n, birth, simulate(preset, &rolled, &flow, &points, speed, age, place.max_sim_steps, tint), None),
+            }
         })
         .collect();
     if let Some(cache) = cache.as_deref_mut() {
@@ -1562,16 +1712,44 @@ fn collect_preset(
     for (n, birth, live, _) in &alive {
         let sprite = base + sheet_cell(preset, cells, time - birth, salt, *n);
         push_particle(out, sprite, place, renderer, live, preset.blend);
-        if depth + 1 < MAX_DEPTH {
-            for child in children.clone().filter(|child| child.r#type == "eventfollow") {
-                let child_place = Placement { origin_px: to_screen(place, live.pos), ..place.clone() };
-                collect_preset(
-                    presets, table, &child.name, out, &child_place, time, *birth,
-                    salt ^ n.wrapping_mul(0x9E37_79B9), depth + 1, cache.as_deref_mut(),
-                );
+    }
+
+    for (salt, child) in &children {
+        // Where and when each particle has started it.
+        let starts: Vec<(u64, f32, Vec2)> = match child.r#type.as_deref() {
+            Some("eventfollow") => alive.iter().map(|(n, birth, live, _)| (*n, *birth, live.pos)).collect(),
+            Some(event @ ("eventspawn" | "eventdeath")) => {
+                // What it set off outlives the particle.
+                let window = presets.get(&child.name).map_or(0.0, |child| longest_lifetime(child, &below.overrides));
+                let after = emitted(&em, time, window, longest, life);
+                let started = after.iter().filter(|born| event == "eventspawn" || born.death() <= time);
+                started
+                    .map(|born| {
+                        let rolled = rolled(born);
+                        if event == "eventspawn" {
+                            return (born.n, born.birth, rolled.start);
+                        }
+                        let path = integrate(preset, &rolled, &flow, &points, speed, born.lifetime, place.max_sim_steps);
+                        (born.n, born.death(), path.pos)
+                    })
+                    .collect()
             }
+            _ => continue,
+        };
+        for (n, started, at) in starts {
+            let salt = salt ^ n.wrapping_add(1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if frand(&mut seed(salt, 0)) >= child.probability.unwrap_or(1.0) {
+                continue;
+            }
+            let place = child.place(&below, at);
+            collect_preset(presets, table, &child.name, out, &place, time, started, salt, depth + 1, cache.as_deref_mut());
         }
     }
+}
+
+/// A child system's own random stream, apart from its parent's and from a twin's beside it.
+fn child_salt(salt: u64, at: usize, child: &Child) -> u64 {
+    salt ^ fnv1a(&child.name).rotate_left(at as u32 + 1)
 }
 
 fn note_unsupported(preset: &Preset, emitter: &Emitter, out: &mut Vec<String>) {
@@ -1638,7 +1816,7 @@ pub fn build_draw_list(
     if let Some(cache) = cache.as_deref_mut() {
         cache.frame += 1;
     }
-    collect_preset(presets, table, preset_path, &mut list, place, time, start, salt, 0, cache.as_deref_mut());
+    collect_preset(presets, table, preset_path, &mut list, place, time, -start, salt, 0, cache.as_deref_mut());
     // A particle not seen this frame has died, or its slot has moved on.
     if let Some(cache) = cache {
         let frame = cache.frame;
@@ -1702,6 +1880,13 @@ fn collect_presets(
         assets,
         material.as_ref().and_then(model::base_texture).unwrap_or("particle/halo"),
     ));
+    if let (Some(material), Some(sprite)) = (&material, &preset.sprite) {
+        preset.overbright = model::shader_value(material, "ui_editor_properties_overbright").unwrap_or(1.0);
+        preset.refraction = model::base_refracts(material).then(|| Refraction {
+            normal: model::texture_slot(material, 1).and_then(|name| sprite::normal_map(archive, name, sprite)),
+            amount: model::shader_value(material, "ui_editor_properties_refract_amount").unwrap_or(0.05),
+        });
+    }
     let child_names: Vec<String> =
         preset.children.iter().flatten().map(|c| c.name.clone()).collect();
     out.insert(key.to_string(), preset);
@@ -1720,14 +1905,6 @@ pub fn layer_blend(archive: &mut Archive, preset_path: &str) -> model::Blend {
 fn read_blend(archive: &mut Archive, preset_path: &str) -> Option<model::Blend> {
     let preset: Preset = crate::json::from_slice(&archive.read(preset_path).ok()?).ok()?;
     material_blend(archive, &preset.material)
-}
-
-/// Whether the root preset's material refracts the frame behind it, which the
-/// compositor reproduces by multiplying the layer into the frame.
-pub fn layer_refracts(archive: &mut Archive, preset_path: &str) -> bool {
-    let Ok(bytes) = archive.read(preset_path) else { return false };
-    let Ok(preset) = crate::json::from_slice::<Preset>(&bytes) else { return false };
-    read_material(archive, &preset.material).is_some_and(|material| model::base_refracts(&material))
 }
 
 /// The blend one material file asks for.
@@ -1857,28 +2034,56 @@ mod tests {
         assert_eq!(spin_bounds(*min, *max, FULL_TURN), (HALF_TURN, HALF_TURN));
     }
 
+    fn shapes(renderer: &Renderer, live: &Live, place: &Placement) -> Vec<Shape> {
+        let mut out = DrawList { canvas_px: (16, 16), items: Vec::new(), unsupported: Vec::new() };
+        push_particle(&mut out, 0, place, renderer, live, model::Blend::Add);
+        out.items.iter().map(|item| item.shape).collect()
+    }
+
+    fn at_rest(size: f32) -> Live {
+        Live { pos: Vec2::ZERO, size, alpha: 1.0, color: Vec3::ONE, velocity: Vec2::ZERO, rotation: 0.0, trail: Vec::new() }
+    }
+
+    fn near(a: Vec2, b: Vec2) -> bool {
+        (a - b).length() < 1e-3
+    }
+
     #[test]
-    fn a_trail_capped_only_by_maxlength_still_draws() {
-        // Four corpus renderers name `maxlength` and no `length`; reading
-        // `length` alone leaves them with no trail at all.
+    fn a_sprite_trail_is_one_quad_stretched_along_the_velocity() {
+        // Only `maxlength`, as four corpus renderers write it: the length still comes from the speed.
         let p = preset(r#"{"renderer":[{"name":"spritetrail","maxlength":6}]}"#);
-        let Renderer::SpriteTrail { length, maxlength } = &p.renderer[0] else {
-            panic!("expected a spritetrail renderer");
-        };
-        assert!((*length - 0.0).abs() < f32::EPSILON);
-        assert!((*maxlength - 6.0).abs() < f32::EPSILON);
+        let live = Live { velocity: Vec2::new(80.0, 0.0), ..at_rest(4.0 * SIZE_DIVISOR) };
+        let drawn = shapes(&p.renderer[0], &live, &test_placement());
+        assert_eq!(drawn.len(), 1);
+        // Moving right: the sprite's top leads, so its bottom is to the left, 80 * 0.05 = 4 times as far.
+        assert!(near(drawn[0].down, Vec2::new(-8.0, 0.0)), "{:?}", drawn[0]);
+        assert!(near(drawn[0].right, Vec2::new(0.0, 2.0)), "{:?}", drawn[0]);
+        let fast = Live { velocity: Vec2::new(8000.0, 0.0), ..live };
+        assert!(near(shapes(&p.renderer[0], &fast, &test_placement())[0].down, Vec2::new(-12.0, 0.0)));
+    }
+
+    #[test]
+    fn a_rope_lays_the_sprite_along_its_path() {
+        let rope = Renderer::RopeTrail { length: 1.0, segments: 2 };
+        // The path runs oldest to newest, down the screen.
+        let live = Live { trail: vec![Vec2::new(0.0, 20.0), Vec2::new(0.0, 10.0), Vec2::ZERO], ..at_rest(4.0 * SIZE_DIVISOR) };
+        let drawn = shapes(&rope, &live, &test_placement());
+        assert_eq!(drawn.iter().map(|shape| shape.rows).collect::<Vec<_>>(), [(0.0, 0.5), (0.5, 1.0)]);
+        // The particle's end first, its texture running back up the path, a whole size to either side.
+        assert!(near(drawn[0].center, Vec2::new(0.0, -5.0)) && near(drawn[0].down, Vec2::new(0.0, -5.0)));
+        assert!((drawn[0].right.length() - 4.0).abs() < 1e-3);
     }
 
     #[test]
     fn an_unequal_object_scale_stretches_the_sprite_rather_than_growing_it() {
         // 1195626192's fog is scaled `10 1 1`: ten times wide, as tall as the preset says.
-        let live = Live { pos: Vec2::ZERO, size: 100.0, alpha: 1.0, color: Vec3::ONE, velocity: Vec2::ZERO, rotation: 0.0, trail: Vec::new() };
         let place = Placement { scale: Vec2::new(10.0, 1.0), ..test_placement() };
-        let mut out = DrawList { canvas_px: (16, 16), items: Vec::new(), unsupported: Vec::new() };
-        push_particle(&mut out, 0, &place, &Renderer::Sprite, &live, model::Blend::Add);
-        let Shape::Sprite { radius, squash, .. } = out.items[0].shape else { panic!("expected a sprite") };
-        assert!((radius - 500.0 / SIZE_DIVISOR).abs() < 1e-3);
-        assert!((squash - 0.1).abs() < 1e-6);
+        let drawn = shapes(&Renderer::Sprite, &at_rest(100.0), &place)[0];
+        assert!(near(drawn.right, Vec2::new(500.0 / SIZE_DIVISOR, 0.0)));
+        assert!(near(drawn.down, Vec2::new(0.0, 50.0 / SIZE_DIVISOR)));
+        // And the object's roll turns what its scale made.
+        let turned = shapes(&Renderer::Sprite, &at_rest(100.0), &Placement { roll: (0.0, 1.0), ..place })[0];
+        assert!(near(turned.right, Vec2::new(0.0, -500.0 / SIZE_DIVISOR)), "{turned:?}");
     }
 
     #[test]
@@ -1921,21 +2126,29 @@ mod tests {
         assert!(matches!(p.initializer[0], Initializer::Unknown));
     }
 
+    fn alive_at(em: &Emission, time: f32, lifetime: f32) -> Vec<u64> {
+        emitted(em, time, 0.0, lifetime, |_| lifetime).iter().map(|born| born.n).collect()
+    }
+
     #[test]
-    fn emission_slots_track_rate_and_lifetime() {
-        let em = Emission { rate: 10.0, maxcount: 40, starttime: 0.0 };
-        // Nothing before start.
-        assert!(slot_particle(&em, 0, -1.0).is_none());
-        // At t=1s, 10 particles have been emitted (indices 0..10); slot 0
-        // holds index 0, slot 5 holds index 5, slot 12 is still empty.
-        assert_eq!(slot_particle(&em, 0, 1.0).map(|(n, _)| n), Some(0));
-        assert_eq!(slot_particle(&em, 5, 1.0).map(|(n, _)| n), Some(5));
-        assert!(slot_particle(&em, 12, 1.0).is_none());
-        // After a full wrap (t large enough for >40 emissions) slot 0 holds a
-        // later index congruent to 0 mod 40.
-        let (n, _) = slot_particle(&em, 0, 10.0).unwrap();
-        assert_eq!(n % 40, 0);
-        assert!(n >= 40);
+    fn a_system_holds_what_it_emitted_within_a_lifetime() {
+        let em = Emission { rate: 10.0, maxcount: 40, burst: 0, began: 0.0, full: false };
+        assert!(alive_at(&em, -1.0, 2.0).is_empty(), "nothing before it began");
+        assert_eq!(alive_at(&em, 0.95, 2.0), (0..=9).collect::<Vec<_>>());
+        assert_eq!(alive_at(&em, 5.05, 2.0), (31..=50).collect::<Vec<_>>());
+        // Begun two seconds before the scene, it opens with those two seconds' particles, at every age.
+        assert_eq!(alive_at(&Emission { began: -2.0, ..em }, 0.05, 2.0).len(), 20);
+    }
+
+    #[test]
+    fn a_burst_is_all_born_at_once_and_only_once() {
+        let em = Emission { rate: 1e-9, maxcount: 8, burst: 8, began: 1.0, full: false };
+        assert_eq!(alive_at(&em, 1.0, 0.5), (0..8).collect::<Vec<_>>());
+        assert!(alive_at(&em, 1.6, 0.5).is_empty());
+        // A second after they died they still answer to a window that long.
+        assert_eq!(emitted(&em, 2.4, 1.0, 0.5, |_| 0.5).len(), 8);
+        // With a rate as well, the rate goes on from the burst.
+        assert_eq!(alive_at(&Emission { rate: 2.0, burst: 3, ..em }, 2.1, 5.0), (0..5).collect::<Vec<_>>());
     }
 
     /// A frame resumed from the cache must land exactly where integrating from birth does, so a live frame
@@ -1949,7 +2162,7 @@ mod tests {
                 "maxcount":10}"#,
         );
         let flow = Perlin::new(7);
-        let rolled = roll(&drifting, &drifting.emitter[0], &flow, seed(7, 3));
+        let rolled = roll(&drifting, &drifting.emitter[0], seed(7, 3));
         let (cold, _) = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, 12.345, None);
         let mut resume = None;
         for age in [0.01, 1.0, 1.5, 7.77, 12.0] {
@@ -1959,49 +2172,30 @@ mod tests {
         assert_eq!((cold.pos, cold.vel, cold.rotation), (warm.pos, warm.vel, warm.rotation));
     }
 
-    /// The window must hold every slot a full scan would find with a particle young enough to be alive,
-    /// across wraps, a start offset, and the edge where the window would cover every slot anyway.
+    /// A full system stops emitting until a particle dies, however fast its emitter asks to run. Recycling a slot
+    /// every `maxcount / rate` seconds gave `birds` 0.375 s each — no bird ever left its emission sphere.
     #[test]
-    fn live_slots_keep_every_slot_young_enough_to_be_alive() {
-        for (rate, maxcount, starttime, longest) in [(9250.0, 625_000, 0.0, 2.0), (10.0, 40, 1.5, 3.0), (370.0, 500, 0.0, 5.0)] {
-            let em = Emission { rate, maxcount, starttime };
-            for time in [0.0, 0.7, 1.6, 4.0, 33.3, 71.9] {
-                let live = live_slots(&em, time, longest);
-                assert!(live.windows(2).all(|pair| pair[0] < pair[1]), "slot order");
-                for slot in 0..maxcount {
-                    if let Some((_, birth)) = slot_particle(&em, slot, time)
-                        && time - birth < longest
-                    {
-                        assert!(live.binary_search(&slot).is_ok(), "slot {slot} at t={time} (rate {rate})");
-                    }
-                }
-            }
-        }
-    }
-
-    /// A full system stops emitting, so the steady-state rate is whatever
-    /// `maxcount / lifetime` allows however fast the emitter asks to run.
-    /// Without the cap a slot recycles every `maxcount / rate` seconds, which
-    /// for `birds` is 0.375 s — no bird ever leaves its emission sphere.
-    #[test]
-    fn a_full_system_emits_no_faster_than_its_slots_free_up() {
+    fn a_full_system_keeps_each_particle_its_whole_life() {
         let birds = preset(
             r#"{"emitter":[{"name":"sphererandom","rate":100,"distancemax":64}],
-                "initializer":[{"name":"lifetimerandom","min":25,"max":25}],
+                "initializer":[{"name":"lifetimerandom","min":10,"max":40}],
                 "maxcount":30}"#,
         );
         let over = InstanceOverride { rate: 0.8, ..InstanceOverride::default() };
         let em = emission(&birds, &birds.emitter[0], &over, 0.0);
-        // Asked for 80 a second; 30 slots holding 25 s each allow 1.2.
-        assert!((em.rate - 1.2).abs() < 1e-4, "rate {}", em.rate);
-        assert_eq!(em.maxcount, 30);
-        // So the flock spans nearly a whole lifetime in age, rather than the
-        // 0.375 s that 30 slots at 80 a second would give.
-        let oldest = (0..em.maxcount)
-            .filter_map(|slot| slot_particle(&em, slot, 30.0))
-            .map(|(_, birth)| 30.0 - birth)
-            .fold(0.0_f32, f32::max);
-        assert!(oldest > 20.0, "oldest particle is only {oldest}s old");
+        assert!(em.full);
+        let life = |n| lifetime(&birds, &over, 5, n);
+        // The flock is all there within half a second of the first bird, not a whole lifetime later.
+        assert_eq!(emitted(&em, 0.4, 0.0, 40.0, life).len(), 30);
+        for slot in 0..30 {
+            let at = |time| slot_lives(&em, slot, time, 0.0, life)[0];
+            let bird = at(0.4);
+            assert_eq!(at(bird.death() - 0.01).n, bird.n, "cut short");
+            assert_eq!(at(bird.death() + 0.01).n, bird.n + 30, "the slot refills when its bird dies");
+            assert_eq!(slot_lives(&em, slot, bird.death() + 0.01, 1.0, life).len(), 2, "the dead one, and the next");
+            // Long after its eighth life the slot still holds a bird that is alive.
+            assert!(at(5000.0).birth <= 5000.0 && at(5000.0).death() > 5000.0, "slot {slot}");
+        }
     }
 
     /// An emitter that is slower than its slots free up is left alone.
@@ -2046,21 +2240,37 @@ mod tests {
         }
     }
 
+    /// A splash lands where its drop did, and a firework bursts where its rocket died.
     #[test]
-    fn a_particle_past_its_lifetime_leaves_its_slot_empty() {
-        let json = r#"{"emitter":[{"name":"boxrandom","rate":1}],
-            "initializer":[{"name":"lifetimerandom","min":2,"max":2}],
-            "maxcount":8}"#;
-        let p = preset(json);
-        let emitter = &p.emitter[0];
-        let flow = Perlin::new(1);
-        let em = emission(&p, emitter, &InstanceOverride::default(), 0.0);
-        // Slot 0's particle (index 0) is born at t=0, lifetime 2s.
-        let (_, birth) = slot_particle(&em, 0, 5.0).unwrap();
-        // Its replacement (index 8) is not due until t=8, so at t=5 the slot
-        // is genuinely empty: age 5 > lifetime 2.
-        let r = roll(&p, emitter, &flow, seed(0, 0));
-        assert!((5.0 - birth) >= r.lifetime);
+    fn event_children_start_where_a_particle_is_born_or_dies() {
+        let parent = |event: &str| {
+            let json = format!(
+                r#"{{"emitter":[{{"name":"boxrandom","rate":0,"instantaneous":1,"origin":"10 0 0","distancemax":0}}],
+                    "initializer":[{{"name":"lifetimerandom","min":1,"max":1}},{{"name":"sizerandom","min":0,"max":0}},{{"name":"velocityrandom","min":"50 0 0","max":"50 0 0"}}],
+                    "operator":[{{"name":"movement"}}],
+                    "children":[{{"name":"splash","type":"{event}","scale":"0.5 0.5 0.5"}}],"maxcount":1}}"#
+            );
+            sheeted(&json, 1, 0.0)
+        };
+        let splash = r#"{"emitter":[{"name":"boxrandom","rate":0,"instantaneous":2,"distancemax":0}],
+            "initializer":[{"name":"lifetimerandom","min":0.5,"max":0.5},{"name":"sizerandom","min":8,"max":8}],"maxcount":2}"#;
+        let splashes = |event: &str, time: f32| {
+            let presets = HashMap::from([("root".to_string(), parent(event)), ("splash".to_string(), sheeted(splash, 1, 0.0))]);
+            let table = sprite_table(&presets);
+            let list = build_draw_list(&presets, &table, "root", &test_placement(), time, None).unwrap();
+            list.items.iter().filter(|item| item.shape.right.length() > 0.0).map(|item| item.shape).collect::<Vec<_>>()
+        };
+        let born = splashes("eventspawn", 0.2);
+        assert_eq!(born.len(), 2);
+        assert!(near(born[0].center, Vec2::new(10.0, 0.0)), "{:?}", born[0]);
+        // Half of what 8 units across draw, for the child's own scale.
+        assert!((born[0].right.length() - 0.5 * 4.0 / SIZE_DIVISOR).abs() < 1e-3, "{:?}", born[0]);
+        assert!(splashes("eventspawn", 0.7).is_empty(), "the splash is over");
+        assert!(splashes("eventdeath", 0.9).is_empty(), "nothing has died");
+        let died = splashes("eventdeath", 1.2);
+        assert_eq!(died.len(), 2);
+        assert!(near(died[0].center, Vec2::new(60.0, 0.0)), "{:?}", died[0]);
+        assert!(splashes("eventdeath", 1.7).is_empty());
     }
 
     #[test]
@@ -2075,8 +2285,8 @@ mod tests {
         );
         let flow = Perlin::new(7);
         let cps = &NO_CONTROL_POINTS;
-        let a = simulate(&p, &roll(&p, &p.emitter[0], &flow, seed(3, 4)), &flow, cps, 1.0, 2.5, MAX_STEPS);
-        let b = simulate(&p, &roll(&p, &p.emitter[0], &flow, seed(3, 4)), &flow, cps, 1.0, 2.5, MAX_STEPS);
+        let a = simulate(&p, &roll(&p, &p.emitter[0], seed(3, 4)), &flow, cps, 1.0, 2.5, MAX_STEPS, None);
+        let b = simulate(&p, &roll(&p, &p.emitter[0], seed(3, 4)), &flow, cps, 1.0, 2.5, MAX_STEPS, None);
         assert_eq!(a.pos, b.pos);
         assert_eq!(a.alpha, b.alpha);
     }
@@ -2086,15 +2296,15 @@ mod tests {
         let p = preset(
             r#"{"emitter":[{"name":"boxrandom","rate":1}],
                 "initializer":[{"name":"lifetimerandom","min":10,"max":10}],
-                "operator":[{"name":"alphafade","fadeintime":1,"fadeouttime":2}],
+                "operator":[{"name":"alphafade","fadeintime":0.1,"fadeouttime":0.8}],
                 "maxcount":4}"#,
         );
         let flow = Perlin::new(0);
-        let r = roll(&p, &p.emitter[0], &flow, seed(0, 0));
+        let r = roll(&p, &p.emitter[0], seed(0, 0));
         let cps = &NO_CONTROL_POINTS;
-        let early = simulate(&p, &r, &flow, cps, 1.0, 0.5, MAX_STEPS).alpha; // half way through fade-in
-        let mid = simulate(&p, &r, &flow, cps, 1.0, 5.0, MAX_STEPS).alpha; // fully faded in, not yet out
-        let late = simulate(&p, &r, &flow, cps, 1.0, 9.0, MAX_STEPS).alpha; // half way through fade-out
+        let early = simulate(&p, &r, &flow, cps, 1.0, 0.5, MAX_STEPS, None).alpha; // half way through fade-in
+        let mid = simulate(&p, &r, &flow, cps, 1.0, 5.0, MAX_STEPS, None).alpha; // fully faded in, not yet out
+        let late = simulate(&p, &r, &flow, cps, 1.0, 9.0, MAX_STEPS, None).alpha; // half way through fade-out
         assert!(early < mid, "{early} !< {mid}");
         assert!(late < mid, "{late} !< {mid}");
         assert!((mid - r.alpha).abs() < 1e-6);
@@ -2103,10 +2313,10 @@ mod tests {
     /// A preset holding a sheet of `cells` blank cells lasting `seconds`.
     fn sheeted(json: &str, cells: usize, seconds: f32) -> Preset {
         let mut p = preset(json);
-        let frames = (0..cells)
+        let frames: Vec<_> = (0..cells)
             .map(|_| Pixmap::new(4, 4).expect("a 4x4 pixmap always allocates"))
             .collect();
-        p.sprite = Some(sprite::Sprite { frames, seconds });
+        p.sprite = Some(sprite::Sprite { cells: vec![[0.0, 0.0, 1.0, 1.0]; frames.len()], frames, seconds });
         p
     }
 
