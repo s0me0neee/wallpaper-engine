@@ -64,7 +64,7 @@ fn relax_chunk(
     types: &HashMap<String, Type>,
     signatures: &HashMap<String, Vec<Option<Type>>>,
 ) -> String {
-    let mut out = drop_flow_attributes(source);
+    let mut out = falling_edges(&drop_flow_attributes(source));
     out = array_initializers(&out);
     out = bool_in_arithmetic(&out);
     out = float_modulo(&out, types);
@@ -74,6 +74,24 @@ fn relax_chunk(
     out = truncate_mixed_operands(&out, types);
     out = cast_assignments(&out, types);
     cast_initializers(&out)
+}
+
+/// `smoothstep(1, 1 - width, x)`, a fade falling towards 1, keeps its direction in HLSL when `width` is 0: the
+/// compiler takes `(1 - width) - 1` for `-width`, and dividing by that -0 is a step down at 1. GLSL divides by +0
+/// and answers 0 everywhere, which hid 3490034653's dialogue box behind its own zero-width borders.
+fn falling_edges(source: &str) -> String {
+    static FALLING: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "a fixed literal pattern")]
+    let falling = FALLING.get_or_init(|| Regex::new(r"\bsmoothstep\(\s*([\w.]+)\s*,\s*([\w.]+)\s*-\s*([A-Za-z_]\w*)\s*,").unwrap());
+    falling
+        .replace_all(source, |found: &regex::Captures| {
+            if found[1] == found[2] {
+                format!("smoothstep({0}, {0} - max({1}, 1e-6),", &found[1], &found[3])
+            } else {
+                found[0].to_string()
+            }
+        })
+        .into_owned()
 }
 
 /// HLSL's hints on a loop or branch — `[loop]`, `[unroll]`, `[unroll(8)]`, `[branch]`, `[flatten]`,
@@ -1384,6 +1402,15 @@ fn splice(source: &str, mut replacements: Vec<(usize, usize, String)>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fade_to_an_edge_of_no_width_keeps_its_direction() {
+        // 3124095265's `fade`, with "Right Fade Width" 0.
+        let fixed = falling_edges("fAlpha *= smoothstep(1, 1 - u_RightWidth, uv.x) * smoothstep(0, u_LeftWidth, uv.x);");
+        assert_eq!(fixed, "fAlpha *= smoothstep(1, 1 - max(u_RightWidth, 1e-6), uv.x) * smoothstep(0, u_LeftWidth, uv.x);");
+        let other = "smoothstep(a, b - c, x)";
+        assert_eq!(falling_edges(other), other);
+    }
 
     #[test]
     fn hlsl_repairs_truncate_a_bare_resolution_and_unconst_a_runtime_local() {
