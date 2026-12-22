@@ -201,7 +201,13 @@ enum LiveKind {
     /// A composition layer: its input is the frame as composited so far,
     /// cropped to the layer's own rectangle into `region` each frame, then run
     /// through the layer's chain and drawn back over the same rectangle.
-    Composition { region: pass::Target },
+    Composition {
+        region: pass::Target,
+        /// It starts transparent instead of from the frame (`Object::copy_background`).
+        isolated: bool,
+        /// Indices of the layers stacked into it before its chain runs (`group_layers`).
+        members: Vec<usize>,
+    },
     /// A particle system re-simulated each frame and drawn on the GPU as
     /// instanced quads — no CPU fill and no per-frame upload, which is where
     /// the live frame budget went (plan.md §4.16, §4.17).
@@ -835,6 +841,10 @@ struct State {
     next_due: Instant,
     background: [f32; 4],
     layers: Vec<LiveLayer>,
+    /// Indices of the layers stacked straight onto the frame: the rest belong to a composition layer.
+    roots: Vec<usize>,
+    /// One canvas-sized target per level of nested compositions, for stacking their children into.
+    groups: Vec<pass::Target>,
     /// Indices of the layers another chain samples, each after whatever it samples in turn.
     sampled_order: Vec<usize>,
     /// Rolling frame counter and per-phase timings for the once-a-second line.
@@ -1111,7 +1121,11 @@ impl App<'_> {
         let bloom = compile_bloom(&gl, scene_bloom, width, height, format)?;
         let camera = build_camera(&gl, zoom, width, height, format)?;
 
-        let Built { layers, omissions, particle_scale } = self.build_layers(&gl)?;
+        let Built { mut layers, omissions, particle_scale } = self.build_layers(&gl)?;
+        let (roots, nesting) = group_layers(&self.scene.objects, &mut layers);
+        let groups = (0..nesting)
+            .map(|_| pass::Target::with_format(&gl, width, height, format).context("allocating a composition's target"))
+            .collect::<Result<Vec<_>>>()?;
         let particles = compile_particles(&gl, &layers, (width, height), particle_scale, format)?;
         for note in &omissions {
             println!("  not simulated: {note}");
@@ -1148,6 +1162,8 @@ impl App<'_> {
             next_due: Instant::now(),
             background,
             layers,
+            roots,
+            groups,
             sampled_order,
             frames_since: FrameStats::new(),
             frames_drawn: 0,
@@ -1381,7 +1397,8 @@ fn image_kind(
     if layer.composition {
         let region = pass::Target::new(gl, layer.image.width(), layer.image.height())
             .with_context(|| format!("allocating {label}'s region"))?;
-        return Ok(LiveKind::Composition { region });
+        let isolated = layer.object.copy_background == Some(false);
+        return Ok(LiveKind::Composition { region, isolated, members: Vec::new() });
     }
     let Some(mp4) = &layer.video else { return Ok(LiveKind::Image) };
     let video = video::open(mp4.clone(), layer.image.dimensions()).with_context(|| format!("opening {label}'s video"))?;
@@ -1557,7 +1574,7 @@ fn apply_camera(state: &State) {
 
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
     let whole = (0, 0, width as i32, height as i32);
-    pass::copy_region(&state.gl, &state.region_copy, &camera.scratch, state.composite.texture, state.content_size, window, 0.0);
+    pass::copy_region(&state.gl, &state.region_copy, &camera.scratch, state.composite.texture, state.content_size, window, 0.0, false);
     pass::copy_region(
         &state.gl,
         &state.region_copy,
@@ -1566,14 +1583,23 @@ fn apply_camera(state: &State) {
         (camera.scratch.width, camera.scratch.height),
         whole,
         0.0,
+        false,
     );
 }
 
 /// Draw one finished layer into the composite under its blend mode.
 ///
-/// `premultiplied` is true only for the particle pass's target — every other
-/// layer texture holds straight alpha, the way `upload_texture` left it.
-fn composite_one(state: &State, layer: &LiveLayer, source: glow::Texture, place: Placement, premultiplied: bool) {
+/// `premultiplied` is true for what was drawn onto transparent black: the
+/// particle pass's target and a puppet's skinned mesh. Every other layer
+/// texture holds straight alpha, the way `upload_texture` left it.
+fn composite_one(
+    state: &State,
+    target: &pass::Target,
+    layer: &LiveLayer,
+    source: glow::Texture,
+    place: Placement,
+    premultiplied: bool,
+) {
     // A blend-mode layer needs the frame beneath it readable, so lift that
     // rectangle out before overwriting it. The rectangle is the rolled quad's
     // own bounding box, not the layer rect — see `pass::backdrop_rect`.
@@ -1583,16 +1609,17 @@ fn composite_one(state: &State, layer: &LiveLayer, source: glow::Texture, place:
             &state.gl,
             &state.region_copy,
             backdrop,
-            state.composite.texture,
+            target.texture,
             state.content_size,
             backdrop_area,
             0.0,
+            false,
         );
     }
     pass::composite_layer_blended(
         &state.gl,
         &state.compositor,
-        &state.composite,
+        target,
         source,
         place.rect,
         backdrop_area,
@@ -1612,6 +1639,7 @@ fn composite_one(state: &State, layer: &LiveLayer, source: glow::Texture, place:
 /// blend, and `scene_example8` has 35 of them.
 fn composite_particles(
     state: &State,
+    onto: &pass::Target,
     layer: &LiveLayer,
     sprites: &[particles::Sprite],
     ground: particles::Ground,
@@ -1625,14 +1653,14 @@ fn composite_particles(
         let (width, height) = state.content_size;
         #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
         let all = (0, 0, width as i32, height as i32);
-        pass::copy_region(&state.gl, &state.region_copy, behind, state.composite.texture, state.content_size, all, 0.0);
+        pass::copy_region(&state.gl, &state.region_copy, behind, onto.texture, state.content_size, all, 0.0, false);
     }
     let behind = behind.map(|target| target.texture);
 
     // Straight onto the frame: the particles *are* the composite, so there is
     // no second pass and the layer's alpha rides on each quad instead.
     if ground == particles::Ground::Over {
-        particles::draw(&state.gl, &live.program, &state.composite, list, sprites, alpha, ground, behind);
+        particles::draw(&state.gl, &live.program, onto, list, sprites, alpha, ground, behind);
         return;
     }
 
@@ -1641,9 +1669,9 @@ fn composite_particles(
         return;
     };
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
-    let height = state.composite.height as i32;
+    let height = onto.height as i32;
     pass::set_scissor(&state.gl, canvas_rect(rect, live.scale), height);
-    composite_one(state, layer, target.texture, place, true);
+    composite_one(state, onto, layer, target.texture, place, true);
     pass::clear_scissor(&state.gl);
 }
 
@@ -1740,7 +1768,13 @@ fn layer_output(
     time: f32,
 ) -> Result<Option<glow::Texture>> {
     let Some(textures) = &layer.textures else { return Ok(None) };
-    let Some(chain) = &layer.chain else { return Ok(Some(textures.current())) };
+    let Some(chain) = &layer.chain else {
+        return Ok(Some(match &layer.kind {
+            // Nothing processed it, so it is what was stacked into it.
+            LiveKind::Composition { region, isolated: true, .. } => region.texture,
+            _ => textures.current(),
+        }));
+    };
     let still = still_chain(layer, chain);
     if still
         && layer.drawn.get()
@@ -1820,6 +1854,118 @@ fn shows(layer: &LiveLayer, scripted: Option<&Scripted>, time: f32, view: compos
     visible && placement(layer, time, scripted, view).alpha > 0.0
 }
 
+/// One frame's layers, ready to be stacked onto the composite or into a composition layer.
+struct Stack<'a> {
+    state: &'a State,
+    scripted: Option<&'a Scripted>,
+    shown: &'a [bool],
+    shapes: &'a [Option<particle::DrawList>],
+    only: Option<HashSet<usize>>,
+    view: compose::View,
+    time: f32,
+}
+
+impl Stack<'_> {
+    /// Stack `members`, in scene order, onto `target`, inside `depth` nested compositions. `finished` holds the
+    /// outputs other chains sample.
+    fn draw(&self, members: &[usize], target: &pass::Target, depth: usize, finished: &mut HashMap<i64, glow::Texture>) -> Result<()> {
+        let state = self.state;
+        for &index in members {
+            let layer = &state.layers[index];
+            if !self.shown[index] || self.only.as_ref().is_some_and(|wanted| !wanted.contains(&index)) {
+                continue;
+            }
+            let place = placement(layer, self.time, self.scripted, self.view);
+
+            // A GPU particle layer draws its own pixels and composites them under
+            // a scissor, so it never touches a layer texture at all.
+            if let LiveKind::ParticleGpu { sprites, ground, .. } = &layer.kind {
+                mark(state, || format!("{} particles", layer.name));
+                composite_particles(state, target, layer, sprites, *ground, self.shapes[index].as_ref(), place);
+                continue;
+            }
+
+            self.gather(layer, place, target, depth, finished)?;
+            mark(state, || format!("{} chain", layer.name));
+            let source = match finished.get(&layer.id) {
+                Some(&texture) => texture,
+                None => match layer_output(state, layer, finished, self.scripted, self.time)? {
+                    Some(texture) => texture,
+                    None => continue,
+                },
+            };
+            // `sampled_order` cannot finish a composition early, since it needs the frame beneath it.
+            if matches!(layer.kind, LiveKind::Composition { .. }) {
+                finished.insert(layer.id, source);
+            }
+            mark(state, || format!("{} composite", layer.name));
+            composite_one(state, target, layer, source, place, matches!(layer.kind, LiveKind::Puppet { .. }));
+        }
+        Ok(())
+    }
+
+    /// Fill a composition layer's region: the frame beneath it, or nothing when it is isolated, with its own
+    /// children over that, cut to its rectangle. Its effects therefore reach the children too — 3438699689
+    /// hides its player controls by fading the composition holding them.
+    fn gather(
+        &self,
+        layer: &LiveLayer,
+        place: Placement,
+        beneath: &pass::Target,
+        depth: usize,
+        finished: &mut HashMap<i64, glow::Texture>,
+    ) -> Result<()> {
+        let LiveKind::Composition { region, isolated, members } = &layer.kind else { return Ok(()) };
+        let state = self.state;
+        let gl = &state.gl;
+        let mut content = beneath;
+        if let Some(group) = state.groups.get(depth).filter(|_| *isolated || !members.is_empty()) {
+            if *isolated {
+                pass::clear_target(gl, group, [0.0; 4]);
+            } else {
+                #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
+                let whole = (0, 0, group.width as i32, group.height as i32);
+                pass::copy_region(gl, &state.region_copy, group, beneath.texture, state.content_size, whole, 0.0, false);
+            }
+            self.draw(members, group, depth + 1, finished)?;
+            content = group;
+        }
+        mark(state, || format!("{} copy", layer.name));
+        pass::copy_region(gl, &state.region_copy, region, content.texture, state.content_size, place.rect, place.roll, *isolated);
+        Ok(())
+    }
+}
+
+/// Hand every layer to the composition that holds it (`LiveKind::Composition::members`); returns the layers no
+/// composition holds and how deep the compositions nest.
+fn group_layers(objects: &[model::Object], layers: &mut [LiveLayer]) -> (Vec<usize>, usize) {
+    // A composition with no chain that copies its background draws the same picture as its children alone do.
+    let holders: HashMap<i64, usize> = layers
+        .iter()
+        .enumerate()
+        .filter(|(_, layer)| match layer.kind {
+            LiveKind::Composition { isolated, .. } => isolated || layer.chain.is_some(),
+            _ => false,
+        })
+        .map(|(index, layer)| (layer.id, index))
+        .collect();
+    let ids: Vec<i64> = layers.iter().map(|layer| layer.id).collect();
+    let held: Vec<Vec<i64>> = ids.iter().map(|&id| compose::holders_of(objects, id, &holders)).collect();
+    let mut roots = Vec::new();
+    for (index, held) in held.iter().enumerate() {
+        match held.first().map(|id| holders[id]) {
+            Some(holder) => {
+                if let LiveKind::Composition { members, .. } = &mut layers[holder].kind {
+                    members.push(index);
+                }
+            }
+            None => roots.push(index),
+        }
+    }
+    let depth = holders.keys().map(|&id| 1 + compose::holders_of(objects, id, &holders).len()).max().unwrap_or(0);
+    (roots, depth)
+}
+
 /// The bloom this frame: as published, unless a script has changed it. Scripts reach the plain pair, which an HDR
 /// scene does not read.
 fn bloom_now(published: bloom::Settings, scene: &Scene, scripted: Option<&Scripted>) -> Option<bloom::Settings> {
@@ -1865,47 +2011,16 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         }
     }
 
-    let only = layer_filter();
-    for (index, layer) in state.layers.iter().enumerate() {
-        if !shown[index] || only.as_ref().is_some_and(|wanted| !wanted.contains(&index)) {
-            continue;
-        }
-        let place = placement(layer, time, scripted.as_ref(), static_scene.view);
-
-        // A GPU particle layer draws its own pixels and composites them under
-        // a scissor, so it never touches a layer texture at all.
-        if let LiveKind::ParticleGpu { sprites, ground, .. } = &layer.kind {
-            mark(state, || format!("{} particles", layer.name));
-            composite_particles(state, layer, sprites, *ground, shapes[index].as_ref(), place);
-            continue;
-        }
-
-        // A composition layer renders the frame beneath it, so lift that
-        // rectangle out of the composite before its chain runs.
-        if let LiveKind::Composition { region } = &layer.kind {
-            mark(state, || format!("{} copy", layer.name));
-            pass::copy_region(
-                &state.gl,
-                &state.region_copy,
-                region,
-                state.composite.texture,
-                state.content_size,
-                place.rect,
-                place.roll,
-            );
-        }
-
-        mark(state, || format!("{} chain", layer.name));
-        let source = match finished.get(&layer.id) {
-            Some(&texture) => texture,
-            None => match layer_output(state, layer, &finished, scripted.as_ref(), time)? {
-                Some(texture) => texture,
-                None => continue,
-            },
-        };
-        mark(state, || format!("{} composite", layer.name));
-        composite_one(state, layer, source, place, matches!(layer.kind, LiveKind::Puppet { .. }));
-    }
+    let stack = Stack {
+        state,
+        scripted: scripted.as_ref(),
+        shown: &shown,
+        shapes: &shapes,
+        only: layer_filter(),
+        view: static_scene.view,
+        time,
+    };
+    stack.draw(&state.roots, &state.composite, 0, &mut finished)?;
 
     // Scene bloom runs over the finished stack, the way WE post-processes the
     // whole frame rather than any one layer.

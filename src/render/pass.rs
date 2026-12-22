@@ -617,8 +617,10 @@ const REGION_FRAGMENT: &str = "#version 330 core\n\
     in vec2 v_TexCoord;\n\
     out vec4 o_Color;\n\
     uniform sampler2D u_Texture;\n\
+    uniform int u_Straighten;\n\
     void main() {\n\
         o_Color = texture(u_Texture, v_TexCoord);\n\
+        if (u_Straighten != 0) { o_Color.rgb /= max(o_Color.a, 1.0 / 255.0); }\n\
     }\n";
 
 pub fn compile_region_copy(gl: &glow::Context) -> Result<RegionCopy> {
@@ -630,6 +632,10 @@ pub fn compile_region_copy(gl: &glow::Context) -> Result<RegionCopy> {
 /// orientation as the composite target. A rolled composition layer has to read the pixels it will be drawn
 /// back over, or its content lands rotated against the frame (3308867900's `飘动` layers). Sampling is clamped
 /// at the edges, so a rectangle that hangs off the canvas smears its border rather than wrapping.
+///
+/// `straighten` divides the alpha back out: layers stacked over a transparent target leave premultiplied
+/// colour, and a chain or the compositor wants it straight.
+#[expect(clippy::too_many_arguments, reason = "a rectangle out of one texture into another")]
 pub fn copy_region(
     gl: &glow::Context,
     copier: &RegionCopy,
@@ -638,6 +644,7 @@ pub fn copy_region(
     source_size: (u32, u32),
     (left, top, width, height): (i32, i32, i32, i32),
     roll: f32,
+    straighten: bool,
 ) {
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near f32's 2^24 exact range")]
     let (rect, source_size) = ([left as f32, top as f32, width as f32, height as f32], [source_size.0 as f32, source_size.1 as f32]);
@@ -656,6 +663,9 @@ pub fn copy_region(
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, gl_enum(glow::CLAMP_TO_EDGE));
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Texture") {
             gl.uniform_1_i32(Some(&location), 0);
+        }
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Straighten") {
+            gl.uniform_1_i32(Some(&location), i32::from(straighten));
         }
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Rect") {
             gl.uniform_4_f32_slice(Some(&location), &rect);
@@ -905,18 +915,12 @@ pub fn composite_layer_blended(
             // rule.
             let source = if premultiplied { glow::ONE } else { glow::SRC_ALPHA };
             gl.enable(glow::BLEND);
-            if additive {
-                gl.blend_equation_separate(glow::FUNC_ADD, glow::MAX);
-                gl.blend_func_separate(source, glow::ONE, glow::ONE, glow::ONE);
-            } else {
-                gl.blend_equation_separate(glow::FUNC_ADD, glow::FUNC_ADD);
-                gl.blend_func_separate(
-                    source,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                    glow::ONE,
-                    glow::ONE_MINUS_SRC_ALPHA,
-                );
-            }
+            // Alpha keeps the larger of the two under either rule. It shows only inside an isolated group: 3497488774's
+            // notice squares its group's alpha, and its 0.65 button over a 0.85 panel then matches WE's to 6 levels this
+            // way, where a textbook "over" misses by 24.
+            gl.blend_equation_separate(glow::FUNC_ADD, glow::MAX);
+            let behind = if additive { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA };
+            gl.blend_func_separate(source, behind, glow::ONE, glow::ONE);
         }
 
         gl.use_program(Some(compositor.program.handle));

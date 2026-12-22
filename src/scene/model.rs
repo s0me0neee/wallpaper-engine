@@ -621,6 +621,11 @@ pub struct Object {
     #[serde(default, rename = "colorBlendMode")]
     pub color_blend_mode: i32,
 
+    /// Whether a composition layer starts from the frame beneath it. False starts it transparent, holding only
+    /// its own children: 3497488774's notice, which another layer samples and crops. Absent means it copies.
+    #[serde(default, rename = "copybackground")]
+    pub copy_background: Option<bool>,
+
     /// Post-process effects. Not applied yet; their presence is what tells the
     /// user the still is missing something.
     #[serde(default)]

@@ -1516,6 +1516,16 @@ fn hidden_sources(scene: &Scene, anchors: &[Anchor]) -> HashSet<i64> {
     sources
 }
 
+/// The ids in `holders` above object `id` in the parent chain, nearest first: the composition layers it is drawn into.
+pub fn holders_of<V>(objects: &[Object], id: i64, holders: &HashMap<i64, V>) -> Vec<i64> {
+    let parent_of = |id: i64| objects.iter().find(|object| object.id == id).and_then(|object| object.parent);
+    std::iter::successors(parent_of(id), |&id| parent_of(id))
+        // A parent cycle is broken data, and must not hang the loader.
+        .take(objects.len())
+        .filter(|id| holders.contains_key(id))
+        .collect()
+}
+
 /// Layer indices in an order that renders every sampled layer before the layers sampling it; `ids` and
 /// `references` are per layer, in scene order. A cycle, which WE would not resolve either, keeps scene order.
 pub fn source_order(ids: &[i64], references: &[Vec<i64>]) -> Vec<usize> {
@@ -2191,6 +2201,21 @@ mod tests {
     fn a_plain_layer_has_nothing_to_report() {
         let object: Object = serde_json::from_str(r#"{"name":"bg","image":"models/a.json"}"#).unwrap();
         assert_eq!(omissions_for(&object), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_layer_belongs_to_the_compositions_above_it() {
+        let scene: Scene = serde_json::from_str(
+            r#"{"camera": {}, "general": {}, "objects": [
+                {"id": 1}, {"id": 2, "parent": 1}, {"id": 3, "parent": 2}, {"id": 4, "parent": 3},
+                {"id": 5, "parent": 6}, {"id": 6, "parent": 5}
+            ]}"#,
+        )
+        .expect("scene parses");
+        let holders = HashMap::from([(1, 0), (3, 1)]);
+        assert_eq!(holders_of(&scene.objects, 4, &holders), [3, 1], "through the plain group 2, nearest first");
+        assert_eq!(holders_of(&scene.objects, 3, &holders), [1], "a composition does not hold itself");
+        assert!(holders_of(&scene.objects, 5, &holders).is_empty(), "a parent cycle ends");
     }
 
     #[test]
