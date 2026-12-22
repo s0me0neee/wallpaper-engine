@@ -103,15 +103,16 @@ pub fn parse_scene(bytes: &[u8], properties: &Map<String, Value>) -> Result<Scen
 pub const SHAPE_QUAD: &str = "models/util/shapequad.json";
 
 /// WE's light-shaft asset is a bare quad (`"shape": "quad"`) whose `lightshafts` pass draws the rays itself
-/// (`DIRECTDRAW`). It has no image and no size; the quad is the canvas, which is what makes 3684118271's
-/// pair, centred and turned a quarter turn, span it exactly once scaled by 1.545.
+/// (`DIRECTDRAW`). It has no image and no size; the quad is a square as tall as the canvas. Fitted to WE's own frames
+/// of 3497488774: a canvas-shaped quad correlates with its rays at 0.00, this one at 0.31 with nothing left to explain
+/// but a dozen pixels.
 fn resolve_shapes(scene: &mut Scene) {
     let Some(canvas) = scene.general.orthographic else { return };
     for object in &mut scene.objects {
         if object.shape.as_deref() == Some("quad") && object.image.is_none() {
             object.image = Some(SHAPE_QUAD.to_string());
             #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near f32's 2^24 exact range")]
-            let size = Vec3 { x: canvas.width as f32, y: canvas.height as f32, z: 0.0 };
+            let size = Vec3 { x: canvas.height as f32, y: canvas.height as f32, z: 0.0 };
             object.size.get_or_insert(size);
         }
     }

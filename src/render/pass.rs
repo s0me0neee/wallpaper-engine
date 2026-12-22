@@ -40,6 +40,10 @@ pub fn compile_program(gl: &glow::Context, vertex_src: &str, fragment_src: &str)
     let fragment = compile_stage(gl, glow::FRAGMENT_SHADER, fragment_src, "fragment")?;
 
     unsafe {
+        // Where `build_quad` feeds them. A wallpaper's shader has no `layout` to say so, and the order a linker
+        // picks on its own is unspecified.
+        gl.bind_attrib_location(program, 0, "a_Position");
+        gl.bind_attrib_location(program, 1, "a_TexCoord");
         gl.attach_shader(program, vertex);
         gl.attach_shader(program, fragment);
         gl.link_program(program);
@@ -335,6 +339,38 @@ pub fn build_quad(gl: &glow::Context) -> Result<Quad> {
     build_quad_from(gl, &vertices)
 }
 
+/// `build_quad` showing `spread` times the texture space of the layer, about its centre.
+pub fn build_wide_quad(gl: &glow::Context, spread: f32) -> Result<Quad> {
+    let (low, high) = (0.5 - spread / 2.0, 0.5 + spread / 2.0);
+    #[rustfmt::skip]
+    let vertices: [f32; 20] = [
+        -1.0, -1.0, 0.0,  low, low,
+         1.0, -1.0, 0.0,  high, low,
+        -1.0,  1.0, 0.0,  low, high,
+         1.0,  1.0, 0.0,  high, high,
+    ];
+    build_quad_from(gl, &vertices)
+}
+
+/// `build_quad` for a shader that moves its vertices, and the matrix that goes with it: WE's quad is the layer in its
+/// own units about its centre, y up, and such shaders count on it — `transform` adds an offset of 120 units,
+/// `foliagesway` 100 times its strength, `perspective` and `skew` a share of the texture's size. `spread` times as
+/// much of the plane as the layer covers fits in the target.
+pub fn build_unit_quad(gl: &glow::Context, (width, height): (f32, f32), spread: f32) -> Result<(Quad, [f32; 16])> {
+    let (x, y) = (width.max(1.0) / 2.0, height.max(1.0) / 2.0);
+    #[rustfmt::skip]
+    let vertices: [f32; 20] = [
+        -x,  y, 0.0,  0.0, 0.0,
+         x,  y, 0.0,  1.0, 0.0,
+        -x, -y, 0.0,  0.0, 1.0,
+         x, -y, 0.0,  1.0, 1.0,
+    ];
+    let mut matrix = IDENTITY;
+    // Texel row 0, the visual top, is the bottom of NDC.
+    (matrix[0], matrix[5]) = (1.0 / (x * spread), -1.0 / (y * spread));
+    Ok((build_quad_from(gl, &vertices)?, matrix))
+}
+
 /// The quad `blit_to_screen` uses instead: going from texel-row-0-is-top
 /// texture space to an actual displayed window needs exactly one flip,
 /// since GL always rasterizes NDC's top edge to the window's top row. `V=0`
@@ -402,7 +438,7 @@ pub struct DrawCall<'a> {
 
 /// Bind everything a `DrawCall` names, draw the quad, and leave the GL state
 /// as this function found it (program 0, framebuffer 0).
-const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+pub const IDENTITY: [f32; 16] = [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0];
 
 pub fn draw(gl: &glow::Context, call: &DrawCall) -> Result<()> {
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
@@ -419,16 +455,14 @@ pub fn draw(gl: &glow::Context, call: &DrawCall) -> Result<()> {
     // An effect pass draws in its own texture space, so WE's effect projections are the
     // identity here; left unset they are zero, and `depthparallax` normalises a zero vector
     // taken from one into NaN texture coordinates, blanking the layer.
-    if *call.mvp == IDENTITY {
-        for name in [
-            "g_ModelViewProjectionMatrixInverse",
-            "g_EffectTextureProjectionMatrix",
-            "g_EffectTextureProjectionMatrixInverse",
-            "g_EffectModelViewProjectionMatrix",
-            "g_EffectModelViewProjectionMatrixInverse",
-        ] {
-            set_uniform_matrix4(gl, call.program.handle, name, &IDENTITY);
-        }
+    for name in [
+        "g_ModelViewProjectionMatrixInverse",
+        "g_EffectTextureProjectionMatrix",
+        "g_EffectTextureProjectionMatrixInverse",
+        "g_EffectModelViewProjectionMatrix",
+        "g_EffectModelViewProjectionMatrixInverse",
+    ] {
+        set_uniform_matrix4(gl, call.program.handle, name, &IDENTITY);
     }
     for (name, values) in call.floats {
         // Both stages' declarations reach here, and where they disagree only

@@ -10,16 +10,17 @@
 //! plain composite and reported as omissions (plan.md §4.7).
 
 use super::compose::{self, Composite};
-use super::model::{self, Effect, EffectBind, EffectDefinition, Material, Scene};
+use super::model::{self, Effect, EffectBind, EffectDefinition, Material, Object, Scene};
 use crate::export::Resolution;
 use crate::pkg::Archive;
 use crate::render::{capture, gpu::Gpu, pass};
 use crate::shader::annotations::Declarations;
 use crate::shader::bind::UniformValue;
-use crate::shader::{annotations, bind, preprocess, shim};
+use crate::shader::{annotations, bind, hlsl, preprocess, shim};
 use anyhow::{Context, Result, bail};
 use image::RgbaImage;
 use noise::{NoiseFn, Perlin};
+use regex::Regex;
 use serde_json::Value;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -209,7 +210,7 @@ fn run_layer_chain(
 ) -> Result<(RgbaImage, Vec<String>)> {
     let effects: Vec<(usize, &Effect)> = layer.object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
     let (image, texel_scale) = layer.warp.as_ref().map_or((&layer.image, layer.texel_scale), |flat| (&flat.image, flat.texel_scale));
-    let base = ChainBase { image, texel_scale, id: layer.object.id };
+    let base = ChainBase { image, texel_scale, object: layer.object, room: false };
     let chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
         .context("preparing the effect chain")?;
     let target = chain.render_with(&gpu.gl, None, finished, &[], time).context("running the effect chain")?;
@@ -235,6 +236,58 @@ struct CompiledPass {
     materials: Vec<(String, String)>,
     /// Where this pass can differ from a copy of its input, in target pixels; `None` when anywhere.
     region: Option<Region>,
+    /// The layer in its own units, for a shader that moves the quad's corners (`pass::build_unit_quad`).
+    geometry: Option<(pass::Quad, [f32; 16])>,
+}
+
+/// How much of the plane a layer's last pass covers when it moves the quad's corners, in layers: 3470764447 skews a
+/// panel by a third of its width, and the edge it pushes out has to land somewhere.
+const SPREAD: f32 = 2.0;
+
+/// Give a chain that ends on moved corners room for them, and return how much (`EffectChain::spread`).
+fn spread_last(gl: &glow::Context, passes: &mut [CompiledPass], base: ChainBase, format: pass::Format) -> Result<f32> {
+    let Some(last) = passes.last_mut().filter(|_| base.room) else { return Ok(1.0) };
+    if base.object.shape.as_deref() == Some("quad") {
+        // Drawn at the layer's own resolution however far it reaches: rays are smooth, and a 4K canvas four times over
+        // is not.
+        let spread = shaft_spread(&last.floats);
+        last.geometry = Some((pass::build_wide_quad(gl, spread)?, IDENTITY));
+        return Ok(spread);
+    }
+    if last.geometry.is_none() {
+        return Ok(1.0);
+    }
+    last.geometry = Some(pass::build_unit_quad(gl, base.units(), SPREAD)?);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, reason = "target dimensions")]
+    let grown = |side: u32| (side as f32 * SPREAD).round() as u32;
+    last.target = pass::Target::with_format(gl, grown(last.target.width), grown(last.target.height), format)
+        .with_context(|| format!("allocating a render target for {}", last.label))?;
+    Ok(SPREAD)
+}
+
+/// How far light shafts reach past their layer. The rays fill the quad between four points, which six of the library's
+/// thirteen shaft scenes put outside the layer; ending at its edge cut 3497488774's off along a hard line.
+fn shaft_spread(floats: &[(String, Vec<f32>)]) -> f32 {
+    /// Past this the rest is off any screen: the layer is the canvas's size.
+    const WIDEST: f32 = 4.0;
+    floats
+        .iter()
+        .filter(|(name, _)| name.starts_with("g_Point") && name.len() == "g_Point0".len())
+        .flat_map(|(_, point)| point)
+        .fold(1.0_f32, |spread, side| spread.max((side - 0.5).abs() * 2.0))
+        .min(WIDEST)
+}
+
+/// Whether a vertex shader displaces the quad rather than only its texture coordinates. Read after the combos are
+/// chosen: `transform` and `skew` do either, by `MODE`.
+fn moves_corners(vertex: &str) -> bool {
+    static MOVED: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "a fixed literal pattern")]
+    let moved = MOVED.get_or_init(|| Regex::new(r"\bposition(\.[xy]+)?\s*[-+*/]?=[^=]").unwrap());
+    let live = hlsl::resolve_conditionals(vertex);
+    let live = live.as_deref().unwrap_or(vertex);
+    live.contains("g_ModelViewProjectionMatrix")
+        && moved.find_iter(live).any(|found| !live[found.end() - 1..].trim_start().starts_with("a_Position;"))
 }
 
 /// `[x0, y0, x1, y1)` in a target's pixels, empty when `x0 >= x1` or `y0 >= y1`.
@@ -334,6 +387,8 @@ pub struct EffectChain {
     pub skipped: Vec<String>,
     /// Every pass has been drawn whole once, so each target holds last frame's pixels.
     drawn: Cell<bool>,
+    /// The output covers this many times the layer's rectangle on each axis, about its centre.
+    pub spread: f32,
 }
 
 impl EffectChain {
@@ -406,7 +461,7 @@ impl EffectChain {
             floats.push(("g_ParallaxPosition".to_string(), vec![0.5, 0.5]));
             // A script's or keyframe track's value replaces the preset.
             for (_, name, value) in uniforms.iter().filter(|(index, _, _)| *index == pass_index) {
-                match floats.iter_mut().find(|(uniform, _)| uniform == name) {
+                match floats.iter_mut().rfind(|(uniform, _)| uniform == name) {
                     // A script's number spreads over a vector uniform, as it does over a vector property.
                     Some(entry) if value.len() == 1 && entry.1.len() > 1 => entry.1.fill(value[0]),
                     Some(entry) => entry.1.clone_from(value),
@@ -434,12 +489,12 @@ impl EffectChain {
                 gl,
                 &pass::DrawCall {
                     program: &pass.program,
-                    quad: &self.quad,
+                    quad: pass.geometry.as_ref().map_or(&self.quad, |(quad, _)| quad),
                     target: &pass.target,
                     textures: &texture_refs,
                     floats: &float_refs,
                     ints: &int_refs,
-                    mvp: &IDENTITY,
+                    mvp: pass.geometry.as_ref().map_or(&IDENTITY, |(_, matrix)| matrix),
                 },
             );
             pass::limit_to(gl, None);
@@ -455,8 +510,35 @@ impl EffectChain {
 pub struct ChainBase<'a> {
     pub image: &'a RgbaImage,
     pub texel_scale: (f32, f32),
-    /// The object's own id, which tells its own `_rt_imageLayerComposite_<id>` from another layer's.
-    pub id: i64,
+    /// Whose chain it is: its id tells its own `_rt_imageLayerComposite_<id>` from another layer's.
+    pub object: &'a Object,
+    /// Whether the chain's output may cover more than the layer's rectangle (`EffectChain::spread`).
+    pub room: bool,
+}
+
+impl ChainBase<'_> {
+    /// The layer's size in its own units, as authored.
+    #[expect(clippy::cast_precision_loss, reason = "layer dimensions, nowhere near f32's 2^24 exact range")]
+    fn units(&self) -> (f32, f32) {
+        let (width, height) = self.image.dimensions();
+        (width as f32 * self.texel_scale.0, height as f32 * self.texel_scale.1)
+    }
+}
+
+/// What WE sets for every pass and no material names. First in a pass's list, so a shader that does annotate one
+/// of these keeps its material's value.
+///
+/// `g_Alpha` and `g_Color4` are the layer's own tint: `texture_override`, which swaps a solid layer's picture for
+/// another, multiplies its output by `g_Alpha`, so with it at zero 3497488774 lost its fence, ground and dress.
+fn engine_floats(object: &Object) -> Vec<(String, Vec<f32>)> {
+    let [r, g, b] = [object.color.x, object.color.y, object.color.z].map(|channel| channel * object.brightness);
+    vec![
+        ("g_Alpha".to_string(), vec![object.alpha]),
+        ("g_Color4".to_string(), vec![r, g, b, object.alpha]),
+        ("g_Frametime".to_string(), vec![1.0 / 60.0]),
+        // 1 at full texture quality; `skew` scales by it, and did nothing without.
+        ("g_TextureReductionScale".to_string(), vec![1.0]),
+    ]
 }
 
 /// Compile every visible effect's every pass over `base`, in order, without
@@ -470,6 +552,7 @@ pub fn prepare_effect_chain(
     format: pass::Format,
 ) -> Result<EffectChain> {
     let (width, height) = base.image.dimensions();
+    let layer_units = base.units();
     let quad = pass::build_quad(gl)?;
 
     let base_texture = pass::upload_texture(gl, base.image)?;
@@ -563,7 +646,8 @@ pub fn prepare_effect_chain(
                     .map(|support| region_of(support, current_size));
                 follow_layer_base(&mut textures, base_texture);
 
-                let mut floats = uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues);
+                let mut floats = engine_floats(base.object);
+                floats.extend(uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues));
                 floats.extend(uniform_floats(&fragment_declarations, &effect_pass.constantshadervalues));
 
                 floats.push(("g_TexelSize".to_string(), texel_size(&resolutions, (target_width, target_height), base.texel_scale)));
@@ -586,7 +670,8 @@ pub fn prepare_effect_chain(
                 }
                 let materials = material_uniforms(&vertex_declarations, &fragment_declarations);
                 let source = (effect_index, pass_index);
-                passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region });
+                let geometry = moves_corners(&vertex_glsl).then(|| pass::build_unit_quad(gl, layer_units, 1.0)).transpose()?;
+                passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region, geometry });
             }
         }
     }
@@ -597,7 +682,8 @@ pub fn prepare_effect_chain(
         }
         bail!("{}", skipped.join("; "));
     }
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false) })
+    let spread = spread_last(gl, &mut passes, base, format)?;
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread })
 }
 
 /// `g_TexelSize`: one texel of `g_Texture0`, the pass's source — WE's `downsample_quarter_linear` steps
@@ -688,7 +774,7 @@ fn resolve_textures(
             (PassTexture::Fixed(texture), size, texel_scale)
         } else if slot == 0 {
             (PassTexture::Fixed(current.0), current.1, texel_scale)
-        } else if let Some(id) = name.and_then(layer_composite_id).filter(|&id| id != base.id) {
+        } else if let Some(id) = name.and_then(layer_composite_id).filter(|&id| id != base.object.id) {
             (PassTexture::Layer(id), base.image.dimensions(), texel_scale)
         } else if name.is_some_and(is_layer_composite_target) {
             (PassTexture::LayerBase, base.image.dimensions(), texel_scale)
@@ -839,7 +925,7 @@ fn trace_pass(stem: &str, (width, height): (u32, u32), floats: &[(String, Vec<f3
     let bound: Vec<String> = floats
         .iter()
         .filter(|(name, _)| name.ends_with("Resolution"))
-        .map(|(name, value)| format!("{name}={:?}", &value[..2]))
+        .map(|(name, value)| format!("{name}={:?}", value.get(..2).unwrap_or(value)))
         .collect();
     eprintln!("    pass {stem} target {width}x{height}  {}", bound.join(" "));
 }
@@ -867,6 +953,32 @@ mod tests {
 
     /// A mask's support widens by a texel for bilinear reach and lands in target pixels a pixel wider still;
     /// an all-black mask is nowhere, which makes its pass a pure copy.
+    #[test]
+    fn light_shafts_reach_as_far_as_their_points() {
+        let points = |points: [[f32; 2]; 4]| -> Vec<(String, Vec<f32>)> {
+            points.iter().enumerate().map(|(index, point)| (format!("g_Point{index}"), point.to_vec())).collect()
+        };
+        // 3291326967's, all inside, and 3497488774's, whose farthest is 1.496 from the centre.
+        let inside = shaft_spread(&points([[0.4, 0.25], [0.6, 0.25], [0.8, 0.8], [0.2, 0.8]]));
+        assert!((inside - 1.0).abs() < 1e-6);
+        let outside = shaft_spread(&points([[-0.666, 0.891], [-0.344, -0.568], [1.996, 0.623], [0.572, 0.988]]));
+        assert!((outside - 2.992).abs() < 1e-3);
+    }
+
+    #[test]
+    fn only_a_shader_that_moves_the_quad_wants_layer_units() {
+        let shader = |mode: i64| {
+            format!(
+                "#version 330 core\n#define MODE {mode}\nin vec3 a_Position;\nuniform mat4 g_ModelViewProjectionMatrix;\n\
+                 void main() {{\nvec3 position = a_Position;\n#if MODE == 1\nposition.xy = applyFx(position.xy);\n#endif\n\
+                 gl_Position = g_ModelViewProjectionMatrix * vec4(position, 1.0);\n}}\n"
+            )
+        };
+        // `transform`, by vertex and by texture coordinate.
+        assert!(moves_corners(&shader(1)));
+        assert!(!moves_corners(&shader(0)));
+    }
+
     #[test]
     fn a_mask_region_covers_its_red_texels_and_their_bilinear_reach() {
         let mut mask = RgbaImage::new(64, 32);

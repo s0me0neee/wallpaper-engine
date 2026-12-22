@@ -1225,6 +1225,8 @@ impl App<'_> {
                 }
             };
 
+            // Only a layer drawn as its own quad: a mesh or another chain reads the output as the layer itself.
+            let room = matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Video { .. }) && !static_scene.sources.contains(&object.id);
             let flat = if let StaticItem::Puppet(puppet) = item { compose::chain_base(puppet) } else { None };
             let base = flat.as_ref().map(|(image, scale)| (image, *scale)).or(image.as_ref().map(|image| (image, texel_scale)));
             let chain = base.and_then(|(image, texel_scale)| {
@@ -1233,7 +1235,7 @@ impl App<'_> {
                     archive,
                     headers,
                     object,
-                    render::ChainBase { image, texel_scale, id: object.id },
+                    render::ChainBase { image, texel_scale, object, room },
                     target_format(static_scene.hdr),
                     &mut omissions,
                 )
@@ -1241,6 +1243,7 @@ impl App<'_> {
 
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);
 
+            let (rect, size) = spread_rect(rect, size, chain.as_ref().map_or(1.0, |chain| chain.spread));
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &mut kind)?;
             let backdrop = blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?;
@@ -1287,6 +1290,24 @@ fn note_warp_error(omissions: &mut [String], layer: &compose::StaticImage) {
             format!("{name}: puppet warp skipped ({error})"),
         );
     }
+}
+
+/// A layer's rectangle and pixel size grown about its centre, for a chain whose output reaches past them.
+#[expect(
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    clippy::cast_precision_loss,
+    reason = "layer rects are a few thousand pixels"
+)]
+fn spread_rect(rect: (i32, i32, i32, i32), size: (u32, u32), spread: f32) -> ((i32, i32, i32, i32), (u32, u32)) {
+    if spread <= 1.0 {
+        return (rect, size);
+    }
+    let (left, top, width, height) = rect;
+    let grown = |side: i32| (side as f32 * spread).round() as i32;
+    let (wide, high) = (grown(width), grown(height));
+    let grown = |side: u32| (side as f32 * spread).round() as u32;
+    ((left - (wide - width) / 2, top - (high - height) / 2, wide, high), (grown(size.0), grown(size.1)))
 }
 
 /// How many still layers carry a smaller image for their chain (`StaticImage::effect`).
