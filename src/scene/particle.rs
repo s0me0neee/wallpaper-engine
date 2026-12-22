@@ -30,7 +30,7 @@
 use super::model::{self, InstanceOverride, Material};
 use crate::pkg::Archive;
 use anyhow::{Context, Result};
-use glam::{Vec2, Vec3};
+use glam::{Mat2, Mat3, Vec2, Vec3};
 use image::RgbaImage;
 use noise::{NoiseFn, Perlin};
 use rayon::prelude::*;
@@ -119,6 +119,9 @@ pub struct Preset {
     controlpoint: Vec<ControlPoint>,
     #[serde(default)]
     material: String,
+    /// Bit 2 (4) draws the system in perspective, as 88 of the library's 502 presets ask.
+    #[serde(default)]
+    flags: u32,
     #[serde(default = "one")]
     maxcount: f32,
     /// How long the system has already been running when the scene opens. Read as a delay, it left 3490034653's sky
@@ -180,13 +183,13 @@ struct Child {
 
 impl Child {
     /// Its placement when it starts at `at`, a point of its parent system's space.
-    fn place(&self, parent: &Placement, at: Vec2) -> Placement {
-        let turn = Vec2::from_angle(self.angles.map_or(0.0, |angles| angles.z));
-        let roll = turn.rotate(Vec2::from(parent.roll));
+    fn place(&self, parent: &Placement, at: Vec3) -> Placement {
+        let own = Turn::new(self.angles.unwrap_or_default(), self.scale.unwrap_or(model::Vec3::splat(1.0)));
+        let origin = parent.world(at + self.origin.map_or(Vec3::ZERO, xyz));
         Placement {
-            origin_px: to_screen(parent, at + self.origin.map_or(Vec2::ZERO, xy)),
-            scale: parent.scale * self.scale.map_or(Vec2::ONE, xy),
-            roll: (roll.x, roll.y),
+            origin_px: origin.truncate(),
+            depth: origin.z / parent.px_per_unit.max(1e-6),
+            turn: Turn { space: parent.turn.space * own.space, facing: parent.turn.facing * own.facing },
             ..parent.clone()
         }
     }
@@ -227,6 +230,9 @@ enum Emitter {
         distancemax: model::Vec3,
         #[serde(default = "vec3_one")]
         directions: model::Vec3,
+        /// Per axis, which side of the origin to stay on: `0 0 1` puts the snow between the canvas and the viewer.
+        #[serde(default)]
+        sign: model::Vec3,
         #[serde(default = "emitter_rate")]
         rate: f32,
         #[serde(default)]
@@ -616,6 +622,31 @@ fn xy(v: model::Vec3) -> Vec2 {
     Vec2::new(v.x, v.y)
 }
 
+fn xyz(v: model::Vec3) -> Vec3 {
+    Vec3::new(v.x, v.y, v.z)
+}
+
+/// How an object or a child system turns and scales what is inside it, y up and z towards the viewer.
+#[derive(Debug, Clone, Copy)]
+pub struct Turn {
+    /// Of the particles' places, about all three axes. 3849031099 tilts its snow two thirds of the way to edge-on.
+    space: Mat3,
+    /// Of the sprites themselves, which face the viewer whichever way the system is tilted.
+    facing: Mat2,
+}
+
+impl Turn {
+    /// Tilted about x, then y, then rolled about z, in radians: the other order leans 3849031099's rain the other way
+    /// from its author's preview.
+    pub fn new(angles: model::Vec3, scale: model::Vec3) -> Self {
+        let turned = Mat3::from_rotation_z(angles.z) * Mat3::from_rotation_y(angles.y) * Mat3::from_rotation_x(angles.x);
+        Turn {
+            space: turned * Mat3::from_diagonal(xyz(scale)),
+            facing: Mat2::from_angle(angles.z) * Mat2::from_diagonal(xy(scale)),
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Placement: how a system's local sim units land on the output canvas
 // ---------------------------------------------------------------------------
@@ -625,8 +656,19 @@ fn xy(v: model::Vec3) -> Vec2 {
 pub struct Placement {
     /// The object's `origin`, already in output pixels (scene Y flipped).
     pub origin_px: Vec2,
-    /// The object's `scale.xy`.
-    pub scale: Vec2,
+    /// The object's `origin.z`, in scene units towards the viewer.
+    pub depth: f32,
+    /// The object's `angles` and `scale`, applied to the system's local space — so the emitter box turns and gravity
+    /// leans with it.
+    ///
+    /// A particle layer rasterizes to the whole canvas, so rolling its quad in the compositor would swing the entire
+    /// field about the canvas centre instead of about the emitter. It has to happen here. Thirty-one of
+    /// `scene_example8`'s systems carry a roll, including two smoke banks at roughly ±90 degrees.
+    pub turn: Turn,
+    /// How far in front of the canvas the camera of a perspective system stands, in scene units.
+    pub eye: f32,
+    /// Whether the system placed is drawn in perspective (`Preset::flags`): each preset's own say, not its object's.
+    pub perspective: bool,
     /// Output pixels per scene unit.
     pub px_per_unit: f32,
     pub canvas_px: (u32, u32),
@@ -638,40 +680,115 @@ pub struct Placement {
     /// Per-particle integration-step ceiling. `MAX_STEPS` for an exact still;
     /// the live simulator sets it lower to bound the per-frame cost.
     pub max_sim_steps: u32,
-    /// The object's roll, in radians, applied to the system's local space —
-    /// so the emitter box turns and gravity leans with it.
-    ///
-    /// A particle layer rasterizes to the whole canvas, so rolling its quad in
-    /// the compositor would swing the entire field about the canvas centre
-    /// instead of about the emitter. It has to happen here. Thirty-one of
-    /// `scene_example8`'s systems carry one, including two smoke banks at
-    /// roughly ±90 degrees.
-    pub roll: (f32, f32),
 }
 
 /// The exact-integration step ceiling (`MAX_STEPS`), for the still exporter.
 pub const EXACT_SIM_STEPS: u32 = MAX_STEPS;
 
-/// A live particle's local position (sim units) to an output-pixel point.
-fn to_screen(place: &Placement, local: Vec2) -> Vec2 {
-    place.origin_px + to_screen_vector(place, local)
+/// Where something in a system's space is seen.
+#[derive(Clone, Copy)]
+struct Seen {
+    /// In output pixels.
+    at: Vec2,
+    /// How much larger than on the canvas's own plane.
+    larger: f32,
+    /// How far `at` slides per pixel the thing comes nearer.
+    slide: Vec2,
+    /// How much of it is left this close to the camera.
+    fade: f32,
 }
 
-/// The same for a direction or an extent: scaled by the object, then rolled with it, as WE's model matrix does it,
-/// both in the system's own (Y-up) space before the flip to image rows.
-fn to_screen_vector(place: &Placement, local: Vec2) -> Vec2 {
-    let (cos, sin) = place.roll;
-    let scaled = local * place.scale;
-    Vec2::new(scaled.x * cos - scaled.y * sin, -(scaled.x * sin + scaled.y * cos)) * place.px_per_unit
+impl Placement {
+    /// A point of the system's space (y up) in output pixels: image rows run down, z runs towards the viewer.
+    fn world(&self, local: Vec3) -> Vec3 {
+        self.origin_px.extend(self.depth * self.px_per_unit) + self.world_vector(local)
+    }
+
+    /// The same for a direction or an extent.
+    fn world_vector(&self, local: Vec3) -> Vec3 {
+        self.turn.space * local * Vec3::new(self.px_per_unit, -self.px_per_unit, self.px_per_unit)
+    }
+
+    /// Where a point of the system's space is seen, or `None` behind a perspective system's camera, which looks at the
+    /// middle of the canvas. Tracked over ten seconds, 3448877775's flakes sway 24 to 138 units for a `scale` of 20 to
+    /// 35, and the wide ones are the large, quick ones: they are nearer.
+    fn see(&self, local: Vec3) -> Option<Seen> {
+        let world = self.world(local);
+        if !self.perspective {
+            return Some(Seen { at: world.truncate(), larger: 1.0, slide: Vec2::ZERO, fade: 1.0 });
+        }
+        let eye = self.eye * self.px_per_unit;
+        let left = eye - world.z;
+        if left < eye * NEAREST {
+            return None;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "a canvas is a few thousand pixels a side")]
+        let middle = Vec2::new(self.canvas_px.0 as f32, self.canvas_px.1 as f32) / 2.0;
+        let off = (world.truncate() - middle) * (eye / left);
+        let fade = (left / (NEAR_FADE * self.px_per_unit)).min(1.0);
+        Some(Seen { at: middle + off, larger: eye / left, slide: off / left, fade: fade * fade * (3.0 - 2.0 * fade) })
+    }
+
+    /// From a point of the system's space to the viewer, in that space.
+    fn towards_viewer(&self, local: Vec3) -> Vec3 {
+        if self.turn.space.determinant().abs() < 1e-9 {
+            return Vec3::Z;
+        }
+        let there = if self.perspective {
+            #[expect(clippy::cast_precision_loss, reason = "a canvas is a few thousand pixels a side")]
+            let middle = Vec2::new(self.canvas_px.0 as f32, self.canvas_px.1 as f32) / 2.0;
+            let off = middle.extend(self.eye * self.px_per_unit) - self.world(local);
+            Vec3::new(off.x, -off.y, off.z)
+        } else {
+            Vec3::Z
+        };
+        self.turn.space.inverse() * there
+    }
+
+    /// Where the two ends of a streak about `middle`, which is itself in view, are seen: one that has passed the camera
+    /// is cut off in front of it.
+    fn see_ends(&self, middle: Vec3, half: Vec3) -> (Vec2, Vec2) {
+        let end = |half: Vec3| {
+            let (mut inside, mut outside) = (0.0, 1.0);
+            if let Some(seen) = self.see(middle + half) {
+                return seen.at;
+            }
+            for _ in 0..12 {
+                let part = f32::midpoint(inside, outside);
+                if self.see(middle + half * part).is_some() { inside = part } else { outside = part }
+            }
+            self.see(middle + half * inside).map_or(Vec2::ZERO, |seen| seen.at)
+        };
+        (end(half), end(-half))
+    }
+
+    /// How an extent of the system's space looks on something `seen`.
+    fn see_vector(&self, seen: Seen, local: Vec3) -> Vec2 {
+        let world = self.world_vector(local);
+        world.truncate() * seen.larger + seen.slide * world.z
+    }
+
+    /// An extent of a sprite facing the viewer.
+    fn face_vector(&self, seen: Seen, local: Vec2) -> Vec2 {
+        self.turn.facing * local * Vec2::new(1.0, -1.0) * (self.px_per_unit * seen.larger)
+    }
 }
+
+/// The share of the camera's distance within which nothing is drawn: a sprite there is a hundred times its size.
+const NEAREST: f32 = 0.01;
+
+/// How many units from the camera a particle starts to fade. WE's `genericparticle` does fade them by a smoothstep of
+/// that distance (`g_ParticleNearFadePlane`), but over a range the program sets: this one is a guess that leaves
+/// 3448877775's flakes at full strength up to the 50 pixels across they reach there.
+const NEAR_FADE: f32 = 100.0;
 
 // ---------------------------------------------------------------------------
 // Per-particle roll: birth state drawn from the seeded PCG stream
 // ---------------------------------------------------------------------------
 
 struct Rolled {
-    start: Vec2,
-    velocity: Vec2,
+    start: Vec3,
+    velocity: Vec3,
     lifetime: f32,
     size: f32,
     alpha: f32,
@@ -683,12 +800,13 @@ struct Rolled {
     osc_alpha_freq: f32,
     osc_alpha_phase: f32,
     osc_pos_freq: f32,
-    osc_pos_phase: f32,
-    osc_pos_dir: Vec2,
+    /// Its own on each axis, though the frequency and the reach are one: 39 of 3448877775's flakes, tracked, trace
+    /// ellipses of every slant, all twice as wide as they are high under a mask of `1 0.5 0`.
+    osc_pos_phase: Vec3,
     osc_pos_amp: f32,
     osc_size_freq: f32,
     osc_size_phase: f32,
-    osc_pos_mask: Vec2,
+    osc_pos_mask: Vec3,
     rotation: f32,
     spin: f32,
 }
@@ -706,22 +824,28 @@ fn rpow(rng: &mut Pcg64Mcg, lo: f32, hi: f32, exponent: f32) -> f32 {
     lo + (hi - lo) * frand(rng).powf(exponent.max(0.01))
 }
 
-fn rand_unit(rng: &mut Pcg64Mcg) -> Vec2 {
-    let angle = frand(rng) * TAU;
-    Vec2::new(angle.cos(), angle.sin())
+/// A direction, any as likely as any other; within the canvas's plane when `flat`.
+fn rand_unit(rng: &mut Pcg64Mcg, flat: bool) -> Vec3 {
+    let away = if flat { 0.0 } else { rrange(rng, -1.0, 1.0) };
+    (Vec2::from_angle(frand(rng) * TAU) * (1.0 - away * away).sqrt()).extend(away)
 }
 
-fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> Vec2 {
+fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> Vec3 {
     match emitter {
-        Emitter::SphereRandom { origin, distancemin, distancemax, directions, .. } => {
-            let radius = rrange(rng, distancemin.x, distancemax.x);
-            xy(*origin) + rand_unit(rng) * radius * xy(*directions)
+        Emitter::SphereRandom { origin, distancemin, distancemax, directions, sign, .. } => {
+            // Spread over the area, not evenly by distance: above the balcony of 3448877775 WE's flakes are 1.6 times as
+            // thick in the middle as to the sides, where this gives 1.8 and an even distance 2.5.
+            let radius = rpow(rng, distancemin.x, distancemax.x, 0.5);
+            let off = rand_unit(rng, directions.z == 0.0) * radius * xyz(*directions);
+            let sided = |off: f32, sign: f32| if sign == 0.0 { off } else { off.abs().copysign(sign) };
+            xyz(*origin) + Vec3::new(sided(off.x, sign.x), sided(off.y, sign.y), sided(off.z, sign.z))
         }
         Emitter::BoxRandom { origin, distancemax, directions, .. } => {
-            let extent = xy(*distancemax) * xy(*directions);
-            xy(*origin) + Vec2::new(rrange(rng, -extent.x, extent.x), rrange(rng, -extent.y, extent.y))
+            let extent = xyz(*distancemax) * xyz(*directions);
+            let mut side = |extent: f32| rrange(rng, -extent, extent);
+            xyz(*origin) + Vec3::new(side(extent.x), side(extent.y), side(extent.z))
         }
-        Emitter::Unknown => Vec2::ZERO,
+        Emitter::Unknown => Vec3::ZERO,
     }
 }
 
@@ -732,7 +856,7 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
 
     let mut r = Rolled {
         start,
-        velocity: Vec2::ZERO,
+        velocity: Vec3::ZERO,
         lifetime: 3.0,
         size: 32.0,
         alpha: 1.0,
@@ -743,12 +867,11 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
         osc_alpha_freq: 0.0,
         osc_alpha_phase: 0.0,
         osc_pos_freq: 0.0,
-        osc_pos_phase: 0.0,
-        osc_pos_dir: Vec2::X,
+        osc_pos_phase: Vec3::ZERO,
         osc_pos_amp: 0.0,
         osc_size_freq: 0.0,
         osc_size_phase: 0.0,
-        osc_pos_mask: Vec2::ONE,
+        osc_pos_mask: Vec3::ONE,
         rotation: 0.0,
         spin: 0.0,
     };
@@ -768,26 +891,25 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
                 r.alpha = rpow(&mut rng, low, high, *exponent).clamp(0.0, 1.0);
             }
             Initializer::ColorRandom { min, max } => {
+                // Somewhere between the two colours, not each channel on its own: snow from white to grey is never
+                // green (3448877775, 3849031099).
                 let (min, max) = bounds(*min, *max, model::Vec3::splat(255.0));
-                r.color = Vec3::new(
-                    rrange(&mut rng, min.x, max.x),
-                    rrange(&mut rng, min.y, max.y),
-                    rrange(&mut rng, min.z, max.z),
-                ) / 255.0;
+                r.color = xyz(min).lerp(xyz(max), frand(&mut rng)) / 255.0;
             }
             Initializer::VelocityRandom { min, max } => {
                 let (min, max) = bounds(*min, *max, model::Vec3::default());
-                r.velocity += Vec2::new(
+                r.velocity += Vec3::new(
                     rrange(&mut rng, min.x, max.x),
                     rrange(&mut rng, min.y, max.y),
+                    rrange(&mut rng, min.z, max.z),
                 );
             }
             Initializer::TurbulentVelocityRandom { scale, offset, speedmin, speedmax, audioprocessingmode: 0 } => {
-                // Off straight up by `lean`, towards any side: only the part across the screen shows.
+                // Off straight up by `lean`, towards any side.
                 let lean = frand(&mut rng) * scale * FRAC_PI_2;
-                let side = (frand(&mut rng) * TAU).cos();
-                let launch = Vec2::new(lean.sin() * side, lean.cos()) * rrange(&mut rng, *speedmin, *speedmax);
-                r.velocity += Vec2::from_angle(*offset).rotate(launch);
+                let side = Vec2::from_angle(frand(&mut rng) * TAU) * lean.sin();
+                let launch = Vec3::new(side.x, lean.cos(), side.y) * rrange(&mut rng, *speedmin, *speedmax);
+                r.velocity += Mat3::from_rotation_z(*offset) * launch;
             }
             Initializer::RotationRandom { min, max } => {
                 let (low, high) = spin_bounds(*min, *max, FULL_TURN);
@@ -814,9 +936,9 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
             Operator::OscillatePosition { frequencymin, frequencymax, scalemin, scalemax, mask, phasemin, phasemax } => {
                 r.osc_pos_freq = rrange(&mut rng, *frequencymin, frequencymax.max(*frequencymin));
                 r.osc_pos_amp = rrange(&mut rng, *scalemin, *scalemax);
-                r.osc_pos_phase = rrange(&mut rng, *phasemin, phasemax.max(*phasemin)) * TAU;
-                r.osc_pos_dir = rand_unit(&mut rng);
-                r.osc_pos_mask = xy(*mask);
+                let mut phase = || rrange(&mut rng, *phasemin, phasemax.max(*phasemin)) * TAU;
+                r.osc_pos_phase = Vec3::new(phase(), phase(), phase());
+                r.osc_pos_mask = xyz(*mask);
             }
             Operator::OscillateSize { frequencymin, frequencymax, .. } => {
                 r.osc_size_freq = rrange(&mut rng, *frequencymin, frequencymax.max(*frequencymin));
@@ -841,25 +963,25 @@ fn flow_at(flow: &Perlin, x: f64, y: f64) -> Vec2 {
 // ---------------------------------------------------------------------------
 
 struct Live {
-    pos: Vec2,
+    pos: Vec3,
     size: f32,
     alpha: f32,
     color: Vec3,
-    velocity: Vec2,
+    velocity: Vec3,
     /// Roll about the sprite's own centre, in radians.
     rotation: f32,
     /// Where the particle was over the last `TRAIL_HISTORY` seconds, newest
     /// last — what `ropetrail` draws through. Empty unless a rope renderer
     /// asked for it, since keeping it costs an allocation per particle.
-    trail: Vec<Vec2>,
+    trail: Vec<Vec3>,
 }
 
 /// Where the integration left a particle, before the display-only operators.
 struct Integrated {
-    pos: Vec2,
-    vel: Vec2,
+    pos: Vec3,
+    vel: Vec3,
     rotation: f32,
-    trail: Vec<Vec2>,
+    trail: Vec<Vec3>,
 }
 
 /// Where each of the system's control points sits, in its own local space.
@@ -867,7 +989,7 @@ struct Integrated {
 /// An instance override replaces the point outright and is given in scene
 /// coordinates, so `compose` converts it to local before it gets here; the
 /// preset's own offsets are already local.
-type ControlPoints = [Option<Vec2>; model::CONTROL_POINTS];
+type ControlPoints = [Option<Vec3>; model::CONTROL_POINTS];
 
 const NO_CONTROL_POINTS: ControlPoints = [None; model::CONTROL_POINTS];
 
@@ -875,12 +997,12 @@ fn control_points(preset: &Preset, place: &Placement) -> ControlPoints {
     let mut points = NO_CONTROL_POINTS;
     for point in &preset.controlpoint {
         if point.id < model::CONTROL_POINTS && point.flags == 0 {
-            points[point.id] = Some(Vec2::new(point.offset.x, point.offset.y));
+            points[point.id] = Some(xyz(point.offset));
         }
     }
     for (id, over) in place.overrides.controlpoints.iter().enumerate() {
         if let Some(offset) = over {
-            points[id] = Some(Vec2::new(offset.x, offset.y));
+            points[id] = Some(xyz(*offset));
         }
     }
     points
@@ -993,8 +1115,8 @@ type Resume = (Motion, u32);
 /// A particle's integrated state: where `advance` leaves it after each step.
 #[derive(Clone, Copy)]
 struct Motion {
-    pos: Vec2,
-    vel: Vec2,
+    pos: Vec3,
+    vel: Vec3,
     rotation: f32,
     spin: f32,
     age: f32,
@@ -1006,14 +1128,14 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
     for op in &preset.operator {
         match op {
             Operator::Movement { gravity, drag } => {
-                vel += xy(*gravity) * dt;
+                vel += xyz(*gravity) * dt;
                 vel *= (-drag * dt).exp();
             }
             Operator::Turbulence { mask, scale, timescale, audioprocessingmode: 0, .. } => {
                 let scroll = f64::from(r.turb_phase) + f64::from(*timescale) * f64::from(r.birth + age);
                 let scale = f64::from(*scale) * 2.0;
                 let force = flow_at(flow, (f64::from(pos.x) + scroll) * scale, f64::from(pos.y) * scale);
-                vel += force * xy(*mask) * (r.turb_speed * speed) * dt;
+                vel += (force * xy(*mask) * (r.turb_speed * speed) * dt).extend(0.0);
             }
             Operator::ControlPointAttract { controlpoint, origin, scale, threshold } => {
                 // A constant pull toward the point, not an inverse-square
@@ -1021,7 +1143,7 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
                 // linux-wallpaperengine's reading (plan.md §4.27).
                 // `scale` is negative to push particles out instead.
                 if let Some(center) = points.get(*controlpoint).copied().flatten() {
-                    let to_cp = center + xy(*origin) - pos;
+                    let to_cp = center + xyz(*origin) - pos;
                     let dist = to_cp.length();
                     if dist > 0.001 && dist < threshold * 0.5 {
                         vel += to_cp / dist * (*scale * speed) * dt;
@@ -1031,12 +1153,12 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
             Operator::Vortex { distanceinner, distanceouter, speedinner, speedouter, audioprocessingmode: 0 } => {
                 // Tangential, about the same system origin: the radius picks
                 // the speed, and the sign of the speed picks the direction.
-                let radius = pos.length();
+                let radius = pos.truncate().length();
                 if radius > 1.0 {
                     let reach = (distanceouter - distanceinner).max(1e-3);
                     let k = ((radius - distanceinner) / reach).clamp(0.0, 1.0);
                     let tangential = speedinner + (speedouter - speedinner) * k;
-                    let around = Vec2::new(-pos.y, pos.x) / radius;
+                    let around = Vec3::new(-pos.y, pos.x, 0.0) / radius;
                     vel += around * (tangential * speed) * dt / radius.max(4.0);
                 }
             }
@@ -1054,6 +1176,9 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
 
 /// The closed-form half: fades, oscillators and `*change` ramps, each a
 /// function of age alone.
+///
+/// An oscillator's `frequency` is in radians a second: 3448877775's flakes, given 0.8 to 1, take seven seconds to sway
+/// there and back, and the embers and fireflies of 3778592720 and 3689822347, given up to 20, flicker below 3.5 Hz.
 ///
 /// `tint` is the object's `colorn`, which takes the place of every colour the preset names: the one its particles
 /// are born with, and both ends of a `colorchange` over that. So a system that ramps its colour wears the tint
@@ -1076,17 +1201,17 @@ fn display(preset: &Preset, r: &Rolled, age: f32, path: Integrated, tint: Option
                 }
             }
             Operator::OscillateAlpha { scalemin, scalemax, .. } => {
-                let s = 0.5 + 0.5 * (TAU * r.osc_alpha_freq * age + r.osc_alpha_phase).sin();
+                let s = 0.5 + 0.5 * (r.osc_alpha_freq * age + r.osc_alpha_phase).sin();
                 let (low, high) = (scalemin.max(0.0), *scalemax);
                 alpha *= low + (high - low) * s;
             }
             Operator::OscillateSize { scalemin, scalemax, .. } => {
-                let s = 0.5 + 0.5 * (TAU * r.osc_size_freq * age + r.osc_size_phase).sin();
+                let s = 0.5 + 0.5 * (r.osc_size_freq * age + r.osc_size_phase).sin();
                 size *= scalemin + (scalemax - scalemin) * s;
             }
             Operator::OscillatePosition { .. } => {
-                let w = (TAU * r.osc_pos_freq * age + r.osc_pos_phase).sin() * r.osc_pos_amp;
-                draw_pos += r.osc_pos_dir * r.osc_pos_mask * w;
+                let sway = (Vec3::splat(r.osc_pos_freq * age) + r.osc_pos_phase).map(f32::sin);
+                draw_pos += sway * r.osc_pos_mask * r.osc_pos_amp;
             }
             Operator::SizeChange { starttime, endtime, startvalue, endvalue } => {
                 size *= ramp(life_frac, *starttime, *endtime, *startvalue, *endvalue);
@@ -1505,6 +1630,21 @@ fn channel(value: u8, factor: f32) -> u8 {
     (f32::from(value) * factor.clamp(0.0, 1.0)).round() as u8
 }
 
+/// A stretch of ribbon between two points, a whole size to either side. Two at one place make none, which is how a mouse
+/// trail is not there while the mouse is still.
+fn ribbon(place: &Placement, far: Vec3, near: Vec3, half: f32, rows: (f32, f32)) -> Option<Shape> {
+    let right = place.towards_viewer(near).cross(far - near).try_normalize()?;
+    let seen = place.see((near + far) * 0.5)?;
+    Some(Shape {
+        center: seen.at,
+        right: place.see_vector(seen, right * half * 2.0),
+        down: place.see_vector(seen, (far - near) * 0.5),
+        rows,
+        aspect: false,
+    })
+}
+
+
 /// Turn one live particle into the shapes that draw it: a sprite, or a rope's segments.
 fn push_particle(
     out: &mut DrawList,
@@ -1517,29 +1657,27 @@ fn push_particle(
     let over = &place.overrides;
     // `0.5` is the width-to-extent halving, on top of the size's own.
     let half = 0.5 * live.size * over.size.max(0.0) / SIZE_DIVISOR;
-    let drawn = half * place.scale.abs().max_element() * place.px_per_unit;
+    let Some(seen) = place.see(live.pos) else { return };
+    let widest = place.turn.facing.x_axis.length().max(place.turn.facing.y_axis.length());
+    let drawn = half * widest * place.px_per_unit * seen.larger;
     if drawn.is_nan() || drawn < 0.25 || live.alpha <= 0.001 {
         return;
     }
 
     let color = live.color * place.tint * over.brightness.max(0.0);
-    let weight = live.alpha * place.alpha * over.alpha.max(0.0);
+    let weight = live.alpha * place.alpha * over.alpha.max(0.0) * seen.fade;
     let mut push = |shape| out.items.push(DrawItem { sprite, blend, color, weight, shape });
-    let quad = |right: Vec2, up: Vec2| Shape {
-        center: to_screen(place, live.pos),
-        right: to_screen_vector(place, right * half),
-        down: to_screen_vector(place, up * -half),
-        rows: (0.0, 1.0),
-        aspect: true,
-    };
+    let quad = |right: Vec2, down: Vec2| Shape { center: seen.at, right, down, rows: (0.0, 1.0), aspect: true };
 
     match renderer {
         Renderer::SpriteTrail { length, maxlength, minlength } => {
             let speed = live.velocity.length();
-            // At rest WE's own tangents are undefined and nothing shows.
-            if speed > 1e-4 {
-                let up = live.velocity / speed;
-                push(quad(Vec2::new(up.y, -up.x), up * (speed * length).min(*maxlength).max(*minlength)));
+            // At rest, or flying straight at the viewer, WE's own tangents are undefined and nothing shows.
+            if let Some(right) = live.velocity.cross(place.towards_viewer(live.pos)).try_normalize().filter(|_| speed > 1e-4) {
+                let up = live.velocity / speed * (speed * length).min(*maxlength).max(*minlength);
+                // Each end where it is seen: a drop falling past the camera is far longer on its near side.
+                let (top, bottom) = place.see_ends(live.pos, up * half);
+                push(Shape { center: (top + bottom) / 2.0, ..quad(place.see_vector(seen, right * half), (bottom - top) / 2.0) });
             }
         }
         // A ribbon down the particle's own path, the sprite's top at the particle and its bottom at the far end. Its
@@ -1547,20 +1685,14 @@ fn push_particle(
         Renderer::RopeTrail { .. } => {
             let last = (live.trail.len().max(2) - 1) as f32;
             for (n, pair) in live.trail.windows(2).rev().enumerate() {
-                let (far, near) = (pair[0], pair[1]);
-                let Some(along) = (far - near).try_normalize() else { continue };
-                push(Shape {
-                    center: to_screen(place, (near + far) * 0.5),
-                    right: to_screen_vector(place, Vec2::new(-along.y, along.x) * half * 2.0),
-                    down: to_screen_vector(place, (far - near) * 0.5),
-                    rows: (n as f32 / last, (n + 1) as f32 / last),
-                    aspect: false,
-                });
+                if let Some(shape) = ribbon(place, pair[0], pair[1], half, (n as f32 / last, (n + 1) as f32 / last)) {
+                    push(shape);
+                }
             }
         }
         _ => {
             let (sin, cos) = live.rotation.sin_cos();
-            push(quad(Vec2::new(cos, -sin), Vec2::new(sin, cos)));
+            push(quad(place.face_vector(seen, Vec2::new(cos, -sin) * half), place.face_vector(seen, Vec2::new(sin, cos) * -half)));
         }
     }
 }
@@ -1644,6 +1776,7 @@ fn collect_preset(
         return;
     };
     note_unsupported(preset, emitter, &mut out.unsupported);
+    let place = &Placement { perspective: preset.flags & 4 != 0, ..place.clone() };
 
     let renderer = preset.renderer.first().unwrap_or(&Renderer::Sprite);
     let flow = Perlin::new((salt & 0xFFFF_FFFF) as u32);
@@ -1662,7 +1795,7 @@ fn collect_preset(
 
     // Sibling child systems: rendered once, alongside the parent system.
     for (salt, child) in children.iter().filter(|(_, child)| child.r#type.as_deref().unwrap_or_default().is_empty()) {
-        let place = child.place(&below, Vec2::ZERO);
+        let place = child.place(&below, Vec3::ZERO);
         collect_preset(presets, table, &child.name, out, &place, time, began, *salt, depth + 1, cache.as_deref_mut());
     }
 
@@ -1716,7 +1849,7 @@ fn collect_preset(
 
     for (salt, child) in &children {
         // Where and when each particle has started it.
-        let starts: Vec<(u64, f32, Vec2)> = match child.r#type.as_deref() {
+        let starts: Vec<(u64, f32, Vec3)> = match child.r#type.as_deref() {
             Some("eventfollow") => alive.iter().map(|(n, birth, live, _)| (*n, *birth, live.pos)).collect(),
             Some(event @ ("eventspawn" | "eventdeath")) => {
                 // What it set off outlives the particle.
@@ -2041,7 +2174,7 @@ mod tests {
     }
 
     fn at_rest(size: f32) -> Live {
-        Live { pos: Vec2::ZERO, size, alpha: 1.0, color: Vec3::ONE, velocity: Vec2::ZERO, rotation: 0.0, trail: Vec::new() }
+        Live { pos: Vec3::ZERO, size, alpha: 1.0, color: Vec3::ONE, velocity: Vec3::ZERO, rotation: 0.0, trail: Vec::new() }
     }
 
     fn near(a: Vec2, b: Vec2) -> bool {
@@ -2052,13 +2185,13 @@ mod tests {
     fn a_sprite_trail_is_one_quad_stretched_along_the_velocity() {
         // Only `maxlength`, as four corpus renderers write it: the length still comes from the speed.
         let p = preset(r#"{"renderer":[{"name":"spritetrail","maxlength":6}]}"#);
-        let live = Live { velocity: Vec2::new(80.0, 0.0), ..at_rest(4.0 * SIZE_DIVISOR) };
+        let live = Live { velocity: Vec3::new(80.0, 0.0, 0.0), ..at_rest(4.0 * SIZE_DIVISOR) };
         let drawn = shapes(&p.renderer[0], &live, &test_placement());
         assert_eq!(drawn.len(), 1);
         // Moving right: the sprite's top leads, so its bottom is to the left, 80 * 0.05 = 4 times as far.
         assert!(near(drawn[0].down, Vec2::new(-8.0, 0.0)), "{:?}", drawn[0]);
         assert!(near(drawn[0].right, Vec2::new(0.0, 2.0)), "{:?}", drawn[0]);
-        let fast = Live { velocity: Vec2::new(8000.0, 0.0), ..live };
+        let fast = Live { velocity: Vec3::new(8000.0, 0.0, 0.0), ..live };
         assert!(near(shapes(&p.renderer[0], &fast, &test_placement())[0].down, Vec2::new(-12.0, 0.0)));
     }
 
@@ -2066,7 +2199,7 @@ mod tests {
     fn a_rope_lays_the_sprite_along_its_path() {
         let rope = Renderer::RopeTrail { length: 1.0, segments: 2 };
         // The path runs oldest to newest, down the screen.
-        let live = Live { trail: vec![Vec2::new(0.0, 20.0), Vec2::new(0.0, 10.0), Vec2::ZERO], ..at_rest(4.0 * SIZE_DIVISOR) };
+        let live = Live { trail: vec![Vec3::new(0.0, 20.0, 0.0), Vec3::new(0.0, 10.0, 0.0), Vec3::ZERO], ..at_rest(4.0 * SIZE_DIVISOR) };
         let drawn = shapes(&rope, &live, &test_placement());
         assert_eq!(drawn.iter().map(|shape| shape.rows).collect::<Vec<_>>(), [(0.0, 0.5), (0.5, 1.0)]);
         // The particle's end first, its texture running back up the path, a whole size to either side.
@@ -2077,13 +2210,66 @@ mod tests {
     #[test]
     fn an_unequal_object_scale_stretches_the_sprite_rather_than_growing_it() {
         // 1195626192's fog is scaled `10 1 1`: ten times wide, as tall as the preset says.
-        let place = Placement { scale: Vec2::new(10.0, 1.0), ..test_placement() };
+        let wide = model::Vec3 { x: 10.0, y: 1.0, z: 1.0 };
+        let place = Placement { turn: Turn::new(model::Vec3::default(), wide), ..test_placement() };
         let drawn = shapes(&Renderer::Sprite, &at_rest(100.0), &place)[0];
         assert!(near(drawn.right, Vec2::new(500.0 / SIZE_DIVISOR, 0.0)));
         assert!(near(drawn.down, Vec2::new(0.0, 50.0 / SIZE_DIVISOR)));
         // And the object's roll turns what its scale made.
-        let turned = shapes(&Renderer::Sprite, &at_rest(100.0), &Placement { roll: (0.0, 1.0), ..place })[0];
+        let quarter = model::Vec3 { x: 0.0, y: 0.0, z: FRAC_PI_2 };
+        let turned = shapes(&Renderer::Sprite, &at_rest(100.0), &Placement { turn: Turn::new(quarter, wide), ..place })[0];
         assert!(near(turned.right, Vec2::new(0.0, -500.0 / SIZE_DIVISOR)), "{turned:?}");
+    }
+
+    #[test]
+    fn a_perspective_system_grows_and_spreads_what_is_near() {
+        // Halfway to a camera 1000 units off, over a 16 × 16 canvas whose corner is the system's origin.
+        let near_one = Live { pos: Vec3::new(16.0, 0.0, 500.0), ..at_rest(4.0 * SIZE_DIVISOR) };
+        let flat = shapes(&Renderer::Sprite, &near_one, &test_placement())[0];
+        assert!(near(flat.center, Vec2::new(16.0, 0.0)) && near(flat.right, Vec2::new(2.0, 0.0)), "{flat:?}");
+        let place = Placement { perspective: true, ..test_placement() };
+        let seen = shapes(&Renderer::Sprite, &near_one, &place)[0];
+        assert!(near(seen.center, Vec2::new(24.0, -8.0)) && near(seen.right, Vec2::new(4.0, 0.0)), "{seen:?}");
+        // A streak that runs past the camera stops in front of it, and still starts where it did.
+        let (far, close) = place.see_ends(Vec3::new(8.0, 0.0, 900.0), Vec3::new(0.0, 0.0, -400.0));
+        assert!(near(far, Vec2::new(8.0, 8.0 - 8.0 / 0.5)) && close.is_finite(), "{far} {close}");
+        assert!(place.see(Vec3::new(0.0, 0.0, 950.0)).is_some_and(|seen| (seen.fade - 0.5).abs() < 1e-3));
+        let behind = Live { pos: Vec3::new(0.0, 0.0, 1001.0), ..at_rest(4.0 * SIZE_DIVISOR) };
+        assert!(shapes(&Renderer::Sprite, &behind, &place).is_empty(), "what has passed the camera is not seen");
+    }
+
+    #[test]
+    fn a_tilted_system_moves_out_of_the_canvas_with_its_sprites_still_facing_us() {
+        // A third of a turn about y halves what is across and turns it round; falling is still falling.
+        let tilt = model::Vec3 { x: 0.0, y: TAU / 3.0, z: 0.0 };
+        let place = Placement { turn: Turn::new(tilt, model::Vec3::splat(1.0)), ..test_placement() };
+        let world = place.world(Vec3::new(10.0, 4.0, 0.0));
+        assert!((world - Vec3::new(-5.0, -4.0, -8.660_254)).length() < 1e-4, "{world}");
+        let flake = shapes(&Renderer::Sprite, &at_rest(4.0 * SIZE_DIVISOR), &place)[0];
+        assert!(near(flake.right, Vec2::new(2.0, 0.0)), "{flake:?}");
+        // Leaned as well, 3849031099's rain falls down and to the right.
+        let leaned = Turn::new(model::Vec3 { z: FRAC_PI_2 / 3.0, ..tilt }, model::Vec3::splat(1.0));
+        let fall = Placement { turn: leaned, ..test_placement() }.world_vector(Vec3::NEG_Y);
+        assert!(fall.x > 0.4 && fall.y > 0.8, "{fall}");
+    }
+
+    #[test]
+    fn a_random_colour_lies_between_its_two() {
+        let p = preset(
+            r#"{"emitter":[{"name":"sphererandom","rate":1}],
+                "initializer":[{"name":"colorrandom","min":"255 255 255","max":"95 95 95"}]}"#,
+        );
+        let colors: Vec<Vec3> = (0..16).map(|n| roll(&p, &p.emitter[0], seed(3, n)).color).collect();
+        assert!(colors.iter().all(|c| (c.x - c.y).abs() < 1e-6 && (c.y - c.z).abs() < 1e-6), "{colors:?}");
+        assert!(colors.iter().any(|c| (c.x - colors[0].x).abs() > 0.05));
+    }
+
+    #[test]
+    fn an_emitters_sign_keeps_to_one_side() {
+        let p = preset(r#"{"emitter":[{"name":"sphererandom","distancemax":100,"directions":"1 1 1","sign":"0 0 1"}]}"#);
+        let mut rng = seed(1, 7);
+        let at: Vec<Vec3> = (0..64).map(|_| emitter_sample(&p.emitter[0], &mut rng)).collect();
+        assert!(at.iter().all(|at| at.z >= 0.0) && at.iter().any(|at| at.x < 0.0));
     }
 
     #[test]
@@ -2221,22 +2407,24 @@ mod tests {
         let mut place = test_placement();
         place.overrides.controlpoints[1] = Some(model::Vec3 { x: 4118.0, y: 170.0, z: 0.0 });
         let points = control_points(&p, &place);
-        assert_eq!(points[0], Some(Vec2::new(0.0, 0.0)));
-        assert_eq!(points[1], Some(Vec2::new(4118.0, 170.0)), "the override wins");
+        assert_eq!(points[0], Some(Vec3::ZERO));
+        assert_eq!(points[1], Some(Vec3::new(4118.0, 170.0, 0.0)), "the override wins");
         assert_eq!(points[2], None, "a point the preset never declared stays absent");
     }
 
     fn test_placement() -> Placement {
         Placement {
             origin_px: Vec2::ZERO,
-            scale: Vec2::ONE,
+            depth: 0.0,
+            turn: Turn::new(model::Vec3::default(), model::Vec3::splat(1.0)),
+            eye: 1000.0,
+            perspective: false,
             px_per_unit: 1.0,
             canvas_px: (16, 16),
             tint: Vec3::ONE,
             alpha: 1.0,
             overrides: InstanceOverride::default(),
             max_sim_steps: MAX_STEPS,
-            roll: (1.0, 0.0),
         }
     }
 

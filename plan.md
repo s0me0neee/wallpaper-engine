@@ -2513,6 +2513,17 @@ and frame-to-frame history are not implemented: ripples need a moving cursor, wh
 
 - `starttime` is how long a system has *already* run, not a delay (519 systems set it, 90 of them to 15 s).
 - `alphafade`'s times are fractions of a life: in until the first, out *from* the second. None of 457 exceeds 1.
+- **A preset with `flags` bit 2 (4) is drawn in perspective**, 88 of the library's 502: the camera stands over the middle
+  of the canvas at `height / 2 / tan(perspectiveoverridefov / 2)`, and size, sway and streak all grow by `d / (d - z)`.
+  Flakes tracked in 3448877775 sway 24 to 138 units for a `scale` of 20 to 35, and our sizes now fall off as its do.
+  `angles` turns a system about all three axes (Rz·Ry·Rx), sprites still facing the viewer. WE fades what is near the
+  camera (`g_ParticleNearFadePlane`); the range is the program's and ours, 100 units, is a guess. Nothing captured shows
+  a system tilted about x: 3308867900's rain, which recedes into the lake, is the one to look at.
+- **An oscillator's `frequency` is in radians a second.** Those flakes take 7 s to sway for a file's 0.8 to 1; embers and
+  fireflies given up to 20 flicker below 3.5 Hz. A swaying particle has one frequency and reach but a phase per axis.
+- **`colorrandom` picks a point between its two colours**, not each channel by itself: snow is white to grey, never green.
+- **`sphererandom` spreads over its area**, not evenly by distance: the density over 3448877775's sky, middle to sides, is
+  1.6 in WE, 1.8 that way and 2.5 the other. `sign` keeps it to one side of an axis.
 - **`g_Screen` is the canvas's (width, height, aspect) and `g_TexelSize` one texel of it**, not of `g_Texture0` as we had
   it. Without the first 3849031099's `light_pillar`, a blue and gold light over the whole picture, came out as nothing;
   with the second wrong its lamp's bloom spread until it vanished. The picture is now within 0.8 of 255 levels of the

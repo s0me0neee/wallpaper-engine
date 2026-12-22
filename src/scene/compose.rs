@@ -1436,7 +1436,7 @@ pub fn prepare_static<'a>(
         omissions.extend(omissions_for(object));
 
         if is_particle(object) {
-            match static_particle(archive, assets, &canvas, object, anchor) {
+            match static_particle(archive, assets, &canvas, &scene.general, object, anchor) {
                 Ok((item, unsupported)) => {
                     reconcile_particle_note(&mut omissions, object, Ok(&unsupported));
                     items.push(StaticItem::Particle(item));
@@ -1635,6 +1635,7 @@ fn static_particle<'a>(
     archive: &mut Archive,
     assets: Option<&Path>,
     canvas: &Canvas,
+    general: &model::General,
     object: &'a Object,
     anchor: &Anchor,
 ) -> Result<(StaticParticle<'a>, Vec<String>)> {
@@ -1645,9 +1646,14 @@ fn static_particle<'a>(
         .to_string();
 
     let (origin_x, origin_y) = to_pixels(canvas, anchor.origin.x, anchor.origin.y);
+    let fov = general.perspectiveoverridefov.unwrap_or(general.fov).clamp(1.0, 179.0);
     let place = particle::Placement {
         origin_px: Vec2::new(origin_x, origin_y),
-        scale: Vec2::new(anchor.scale.x, anchor.scale.y),
+        depth: anchor.origin.z,
+        // What a parent tilts out of the canvas's plane is not followed; only its roll reaches here.
+        turn: particle::Turn::new(Vec3 { z: anchor.roll, ..object.angles }, anchor.scale),
+        eye: model::screen_of(canvas.ortho).1 / 2.0 / (fov.to_radians() / 2.0).tan(),
+        perspective: false,
         px_per_unit: canvas.scale,
         canvas_px: (canvas.width, canvas.height),
         tint: GVec3::new(
@@ -1658,7 +1664,6 @@ fn static_particle<'a>(
         alpha: object.alpha,
         overrides: object.instanceoverride.unwrap_or_default(),
         max_sim_steps: particle::EXACT_SIM_STEPS,
-        roll: (anchor.roll.cos(), anchor.roll.sin()),
     };
 
     let blend = particle::layer_blend(archive, &preset_path);

@@ -415,6 +415,12 @@ pub struct General {
     pub clearenabled: bool,
     #[serde(default = "one")]
     pub zoom: f32,
+    /// The scene camera's vertical field of view in degrees, and the one a flat scene's perspective particles are seen
+    /// with instead. 52 of the library's 111 scenes leave the latter out; that they then get the former is assumed.
+    #[serde(default = "field_of_view")]
+    pub fov: f32,
+    #[serde(default)]
+    pub perspectiveoverridefov: Option<f32>,
     /// Scene-wide bloom over the finished frame. On for `scene_example4` and
     /// `scene_example8`, and on the latter it is the whole sunset: without it
     /// the sun is a few lit cloud edges rather than a glow.
@@ -465,6 +471,10 @@ pub struct General {
     /// Changes nothing measurable between 0 and 1 (plan.md §4.35); parsed so that is on record.
     #[serde(default)]
     pub camerashakeroughness: f32,
+}
+
+fn field_of_view() -> f32 {
+    50.0
 }
 
 /// The canvas's size in scene units, which shaders know as the screen.

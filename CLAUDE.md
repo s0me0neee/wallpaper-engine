@@ -292,6 +292,9 @@ evidence.
 - **`g_TexelSize` is one texel of the canvas**, whatever buffer a pass reads, and `g_Screen` is the canvas's
   `(width, height, aspect)`. Unset they are zero, and shaders divide by them: `bokeh_blur` went NaN and the layer flat
   (3498185307, 3358871872), `light_pillar` drew nothing (3849031099).
+- **A particle preset's `flags & 4` means perspective**: near particles are larger, quicker and off to the side, and the
+  system tilts about all three `angles`. Oscillator frequencies are radians a second, and `colorrandom` rolls one number
+  for all three channels (plan.md §4.39).
 - **Puppets skin against the skeleton's own bind matrices**, which are parent-relative; clip frame 0
   usually repeats them, but a piece moved after binding does not (3340796436's girl). Frames carry euler
   X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
