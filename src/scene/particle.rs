@@ -557,6 +557,8 @@ enum Renderer {
         #[serde(default = "default_segments")]
         segments: u32,
     },
+    /// One ribbon through all the system's particles, from each to the next: a mouse trail, a spark's bolt.
+    Rope,
     #[serde(other)]
     Unknown,
 }
@@ -962,6 +964,7 @@ fn flow_at(flow: &Perlin, x: f64, y: f64) -> Vec2 {
 // Simulation
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 struct Live {
     pos: Vec3,
     size: f32,
@@ -1644,6 +1647,24 @@ fn ribbon(place: &Placement, far: Vec3, near: Vec3, half: f32, rows: (f32, f32))
     })
 }
 
+/// The ribbon through a `rope` system's particles, given oldest first. 3326873240's mouse trail, drawn as 32 sprites in one
+/// spot instead, was a glaring blue and white mark in the middle of the picture.
+fn push_rope(out: &mut DrawList, sprite: usize, place: &Placement, particles: &[Live], blend: model::Blend) {
+    let over = &place.overrides;
+    let last = (particles.len().max(2) - 1) as f32;
+    for (n, pair) in particles.windows(2).rev().enumerate() {
+        let (far, near) = (&pair[0], &pair[1]);
+        let half = 0.25 * (far.size + near.size) * over.size.max(0.0) / SIZE_DIVISOR;
+        let color = (far.color + near.color) * 0.5 * place.tint * over.brightness.max(0.0);
+        let weight = f32::midpoint(far.alpha, near.alpha) * place.alpha * over.alpha.max(0.0);
+        if weight <= 0.001 {
+            continue;
+        }
+        if let Some(shape) = ribbon(place, far.pos, near.pos, half, (n as f32 / last, (n + 1) as f32 / last)) {
+            out.items.push(DrawItem { sprite, blend, color, weight, shape });
+        }
+    }
+}
 
 /// Turn one live particle into the shapes that draw it: a sprite, or a rope's segments.
 fn push_particle(
@@ -1842,7 +1863,14 @@ fn collect_preset(
         return;
     };
     let cells = preset.sprite.as_ref().map_or(0, |sprite| sprite.frames.len());
-    for (n, birth, live, _) in &alive {
+    let rope = matches!(renderer, Renderer::Rope);
+    if rope {
+        let mut path: Vec<&Alive> = alive.iter().collect();
+        path.sort_by(|a, b| a.1.total_cmp(&b.1));
+        let path: Vec<Live> = path.into_iter().map(|(_, _, live, _)| live.clone()).collect();
+        push_rope(out, base, place, &path, preset.blend);
+    }
+    for (n, birth, live, _) in alive.iter().filter(|_| !rope) {
         let sprite = base + sheet_cell(preset, cells, time - birth, salt, *n);
         push_particle(out, sprite, place, renderer, live, preset.blend);
     }
@@ -2205,6 +2233,22 @@ mod tests {
         // The particle's end first, its texture running back up the path, a whole size to either side.
         assert!(near(drawn[0].center, Vec2::new(0.0, -5.0)) && near(drawn[0].down, Vec2::new(0.0, -5.0)));
         assert!((drawn[0].right.length() - 4.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn a_rope_joins_its_particles_and_is_nothing_when_they_share_a_place() {
+        let drawn = |particles: &[Live]| {
+            let mut list = DrawList { canvas_px: (16, 16), items: Vec::new(), unsupported: Vec::new() };
+            push_rope(&mut list, 0, &test_placement(), particles, model::Blend::Add);
+            list.items.iter().map(|item| item.shape).collect::<Vec<_>>()
+        };
+        let at = |x: f32| Live { pos: Vec3::new(x, 0.0, 0.0), ..at_rest(4.0 * SIZE_DIVISOR) };
+        let joined = drawn(&[at(0.0), at(10.0), at(30.0)]);
+        assert_eq!(joined.len(), 2);
+        assert!(near(joined[0].center, Vec2::new(20.0, 0.0)) && near(joined[0].down, Vec2::new(-10.0, 0.0)), "{joined:?}");
+        assert!((joined[0].right.length() - 4.0).abs() < 1e-3);
+        // 3326873240's trail behind a mouse that is not moving.
+        assert!(drawn(&[at(5.0), at(5.0), at(5.0)]).is_empty());
     }
 
     #[test]

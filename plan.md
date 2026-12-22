@@ -2524,6 +2524,9 @@ and frame-to-frame history are not implemented: ripples need a moving cursor, wh
 - **`colorrandom` picks a point between its two colours**, not each channel by itself: snow is white to grey, never green.
 - **`sphererandom` spreads over its area**, not evenly by distance: the density over 3448877775's sky, middle to sides, is
   1.6 in WE, 1.8 that way and 2.5 the other. `sign` keeps it to one side of an axis.
+- **A `rope` renderer is one ribbon through the system's particles**, from each to the next (19 presets, mostly mouse
+  trails held to control point 0, which `flags` 1 ties to the pointer). At rest it has no length: drawn as sprites,
+  3326873240's trail was a blue and white mark mid-picture.
 - **`g_Screen` is the canvas's (width, height, aspect) and `g_TexelSize` one texel of it**, not of `g_Texture0` as we had
   it. Without the first 3849031099's `light_pillar`, a blue and gold light over the whole picture, came out as nothing;
   with the second wrong its lamp's bloom spread until it vanished. The picture is now within 0.8 of 255 levels of the
