@@ -253,10 +253,9 @@ fn writable_inputs(body: &str, keyword: &str) -> String {
         // Infallible: writing into a String never fails.
         let _ = write!(copies, "\n#ifdef WE_COPY_{name}\nWE_COPY_{name}\n#endif");
     }
-    match main.find(&out) {
-        Some(found) => format!("{}{copies}\n{}", &out[..found.end()], &out[found.end()..]),
-        None => out,
-    }
+    // Every `main`, since a shader may keep one per version behind an `#if`: `auto_sway`'s live one is its second,
+    // and with only the first copying, its position read zero and 33 layers of the library drew nothing.
+    main.replace_all(&out, |caps: &regex::Captures| format!("{}{copies}\n", &caps[0])).into_owned()
 }
 
 /// Every macro name the shim headers define, function-like ones included.
@@ -388,6 +387,13 @@ mod tests {
         assert!(out.contains("we_mut_v_TexCoord.y = 1.0 - we_mut_v_TexCoord.y;"));
         let copy = out.find("WE_COPY_v_TexCoord\n#endif").expect("copied in main");
         assert!(copy > out.find("void main()").expect("main"), "the copy runs inside main");
+    }
+
+    #[test]
+    fn every_main_copies_its_inputs() {
+        let source = "varying vec2 v_Uv;\n#if V == 2\nvoid main() { a(v_Uv); }\n#endif\n#if V == 1\nvoid main() { b(v_Uv); }\n#endif\n";
+        let out = assemble(source, Stage::Fragment, &BTreeMap::new());
+        assert_eq!(out.matches("#ifdef WE_COPY_v_Uv\nWE_COPY_v_Uv\n#endif").count(), 2, "got {out}");
     }
 
     #[test]
