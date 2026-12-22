@@ -1830,13 +1830,15 @@ mod tests {
         let scene: Scene = serde_json::from_str(
             r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},
                            "cameraparallax":true,"cameraparallaxamount":0.21},
-                "objects":[{"id":1,"parallaxDepth":"1.21 1.10"},{"id":2,"parent":1,"parallaxDepth":"9 9"},{"id":3}]}"#,
+                "objects":[{"id":1,"parallaxDepth":"1.21 1.10"},{"id":2,"parent":1,"parallaxDepth":"9 9"},
+                           {"id":3,"parallaxDepth":"0 0"},{"id":4}]}"#,
         )
         .unwrap();
         let gains = camera_gains(&scene);
         assert!((gains[0].0 - 1.2541).abs() < 1e-4 && (gains[0].1 - 1.231).abs() < 1e-4, "got {:?}", gains[0]);
         assert_eq!(gains[1], gains[0], "a child shakes with its root");
         assert_eq!(gains[2], (1.0, 1.0));
+        assert_eq!(gains[3], (1.21, 1.21), "a depth left out is 1");
     }
 
     #[test]
@@ -1890,7 +1892,8 @@ mod tests {
                            "cameraparallax":true,"cameraparallaxamount":0.15},
                 "objects":[{"id":169,"origin":"217.0 1156.0 0.0","parallaxDepth":"0.52 0.52"},
                            {"id":170,"parent":169,"origin":"491.0 32.0 0.0","parallaxDepth":"0.52 0.52"},
-                           {"id":272,"origin":"3284.0 520.0 0.0"}]}"#,
+                           {"id":272,"origin":"3284.0 520.0 0.0","parallaxDepth":"0 0"},
+                           {"id":104,"origin":"776.0 520.0 0.0"}]}"#,
         )
         .unwrap();
         let anchors = resolve_anchors(&scene);
@@ -1898,6 +1901,8 @@ mod tests {
         assert!((anchors[0].origin.x - (217.0 + shift)).abs() < 1e-3, "got {}", anchors[0].origin.x);
         assert!((anchors[1].origin.x - (217.0 + shift + 491.0)).abs() < 1e-3, "got {}", anchors[1].origin.x);
         assert!((anchors[2].origin.x - 3284.0).abs() < 1e-3);
+        // Depth left out is 1, as 3689822347's audio bars show.
+        assert!((anchors[3].origin.x - (776.0 + 0.15 * (776.0 - 1920.0))).abs() < 1e-3, "got {}", anchors[3].origin.x);
 
         let off: Scene = serde_json::from_str(
             r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160},"cameraparallaxamount":0.15},

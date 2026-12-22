@@ -598,7 +598,10 @@ pub struct Object {
     pub angles: Vec3,
     /// Per-axis weight of camera parallax (`compose::Parallax`). Only a root object's is read: WE leaves
     /// 3483456356's vinyl widget, whose layers carry (0, 0.5) under a depth-0 root, where it is.
-    #[serde(default, rename = "parallaxDepth")]
+    ///
+    /// Left out it is 1, not 0, which the editor writes out: 3689822347's audio bars say nothing, and WE draws them
+    /// 120 px further out than their origin, amount 0.21 times their distance from the centre.
+    #[serde(default = "vec3_one", rename = "parallaxDepth")]
     pub parallax_depth: Vec3,
 
     #[serde(default = "one")]
