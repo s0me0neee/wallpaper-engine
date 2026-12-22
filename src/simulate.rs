@@ -536,12 +536,12 @@ fn track_alpha(layer: &LiveLayer, time: f32, layers: &[scripting::LayerState]) -
 
 /// Where a layer lands this frame: `scripted_placement`, moved with the shaking camera. A particle layer's
 /// field moves through its emitter instead (`refresh_one`), so its whole-canvas rect stays put.
-fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
-    let mut place = scripted_placement(layer, time, scripted, px_per_unit);
+fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: compose::View) -> Placement {
+    let mut place = scripted_placement(layer, time, scripted, view);
     if let Some(camera) = layer.camera
         && camera.rest.is_none()
     {
-        let (x, y) = camera.shift(time, px_per_unit);
+        let (x, y) = camera.shift(time, view.px_per_unit);
         #[expect(clippy::cast_possible_truncation, reason = "a shake of a few dozen pixels")]
         let (x, y) = (x.round() as i32, y.round() as i32);
         place.rect = (place.rect.0 + x, place.rect.1 + y, place.rect.2, place.rect.3);
@@ -552,7 +552,7 @@ fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_u
 /// Where a layer lands this frame: as prepared, moved and scaled by however far its scripts have moved
 /// its anchor (parents included), rolled by the change in roll, and faded by its scripted alpha over the
 /// alpha baked into its pixels.
-fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
+fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: compose::View) -> Placement {
     let mut place = Placement { rect: layer.rect, roll: layer.roll, alpha: track_alpha(layer, time, scripted.map_or(&[], |scripted| scripted.layers.as_slice())) };
     let Some(scripted) = scripted else { return place };
     let (Some(base), Some(now)) = (scripted.base.get(layer.object_index), scripted.now.get(layer.object_index)) else {
@@ -569,11 +569,10 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
     let (left, top, width, height) = layer.rect;
     #[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand pixels")]
     let (center_x, center_y) = (left as f32 + width as f32 / 2.0, top as f32 + height as f32 / 2.0);
-    let center_x = center_x + (now.origin.x - base.origin.x) * px_per_unit;
-    let center_y = center_y - (now.origin.y - base.origin.y) * px_per_unit;
+    let scale = (ratio(now.scale.x, base.scale.x), ratio(now.scale.y, base.scale.y));
+    let (center_x, center_y) = view.follow((center_x, center_y), base, now, scale);
     #[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand pixels")]
-    let (new_width, new_height) =
-        (width as f32 * ratio(now.scale.x, base.scale.x), height as f32 * ratio(now.scale.y, base.scale.y));
+    let (new_width, new_height) = (width as f32 * scale.0, height as f32 * scale.1);
     #[expect(clippy::cast_possible_truncation, reason = "rounded pixel coordinates on a canvas")]
     let rect = (
         (center_x - new_width / 2.0).round() as i32,
@@ -1789,12 +1788,12 @@ fn sampled_order(layers: &[LiveLayer]) -> Vec<usize> {
 
 /// Whether a layer shows this frame: visible, and not faded out entirely. The compositor scales a layer by
 /// its alpha under every blend mode, so one at zero changes nothing.
-fn shows(layer: &LiveLayer, scripted: Option<&Scripted>, time: f32, px_per_unit: f32) -> bool {
+fn shows(layer: &LiveLayer, scripted: Option<&Scripted>, time: f32, view: compose::View) -> bool {
     let visible = match scripted {
         Some(scripted) => scripted.now.get(layer.object_index).is_some_and(|anchor| anchor.visible),
         None => !layer.source,
     };
-    visible && placement(layer, time, scripted, px_per_unit).alpha > 0.0
+    visible && placement(layer, time, scripted, view).alpha > 0.0
 }
 
 /// The bloom this frame: as published, unless a script has changed it. Scripts reach the plain pair, which an HDR
@@ -1820,7 +1819,7 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         advance_scripts(scripted, scene, time);
     }
 
-    let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.px_per_unit)).collect();
+    let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.view)).collect();
     // A layer nobody sees and no chain samples skips its CPU work: a day/night scene's four hidden videos
     // decoded every frame (3326873240).
     let active: Vec<bool> =
@@ -1847,7 +1846,7 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         if !shown[index] || only.as_ref().is_some_and(|wanted| !wanted.contains(&index)) {
             continue;
         }
-        let place = placement(layer, time, scripted.as_ref(), static_scene.px_per_unit);
+        let place = placement(layer, time, scripted.as_ref(), static_scene.view);
 
         // A GPU particle layer draws its own pixels and composites them under
         // a scissor, so it never touches a layer texture at all.

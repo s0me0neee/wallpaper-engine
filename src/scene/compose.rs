@@ -107,8 +107,37 @@ pub struct StaticScene<'a> {
     /// (`_rt_imageLayerComposite_<id>`), or because the scene's scripts may show them: rendered, and
     /// composited only when a script makes them visible.
     pub sources: HashSet<i64>,
-    /// Output pixels per scene unit, for moving a layer a script moves.
+    /// Scene units to output pixels, for moving a layer a script moves.
+    pub view: View,
+}
+
+/// How scene units map to output pixels.
+#[derive(Clone, Copy)]
+pub struct View {
     pub px_per_unit: f32,
+    /// The scene's origin, its bottom left, in output pixels.
+    pub origin_px: (f32, f32),
+}
+
+impl View {
+    fn of(canvas: &Canvas) -> Self {
+        View { px_per_unit: canvas.scale, origin_px: to_pixels(canvas, 0.0, 0.0) }
+    }
+
+    /// `center`, the middle of a layer's rectangle in output pixels, after the layer's anchor went from `base` to
+    /// `now`. The layer scales and turns about its origin, which need not be its middle: a progress bar aligned
+    /// `left` grows to the right, and text hangs off to one side.
+    pub fn follow(self, center: (f32, f32), base: &Anchor, now: &Anchor, scale: (f32, f32)) -> (f32, f32) {
+        let px = |anchor: &Anchor| {
+            (self.origin_px.0 + anchor.origin.x * self.px_per_unit, self.origin_px.1 - anchor.origin.y * self.px_per_unit)
+        };
+        let (from, to) = (px(base), px(now));
+        // Counter-clockwise on screen, in y-down pixels.
+        let turn = |(x, y): (f32, f32), roll: f32| (x * roll.cos() + y * roll.sin(), y * roll.cos() - x * roll.sin());
+        let own = turn((center.0 - from.0, center.1 - from.1), -base.roll);
+        let (x, y) = turn((own.0 * scale.0, own.1 * scale.1), now.roll);
+        (to.0 + x, to.1 + y)
+    }
 }
 
 /// One scene object, resolved as far as time-independent work allows.
@@ -277,6 +306,23 @@ fn to_pixels(canvas: &Canvas, world_x: f32, world_y: f32) -> (f32, f32) {
     #[expect(clippy::cast_precision_loss, reason = "image dimensions, nowhere near 2^24")]
     let height = canvas.ortho.height as f32;
     (world_x * canvas.scale - canvas.offset.0, (height - world_y) * canvas.scale - canvas.offset.1)
+}
+
+/// The top-left, in output pixels, of an image layer `extent` scene units across: centred on its origin, or with
+/// the edge its `alignment` names there. 3483152492's whole picture is one `topleft` layer at the canvas corner.
+fn aligned_corner(canvas: &Canvas, object: &Object, anchor: &Anchor, (width, height): (f32, f32)) -> (f32, f32) {
+    let alignment = object.alignment.as_deref().unwrap_or_default();
+    let side = |negative: &str, positive: &str| match () {
+        () if alignment.contains(negative) => 0.5,
+        () if alignment.contains(positive) => -0.5,
+        () => 0.0,
+    };
+    let x = side("left", "right") * width * anchor.scale.x.signum();
+    let y = side("bottom", "top") * height * anchor.scale.y.signum();
+    let (sin, cos) = anchor.roll.sin_cos();
+    let (center_x, center_y) = (anchor.origin.x + x * cos - y * sin, anchor.origin.y + x * sin + y * cos);
+    // The top edge is the one with the larger scene Y.
+    to_pixels(canvas, center_x - width / 2.0, center_y + height / 2.0)
 }
 
 /// `StaticImage::texel_scale` for a layer drawn at `scale` times its authored
@@ -667,13 +713,11 @@ fn static_composition<'a>(
         }
         _ => full,
     };
-    let (origin_x, origin_y) = if fullscreen {
-        (full.0 / 2.0, full.1 / 2.0)
+    let (rect_left, rect_top) = if fullscreen {
+        to_pixels(canvas, 0.0, full.1)
     } else {
-        (anchor.origin.x, anchor.origin.y)
+        aligned_corner(canvas, object, anchor, (extent_x, extent_y))
     };
-
-    let (rect_left, rect_top) = to_pixels(canvas, origin_x - extent_x / 2.0, origin_y + extent_y / 2.0);
     let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
 
     // Kept whole, as WE renders it, unless that is beyond any sane target: a composition layer's effects
@@ -785,11 +829,7 @@ fn static_solid<'a>(
         return None;
     }
     let (extent_x, extent_y) = ((size.x * anchor.scale.x).abs(), (size.y * anchor.scale.y).abs());
-    let (rect_left, rect_top) = to_pixels(
-        canvas,
-        anchor.origin.x - extent_x / 2.0,
-        anchor.origin.y + extent_y / 2.0,
-    );
+    let (rect_left, rect_top) = aligned_corner(canvas, object, anchor, (extent_x, extent_y));
     let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
 
     let solid = |width: u32, height: u32| {
@@ -988,13 +1028,7 @@ fn static_image_or_puppet<'a>(
     };
 
     let (extent_x, extent_y) = extent(object, anchor, &texture);
-    // `origin` is the centre of the layer, and the top edge is the one with
-    // the larger scene Y.
-    let (rect_left, rect_top) = to_pixels(
-        canvas,
-        anchor.origin.x - extent_x / 2.0,
-        anchor.origin.y + extent_y / 2.0,
-    );
+    let (rect_left, rect_top) = aligned_corner(canvas, object, anchor, (extent_x, extent_y));
 
     // A puppet layer replaces the flat scale with a skinned-mesh deformation
     // re-run every frame; keep the parsed mesh rather than the flat image.
@@ -1359,7 +1393,7 @@ pub fn prepare_static<'a>(
         omissions,
         assets: assets.map(Path::to_path_buf),
         sources,
-        px_per_unit: canvas.scale,
+        view: View::of(&canvas),
     })
 }
 
@@ -2043,5 +2077,25 @@ mod tests {
     fn a_plain_layer_has_nothing_to_report() {
         let object: Object = serde_json::from_str(r#"{"name":"bg","image":"models/a.json"}"#).unwrap();
         assert_eq!(omissions_for(&object), Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_aligned_layer_hangs_from_its_origin_and_scales_about_it() {
+        let canvas = Canvas { ortho: Orthographic { width: 1920, height: 1080 }, scale: 1.0, width: 1920, height: 1080, offset: (0.0, 0.0) };
+        let object = |alignment: &str| -> Object {
+            serde_json::from_str(&format!(r#"{{"image":"models/a.json","alignment":"{alignment}"}}"#)).expect("object parses")
+        };
+        let anchor = Anchor { origin: Vec3 { x: 100.0, y: 1000.0, z: 0.0 }, ..Anchor::default() };
+        let corner = |alignment: &str| aligned_corner(&canvas, &object(alignment), &anchor, (40.0, 20.0));
+        assert_eq!(corner("center"), (80.0, 70.0));
+        assert_eq!(corner("topleft"), (100.0, 80.0));
+        assert_eq!(corner("bottomright"), (60.0, 60.0));
+        // A `left` progress bar scripted to three times its length keeps its left end where it was.
+        let view = View::of(&canvas);
+        assert_eq!(view.follow((120.0, 80.0), &anchor, &anchor, (3.0, 1.0)), (160.0, 80.0));
+        // A quarter turn counter-clockwise swings it to run up from its origin.
+        let turned = Anchor { roll: std::f32::consts::FRAC_PI_2, ..anchor };
+        let (x, y) = view.follow((120.0, 80.0), &anchor, &turned, (1.0, 1.0));
+        assert!((x - 100.0).abs() < 1e-3 && (y - 60.0).abs() < 1e-3, "({x}, {y})");
     }
 }

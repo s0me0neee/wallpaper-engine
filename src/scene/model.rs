@@ -568,9 +568,13 @@ pub struct Object {
     #[serde(default)]
     pub padding: Option<Vec3>,
 
-    /// Centre of the object in scene units.
+    /// Where the object sits in scene units: its centre, unless `alignment` says otherwise.
     #[serde(default)]
     pub origin: Vec3,
+    /// Which edge or corner of an image layer sits at `origin` (`topleft`, `right`, ...); absent or `center`, its
+    /// centre. Text has its own two (`horizontalalign`).
+    #[serde(default)]
+    pub alignment: Option<String>,
     /// Extent in scene units, before `scale`. Absent for non-image objects.
     #[serde(default)]
     pub size: Option<Vec3>,
