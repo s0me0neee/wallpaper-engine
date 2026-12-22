@@ -1012,7 +1012,7 @@ alone — a `particles/presets/fog1.json` system with `instanceoverride`
 `162.9 = 140.1(1-a) + 255a` puts that layer at a 20 % white veil over the whole
 canvas. The override *is* read and applied (`particle.rs` folds `alpha` into the
 sprite weight and `rate` into the emission rate), so the surplus is not a dropped
-field.
+field. (`rate` is really the system's playback speed: §4.41. As many are alive either way.)
 
 Two mechanisms proposed for it are ruled out, recorded because both are plausible
 enough to be proposed again. It is **not** population: the preset's emitter rate is
@@ -1583,7 +1583,8 @@ worth keeping:
 Each cell becomes its own `SpriteTable` slot. That is the whole reason no
 renderer changed: a `DrawItem` already names a slot, so choosing a cell is
 choosing a slot, and both the GPU path and tiny-skia got the feature for free.
-Cell choice follows the frame times scaled by `sequencemultiplier`, except under
+Cell choice followed the frame times scaled by `sequencemultiplier` (a sheet plays over a
+life instead: §4.41), except under
 `animationmode: "randomframe"` — eight of the corpus's nine animated presets —
 where each particle freezes on a cell drawn from its own emission index, stable
 across frames with nothing stored.
@@ -2449,7 +2450,7 @@ dropped effect chains from about 55 to 3 (two `audio_responsive_oscilloscope`, o
 | **A skinned mesh's colour is premultiplied**, having been blended onto transparent black. Composited as straight alpha it was darkened twice | dark outlines round every puppet; the same character 31.3 → 32.3 dB |
 | **`REFRACT` particles show the frame behind them** through their colour, bent by the normal map in slot 1 (x in alpha, y in green, mask in red) by `refract_amount`. A plain multiply left white sprites invisible | §15.4's four rain systems are exactly the scene's `REFRACT` ones; 3689822347 26.37 → 26.97 |
 | **`SIZE_DIVISOR` is 2, not 3.22** (§4.20): a quad is half its `size` across | below |
-| **An object's `rate` override stops at its root system**; children keep theirs | 3749558337's drops: 3.2 % of the picture changed against WE's 3.1 %, 1.7 % when inherited |
+| ~~An object's `rate` override stops at its root system~~: it slows the children too, which leaves as many alive (§4.41) | 3749558337's drops: 3.2 % of the picture changed against WE's 3.1 %, 1.7 % when inherited as an emission rate |
 | `g_Alpha`, `g_Color4`, `g_Frametime` are engine uniforms with no annotation | `texture_override` multiplies by `g_Alpha`: 3497488774 lost its fence, ground and dress |
 | `overbright` scales a particle's colour | `genericparticle.frag`; the rope rain sets 0.25 |
 | **`alignment` places image layers too**: the named edge or corner sits at `origin`, and scale and roll are about it. §4.24 and §4.26 took it for a no-op, which was true only of those scenes | about 60 layers in 17 scenes; 3483152492's whole picture is one `topleft` layer |
@@ -2605,6 +2606,21 @@ varies by seed between 62.7 and 65.9 in blue, against WE's 62.8: compare several
 `SIMULATE_CLOCK` among them. The scene then draws without stock assets and two builds can compare as identical.
 Open: 3448877775's `zzz` lands in one of a few places from run to run, in every build, even with `SIMULATE_CLOCK` pinning
 the clock and `Math.random`; compare a build with itself before blaming a change.
+
+### 4.41 How fast particles play (2026-12-22)
+
+Four wallpapers compared by hand (2240586573, 2742178624, 2772653062, 3307673833) differed in how fast or how large their
+particles were.
+
+| finding | evidence |
+|---|---|
+| **An object's `rate` is its system's playback speed**, children included, not its emission rate | 3460097090's embers (`rate` .37 and .45): WE has 13.8 a frame at 44 px/s; ours went from 5.0 at 88 to 11.8 at 40. 3749558337's rain (2.4 and 5) went from 4.08 of moving light to 3.01, WE's being 2.66 |
+| **`speed` scales spin as well as velocity** | 3307673833's circle (`speed` .18, 3.141 rad/s): its marks over time slope as WE's do |
+| **A sprite sheet plays `sequencemultiplier` times in a life**, and each frame fades into the next | `common_particles.h` picks the frame from the lifetime, and `genericparticle.frag` mixes two. Stock lightning has 64 frames for a life of 0.2 s; 2742178624's birds beat their wings 1.2 times a second, not 30 |
+| **Sprites are mipmapped**, their clear pixels first given the nearest colour | 3483456356's petals were ragged, then grey-rimmed without the fill |
+| **Without `perspectiveoverridefov`, particles are seen at 95°**, not at the scene's `fov` | inferred, no recording: the editor writes none in scene versions 0 and 1 and 95 in version 3. 1775577022's largest flakes are 5.0 px in its preview, 5.3 at 95° and 3.9 at 50° |
+
+2742178624, 2772653062 and 2240586573 have no recording of WE; the rules above come from scenes that do, bar the last.
 
 ## 5. The `common.h` problem
 

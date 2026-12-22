@@ -1835,6 +1835,11 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
     }
 }
 
+/// The vertical field of view perspective particles are seen in where the scene names none (`perspectiveoverridefov`), in
+/// degrees. The editor only wrote it from scene version 3 on, first as 95, which 1775577022's largest flakes bear out: 5.0 px
+/// across in its author's preview, 5.3 at 95, and 3.9 at the scene camera's own 50.
+const PARTICLE_FOV: f32 = 95.0;
+
 /// Resolve a particle object's placement and blend, and run one simulation at
 /// t=0 to learn which preset features it uses that we do not simulate.
 fn static_particle<'a>(
@@ -1852,7 +1857,7 @@ fn static_particle<'a>(
         .to_string();
 
     let (origin_x, origin_y) = to_pixels(canvas, anchor.origin.x, anchor.origin.y);
-    let fov = general.perspectiveoverridefov.unwrap_or(general.fov).clamp(1.0, 179.0);
+    let fov = general.perspectiveoverridefov.unwrap_or(PARTICLE_FOV).clamp(1.0, 179.0);
     let place = particle::Placement {
         origin_px: Vec2::new(origin_x, origin_y),
         depth: anchor.origin.z,

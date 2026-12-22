@@ -1093,7 +1093,7 @@ fn integrate(
     });
     let rope_every = rope.map_or(1, |(_, segments)| (steps.saturating_sub(rope_from) / segments).max(1));
 
-    let mut motion = Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 };
+    let mut motion = Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin * speed, age: 0.0 };
     for step in 0..steps {
         advance(preset, r, flow, points, speed, &mut motion, dt);
         if step >= rope_from && (step - rope_from) % rope_every == 0 {
@@ -1131,7 +1131,7 @@ fn integrate_stepped(
         _ => None,
     };
     let mut now = prior.filter(|prior| prior.steps <= whole).cloned().unwrap_or_else(|| Resume {
-        motion: Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 },
+        motion: Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin * speed, age: 0.0 },
         steps: 0,
         trail: rope.map_or_else(Vec::new, |_| vec![r.start]),
     });
@@ -1171,6 +1171,19 @@ fn integrate_stepped(
 pub struct SimCache {
     states: HashMap<(u64, u64), (Resume, u64)>,
     frame: u64,
+    /// The system's clock when its rate last changed: the scene's time then, its own, and the rate since.
+    clock: Option<(f32, f32, f32)>,
+}
+
+impl SimCache {
+    /// How far a system playing at `rate` has come by the scene's `time`. A rate that a script moves changes how fast it
+    /// goes from there, not where it is.
+    fn played(&mut self, time: f32, rate: f32) -> f32 {
+        let (since, own, before) = self.clock.filter(|&(since, ..)| since <= time).unwrap_or((0.0, 0.0, rate));
+        let now = own + (time - since) * before;
+        self.clock = Some(if before.to_bits() == rate.to_bits() { (since, own, rate) } else { (time, now, rate) });
+        now
+    }
 }
 
 /// One alive particle this frame: its emission, birth, state, and what a `SimCache` keeps of it.
@@ -1238,7 +1251,7 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
                 }
             }
             Operator::AngularMovement { force, drag } => {
-                spin += xyz(*force) * dt;
+                spin += xyz(*force) * (speed * dt);
                 spin *= (-drag * dt).exp();
             }
             _ => {}
@@ -1367,7 +1380,7 @@ fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, began: 
         Emitter::Unknown => (0.0, 0.0),
     };
     let count = over.count.max(0.0);
-    let asked = base_rate * over.rate.max(0.0) * count;
+    let asked = base_rate * count;
     let whole = |number: f32| (number * count).round() as u32;
     let idle = emitter.is_silent() || (asked <= 0.0 && instantaneous <= 0.0);
     let maxcount = if idle { 0 } else { whole(preset.maxcount).max(1) };
@@ -1600,29 +1613,29 @@ fn sprite_of<'a>(
     presets.get(key)?.sprite.as_ref()?.frames.get(*cell)
 }
 
-/// Which cell of the sheet a particle of this age is showing.
+/// Which cells of the sheet a particle shows at `through` of its life, and how far the first has faded into the second.
 ///
-/// The frame times in the texture give the cycle length and
-/// `sequencemultiplier` scales it; `randomframe` instead freezes each particle
-/// on a cell of its own, which is what eight of the corpus's nine animated
-/// presets ask for. `n` is the particle's global emission index, so the choice
-/// is stable across frames without storing anything.
-fn sheet_cell(preset: &Preset, cells: usize, age: f32, salt: u64, n: u64) -> usize {
+/// A sheet plays `sequencemultiplier` times in a life, however long its frames say they last: stock lightning has 64 frames
+/// for a life of 0.2 to 0.3 s, and `birds` 30 for 25 s, a wingbeat of 1.2 a second. `randomframe` instead freezes each
+/// particle on a cell of its own. `n` is the particle's global emission index, so the choice is stable across
+/// frames without storing anything.
+fn sheet_cells(preset: &Preset, cells: usize, through: f32, salt: u64, n: u64) -> (usize, usize, f32) {
     if cells <= 1 {
-        return 0;
+        return (0, 0, 0.0);
     }
     if preset.animationmode.as_deref() == Some("randomframe") {
-        return seed(salt ^ 0x5EED_5EED, n).random_range(0..cells);
+        let cell = seed(salt ^ 0x5EED_5EED, n).random_range(0..cells);
+        return (cell, cell, 0.0);
     }
-    let speed = preset.sequencemultiplier.filter(|m| *m > 0.0).unwrap_or(1.0);
-    let seconds = preset.sprite.as_ref().map_or(0.0, |sprite| sprite.seconds);
-    if seconds <= 0.0 || !age.is_finite() || age < 0.0 {
-        return 0;
+    let plays = preset.sequencemultiplier.filter(|m| *m > 0.0).unwrap_or(1.0);
+    if !through.is_finite() || through < 0.0 {
+        return (0, 0, 0.0);
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss, clippy::cast_sign_loss,
-             reason = "a fraction of a cycle times a cell count, both small and positive")]
-    let cell = ((age * speed / seconds).fract() * cells as f32) as usize;
-    cell.min(cells - 1)
+    #[expect(clippy::cast_precision_loss, reason = "a cell count, small")]
+    let at = (through * plays).fract() * cells as f32;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "at most the cell count, and positive")]
+    let cell = (at as usize).min(cells - 1);
+    (cell, (cell + 1).min(cells - 1), at.fract())
 }
 
 /// How the `slot`th sprite's material shades it, beyond its texture.
@@ -1748,6 +1761,26 @@ fn faced(angles: Vec3) -> (Vec2, Vec2) {
     let right = Vec2::new(cos_z * cos_y - sin_z * sin_x * sin_y, -sin_z * cos_x);
     let up = Vec2::new(sin_z * cos_y + cos_z * sin_x * sin_y, cos_z * cos_x);
     (right, up)
+}
+
+/// Draw a particle as the two cells of its sheet it stands between, each by its share (`sheet_cells`).
+fn push_shown(
+    out: &mut DrawList,
+    base: usize,
+    (cell, next, mix): (usize, usize, f32),
+    place: &Placement,
+    renderer: &Renderer,
+    live: &Live,
+    blend: model::Blend,
+) {
+    if cell == next {
+        push_particle(out, base + cell, place, renderer, live, blend);
+        return;
+    }
+    for (cell, share) in [(cell, 1.0 - mix), (next, mix)] {
+        let live = Live { alpha: live.alpha * share, ..live.clone() };
+        push_particle(out, base + cell, place, renderer, &live, blend);
+    }
 }
 
 /// Turn one live particle into the shapes that draw it: a sprite, or a rope's segments.
@@ -1898,13 +1931,9 @@ fn collect_preset(
         Vec::new()
     };
 
-    // The object's rate is its root system's alone: 3749558337 slows its running drops to a fifth, and the still
-    // ones its child system scatters over the glass stay as many as ever in WE.
-    let below = Placement { overrides: InstanceOverride { rate: 1.0, ..place.overrides }, ..place.clone() };
-
     // Sibling child systems: rendered once, alongside the parent system.
     for (salt, child) in children.iter().filter(|(_, child)| child.r#type.as_deref().unwrap_or_default().is_empty()) {
-        let place = child.place(&below, Vec3::ZERO);
+        let place = child.place(place, Vec3::ZERO);
         collect_preset(presets, table, &child.name, out, &place, time, began, *salt, depth + 1, cache.as_deref_mut());
     }
 
@@ -1958,8 +1987,8 @@ fn collect_preset(
         push_rope(out, base, place, &path, preset.blend);
     }
     for (n, birth, live, _) in alive.iter().filter(|_| !rope) {
-        let sprite = base + sheet_cell(preset, cells, time - birth, salt, *n);
-        push_particle(out, sprite, place, renderer, live, preset.blend);
+        let shown = sheet_cells(preset, cells, (time - birth) / life(*n), salt, *n);
+        push_shown(out, base, shown, place, renderer, live, preset.blend);
     }
 
     for (salt, child) in &children {
@@ -1968,7 +1997,7 @@ fn collect_preset(
             Some("eventfollow") => alive.iter().map(|(n, birth, live, _)| (*n, *birth, live.pos)).collect(),
             Some(event @ ("eventspawn" | "eventdeath")) => {
                 // What it set off outlives the particle.
-                let window = presets.get(&child.name).map_or(0.0, |child| longest_lifetime(child, &below.overrides));
+                let window = presets.get(&child.name).map_or(0.0, |child| longest_lifetime(child, &place.overrides));
                 let after = emitted(&em, time, window, longest, life);
                 let started = after.iter().filter(|born| event == "eventspawn" || born.death() <= time);
                 started
@@ -1989,7 +2018,7 @@ fn collect_preset(
             if frand(&mut seed(salt, 0)) >= child.probability.unwrap_or(1.0) {
                 continue;
             }
-            let place = child.place(&below, at);
+            let place = child.place(place, at);
             collect_preset(presets, table, &child.name, out, &place, time, started, salt, depth + 1, cache.as_deref_mut());
         }
     }
@@ -2068,9 +2097,13 @@ pub fn build_draw_list(
     let start = presets.get(preset_path).context("particle preset had no body")?.starttime;
     let mut list = DrawList { canvas_px: place.canvas_px, items: Vec::new(), unsupported: Vec::new() };
     let salt = 0x5EED_u64.wrapping_add(fnv1a(preset_path)) ^ place.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    if let Some(cache) = cache.as_deref_mut() {
+    // An object's `rate` is how fast its whole system plays, children and all, and not how often it emits. 3460097090's embers,
+    // at 0.37 and 0.45, climb 44 px a second in WE, 14 in view at once; taken as an emission rate it made that 88, and 5.
+    let rate = place.overrides.rate.max(0.0);
+    let time = cache.as_deref_mut().map_or(time * rate, |cache| {
         cache.frame += 1;
-    }
+        cache.played(time, rate)
+    });
     collect_preset(presets, table, preset_path, &mut list, place, time, -start, salt, 0, cache.as_deref_mut());
     // A particle not seen this frame has died, or its slot has moved on.
     if let Some(cache) = cache {
@@ -2390,7 +2423,7 @@ mod tests {
                 r#"{{"flags":{flags},"emitter":[{{"name":"boxrandom","distancemax":"0 100 0"}}],
                 "initializer":[{{"name":"sizerandom","min":8,"max":8}}],"renderer":[{{"name":"sprite"}}],"maxcount":4}}"#
             );
-            let p = sheeted(&json, 1, 0.0);
+            let p = sheeted(&json, 1);
             let squashed = Turn::new(model::Vec3::default(), model::Vec3 { x: 1.0, y: 0.1, z: 1.0 });
             let presets = HashMap::from([("root".to_string(), p)]);
             let place = Placement { turn: squashed, ..test_placement() };
@@ -2660,12 +2693,12 @@ mod tests {
                     "operator":[{{"name":"movement"}}],
                     "children":[{{"name":"splash","type":"{event}","scale":"0.5 0.5 0.5"}}],"maxcount":1}}"#
             );
-            sheeted(&json, 1, 0.0)
+            sheeted(&json, 1)
         };
         let splash = r#"{"emitter":[{"name":"boxrandom","rate":0,"instantaneous":2,"distancemax":0}],
             "initializer":[{"name":"lifetimerandom","min":0.5,"max":0.5},{"name":"sizerandom","min":8,"max":8}],"maxcount":2}"#;
         let splashes = |event: &str, time: f32| {
-            let presets = HashMap::from([("root".to_string(), parent(event)), ("splash".to_string(), sheeted(splash, 1, 0.0))]);
+            let presets = HashMap::from([("root".to_string(), parent(event)), ("splash".to_string(), sheeted(splash, 1))]);
             let table = sprite_table(&presets);
             let list = build_draw_list(&presets, &table, "root", &test_placement(), time, None).unwrap();
             list.items.iter().filter(|item| item.shape.right.length() > 0.0).map(|item| item.shape).collect::<Vec<_>>()
@@ -2720,41 +2753,65 @@ mod tests {
         assert!((mid - r.alpha).abs() < 1e-6);
     }
 
-    /// A preset holding a sheet of `cells` blank cells lasting `seconds`.
-    fn sheeted(json: &str, cells: usize, seconds: f32) -> Preset {
+    /// A preset holding a sheet of `cells` blank cells.
+    fn sheeted(json: &str, cells: usize) -> Preset {
         let mut p = preset(json);
         let frames: Vec<_> = (0..cells)
             .map(|_| Pixmap::new(4, 4).expect("a 4x4 pixmap always allocates"))
             .collect();
-        p.sprite = Some(sprite::Sprite { cells: vec![[0.0, 0.0, 1.0, 1.0]; frames.len()], frames, seconds });
+        p.sprite = Some(sprite::Sprite { cells: vec![[0.0, 0.0, 1.0, 1.0]; frames.len()], frames });
         p
     }
 
     #[test]
-    fn a_sheet_cycles_once_per_duration_over_sequencemultiplier() {
-        // `birds.json`'s own numbers: sixteen cells over a 1 s cycle at 30x.
-        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"sequencemultiplier":30}"#, 16, 1.0);
-        let cell = |age| sheet_cell(&p, 16, age, 0, 0);
-        assert_eq!(cell(0.0), 0);
-        // A thirtieth of a second is one whole cycle, so it lands back on 0,
-        // and half a cell into the cycle is cell 8.
-        assert_eq!(cell(1.0 / 30.0 / 2.0), 8);
-        assert!((0..16u8).map(|i| cell(f32::from(i) / 480.0)).eq(0..16));
+    fn a_sheet_plays_sequencemultiplier_times_in_a_life() {
+        // `birds.json`'s own numbers: sixteen cells played thirty times.
+        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"sequencemultiplier":30}"#, 16);
+        let cells = |through| sheet_cells(&p, 16, through, 0, 0);
+        assert_eq!(cells(0.0).0, 0);
+        // A thirtieth of a life is one whole cycle, and half way through it is cell 8.
+        assert_eq!(cells(1.0 / 30.0 / 2.0).0, 8);
+        assert!((0..16u8).map(|i| cells((f32::from(i) + 0.5) / 480.0).0).eq(0..16));
+        // Between two cells it shows both, and the last one fades into nothing.
+        let (first, second, mix) = cells(3.25 / 480.0);
+        assert!((first, second) == (3, 4) && (mix - 0.25).abs() < 1e-3);
+        let (first, second, _) = cells(15.5 / 480.0);
+        assert_eq!((first, second), (15, 15));
     }
 
     #[test]
     fn randomframe_freezes_each_particle_on_a_cell_of_its_own() {
-        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"animationmode":"randomframe"}"#, 5, 1.0);
+        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"animationmode":"randomframe"}"#, 5);
         // Same particle, different ages: the cell must not move.
-        assert_eq!(sheet_cell(&p, 5, 0.0, 9, 3), sheet_cell(&p, 5, 7.5, 9, 3));
+        assert_eq!(sheet_cells(&p, 5, 0.0, 9, 3), sheet_cells(&p, 5, 0.75, 9, 3));
         // And a hundred particles must not all land on the same cell.
-        let cells: std::collections::HashSet<usize> = (0..100).map(|n| sheet_cell(&p, 5, 1.0, 9, n)).collect();
+        let cells: std::collections::HashSet<usize> = (0..100).map(|n| sheet_cells(&p, 5, 0.5, 9, n).0).collect();
         assert!(cells.len() >= 4, "only {} distinct cells", cells.len());
     }
 
     #[test]
     fn a_still_sprite_stays_on_its_only_cell() {
-        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"sequencemultiplier":30}"#, 1, 0.0);
-        assert_eq!(sheet_cell(&p, 1, 4.25, 0, 0), 0);
+        let p = sheeted(r#"{"emitter":[{"name":"boxrandom","rate":1}],"sequencemultiplier":30}"#, 1);
+        assert_eq!(sheet_cells(&p, 1, 0.4, 0, 0), (0, 0, 0.0));
+    }
+
+    /// 3307673833's circle turns slowly by a `speed` of 0.18.
+    #[test]
+    fn speed_slows_a_spin_too() {
+        let p = preset(r#"{"emitter":[{"name":"sphererandom","rate":1}],"operator":[{"name":"angularmovement"}],
+                "initializer":[{"name":"angularvelocityrandom","min":"0 0 2.5","max":"0 0 2.5"}]}"#);
+        let r = roll(&p, &p.emitter[0], seed(0, 0));
+        let live = simulate(&p, &r, &Perlin::new(1), &NO_CONTROL_POINTS, 0.18, 2.0, MAX_STEPS, None);
+        assert!((live.rotation.z.abs() - 2.5 * 0.18 * 2.0).abs() < 1e-3, "{}", live.rotation);
+    }
+
+    /// An object's `rate` plays the whole system faster or slower, and moving it does not make the system jump.
+    #[test]
+    fn a_rate_is_how_fast_a_system_plays() {
+        let mut cache = SimCache::default();
+        assert!((cache.played(2.0, 4.5) - 9.0).abs() < 1e-4);
+        assert!((cache.played(4.0, 4.5) - 18.0).abs() < 1e-4);
+        assert!((cache.played(5.0, 1.0) - 22.5).abs() < 1e-4, "it got here at the old rate");
+        assert!((cache.played(6.0, 1.0) - 23.5).abs() < 1e-4);
     }
 }

@@ -24,7 +24,7 @@ use crate::scene::compose::{self, StaticItem};
 use crate::scene::mesh::Surface as Painted;
 use crate::scene::model::{self, Blend, Scene};
 use crate::scene::puppet::ClipPose;
-use crate::scene::{particle, scripting, text, video};
+use crate::scene::{particle, scripting, sprite, text, video};
 use crate::scene::render::{self, EffectChain};
 use crate::shader::shim;
 use anyhow::{Context, Result, anyhow};
@@ -346,7 +346,10 @@ fn gpu_particle(
         // A preset with no sprite still takes a slot: the draw list indexes
         // this by number, so skipping one would shift every sprite after it.
         let (texture, size) = match particle::sprite_rgba(&presets, &table, slot) {
-            Some(image) => (pass::upload_texture(gl, &image)?, image.dimensions()),
+            Some(mut image) => {
+                sprite::fill_clear(&mut image);
+                (mesh::upload_texture(gl, &image, false)?, image.dimensions())
+            }
             None => (pass::solid_texture(gl, [0, 0, 0, 0])?, (1, 1)),
         };
         let shading = particle::shading(&presets, &table, slot);

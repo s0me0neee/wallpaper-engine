@@ -61,12 +61,10 @@ pub struct Sprite {
     pub frames: Vec<Pixmap>,
     /// Each frame's `[x, y, width, height]` as fractions of the texture, which a normal map shares.
     pub cells: Vec<[f32; 4]>,
-    /// One full cycle of the sheet, in seconds; 0 when there is nothing to cycle.
-    pub seconds: f32,
 }
 
 fn still(pixmap: Pixmap) -> Sprite {
-    Sprite { frames: vec![pixmap], cells: vec![[0.0, 0.0, 1.0, 1.0]], seconds: 0.0 }
+    Sprite { frames: vec![pixmap], cells: vec![[0.0, 0.0, 1.0, 1.0]] }
 }
 
 /// Resolve one texture name to a sprite.
@@ -121,9 +119,9 @@ fn from_tex(bytes: &[u8]) -> Option<Sprite> {
             pixel.0 = [grey, grey, grey, alpha];
         }
     }
-    let Some((_cols, _rows, seconds)) = tex::sheet(&texture) else {
+    if tex::sheet(&texture).is_none() {
         return to_pixmap(&image).map(still);
-    };
+    }
     // Cut by each frame's own rect rather than by the grid: `birds_128x120x16`
     // is 1024x241 for two 120-pixel rows, and the slack row is not a cell.
     // The mask test is the *sheet's*, since a single cell can be accidentally
@@ -139,7 +137,31 @@ fn from_tex(bytes: &[u8]) -> Option<Sprite> {
             Some((remap(&cell, mask)?, [frame.x / width, frame.y / height, frame.width / width, frame.height / height]))
         })
         .unzip();
-    (!frames.is_empty()).then_some(Sprite { frames, cells, seconds })
+    (!frames.is_empty()).then_some(Sprite { frames, cells })
+}
+
+/// Give a sprite's clear pixels the colour of what is nearest them. They hold black, and a sprite drawn smaller than it is
+/// averages it in: 3483456356's petals wore a grey rim.
+pub fn fill_clear(image: &mut image::RgbaImage) {
+    let (width, height) = image.dimensions();
+    if width.max(height) <= 1 || image.pixels().all(|pixel| pixel[3] > 0) {
+        return;
+    }
+    let mut half = image::RgbaImage::from_fn(width.div_ceil(2), height.div_ceil(2), |x, y| {
+        let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(right, down)| image.get_pixel_checked(2 * x + right, 2 * y + down));
+        let weight: u32 = four.iter().flatten().map(|pixel| u32::from(pixel[3])).sum();
+        let mean = |channel: usize| {
+            let sum: u32 = four.iter().flatten().map(|pixel| u32::from(pixel[channel]) * u32::from(pixel[3])).sum();
+            u8::try_from(sum / weight.max(1)).unwrap_or(u8::MAX)
+        };
+        // Its alpha only says how much of a colour there is to spread.
+        image::Rgba([mean(0), mean(1), mean(2), u8::try_from(weight.div_ceil(4)).unwrap_or(u8::MAX)])
+    });
+    fill_clear(&mut half);
+    for (x, y, pixel) in image.enumerate_pixels_mut().filter(|(_, _, pixel)| pixel[3] == 0) {
+        let [r, g, b, _] = half.get_pixel(x / 2, y / 2).0;
+        pixel.0 = [r, g, b, 0];
+    }
 }
 
 /// How a refracting material bends the frame behind its particles: one image per frame of its sprite, holding the
@@ -326,6 +348,16 @@ mod tests {
         #[expect(clippy::cast_possible_truncation, reason = "a mean of u8 samples")]
         let mean = (total / f64::from(pixmap.width() * pixmap.height()) / 255.0) as f32;
         mean
+    }
+
+    /// Clear pixels take the colour beside them, stay clear, and leave the drawn ones alone.
+    #[test]
+    fn clear_pixels_take_the_nearest_colour() {
+        let mut image = image::RgbaImage::new(16, 16);
+        image.put_pixel(5, 5, image::Rgba([200, 40, 60, 255]));
+        fill_clear(&mut image);
+        assert_eq!(image.get_pixel(5, 5).0, [200, 40, 60, 255]);
+        assert!(image.enumerate_pixels().all(|(x, y, pixel)| (x, y) == (5, 5) || pixel.0 == [200, 40, 60, 0]));
     }
 
     #[test]

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release          # always: one scene_example2 frame is 1.5s release vs 19.6s debug
-cargo test                     # ~270 tests, all unit tests inside src/
+cargo test                     # ~300 tests, all unit tests inside src/
 cargo test <substring>         # single test, e.g. cargo test blend_mode_comes_from_the_first_pass
 cargo clippy --all-targets     # must be clean: clippy::pedantic is deny, as are unwrap_used/panic/todo/exit
 ```
@@ -314,7 +314,11 @@ evidence.
 - **`alignment` places image layers as well as text**: the named edge or corner sits at `origin`, and scale and roll
   are about that point.
 - **A `REFRACT` particle shows the frame behind it**, bent by the normal map in slot 1; a white sprite is otherwise
-  invisible. Particle quads are half their `size` across, and an object's `rate` override does not reach child systems.
+  invisible. Particle quads are half their `size` across.
+- **An object's `rate` override is how fast its particle system plays**, children included, not how much it emits; `speed`
+  scales velocity and spin. A sprite sheet plays `sequencemultiplier` times in a particle's life, not by its frame times,
+  each frame fading into the next (plan.md §4.41).
+- **Without `perspectiveoverridefov`, perspective particles are seen at 95°**, not at the scene's `fov` (§4.41, inferred).
 - **A particle system's `starttime` is a head start, not a delay**, and `alphafade`'s times are fractions of a life:
   in until `fadeintime`, out *from* `fadeouttime` (plan.md §4.39).
 - **A child particle system has its own `origin`/`scale`/`angles`/`probability`**, and `eventspawn`/`eventdeath` start

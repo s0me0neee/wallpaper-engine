@@ -158,7 +158,7 @@ fn upload(gl: &glow::Context, vertices: &[f32], indices: &[u32]) -> Result<Shape
     }
 }
 
-/// Upload a model's texture with its mipmaps: it is seen from any distance.
+/// Upload a model's or a sprite's texture with its mipmaps: it is seen from any distance.
 pub fn upload_texture(gl: &glow::Context, image: &RgbaImage, repeats: bool) -> Result<glow::Texture> {
     let texture = if repeats { pass::upload_repeating_texture(gl, image)? } else { pass::upload_texture(gl, image)? };
     shrink_smoothly(gl, texture, false);
