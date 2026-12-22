@@ -16,9 +16,12 @@
 //! quarter-then-eighth pair, because that is what its HDR parameters describe:
 //! `bloomhdriterations` levels, combined on the way back up by
 //! `bloomhdrscatter`. A wide bloom is most of what makes a sunset read as one,
-//! and two levels cannot spread light far enough across a 4K frame. WE's exact
-//! HDR path (`hdr_downsample` with bicubic upsampling) also carries a feather
-//! term we do not reproduce.
+//! and two levels cannot spread light far enough across a 4K frame.
+//!
+//! An HDR scene extracts by `hdr_downsample.frag` instead, whose threshold is soft by `bloomhdrfeather`, and each level
+//! is added `bloomhdrscatter` times to the next (`hdr_upsample.json` blends additively). Its default is 1.619: taken as
+//! the share of a mix, which stops at 1, it left only the widest level and no visible glow around 3509243656's suns.
+//! How WE turns the feather into the shader's four numbers is assumed to be the usual soft knee.
 //!
 //! Bloom only means anything if something can exceed the threshold, so an HDR
 //! scene must render into floating-point targets — see `pass::Format`.
@@ -56,6 +59,27 @@ const EXTRACT: &str = "#version 330 core\n\
         float grayscale = dot(vec3(0.2989, 0.5870, 0.1140), albedo);\n\
         albedo = -grayscale + albedo * 2.0;\n\
         o_Color = vec4(max(vec3(0.0), albedo * u_Tint), 1.0);\n\
+    }\n";
+
+/// `hdr_downsample.frag` with `BLOOM`, minus the strength.
+const EXTRACT_HDR: &str = "#version 330 core\n\
+    in vec2 v_TexCoord;\n\
+    out vec4 o_Color;\n\
+    uniform sampler2D u_Texture;\n\
+    uniform vec2 u_Texel;\n\
+    uniform float u_Threshold;\n\
+    uniform float u_Knee;\n\
+    uniform vec3 u_Tint;\n\
+    void main() {\n\
+        vec3 light = texture(u_Texture, v_TexCoord + vec2(-u_Texel.x, -u_Texel.y)).rgb\n\
+                   + texture(u_Texture, v_TexCoord + vec2( u_Texel.x, -u_Texel.y)).rgb\n\
+                   + texture(u_Texture, v_TexCoord + vec2(-u_Texel.x,  u_Texel.y)).rgb\n\
+                   + texture(u_Texture, v_TexCoord + vec2( u_Texel.x,  u_Texel.y)).rgb;\n\
+        light = max(light * 0.25, 0.0);\n\
+        float brightest = max(max(light.r, light.g), light.b);\n\
+        float soft = clamp(brightest - u_Threshold + u_Knee, 0.0, 2.0 * u_Knee);\n\
+        soft = soft * soft / (4.0 * u_Knee + 1e-5);\n\
+        o_Color = vec4(light * max(soft, brightest - u_Threshold) / max(brightest, 1e-5) * u_Tint, 1.0);\n\
     }\n";
 
 /// Four bilinear taps on the corners of the source texel quad — one level down.
@@ -107,6 +131,7 @@ const COMBINE: &str = "#version 330 core\n\
 
 pub struct Bloom {
     extract: Program,
+    extract_hdr: Program,
     down: Program,
     up: Program,
     combine: Program,
@@ -121,15 +146,35 @@ pub struct Settings {
     pub strength: f32,
     pub threshold: f32,
     pub tint: [f32; 3],
-    /// How much of the wider level bleeds back into the narrower one.
+    /// How much of the wider level bleeds back into the narrower one: times over in an HDR scene, a share otherwise.
     pub scatter: f32,
+    /// An HDR scene's soft threshold, as a share of `threshold`; `None` for the plain path.
+    pub feather: Option<f32>,
     /// How many halvings to chain. Clamped to what the canvas can carry.
     pub iterations: u32,
+}
+
+impl Settings {
+    /// How many times over each of `levels` added levels carries the light on average, when that is more than once.
+    ///
+    /// The strength is divided by it, which is fitted and not read: WE's shaders only add, but added as they stand the
+    /// levels turn 2927802976's pink wall (scatter 1.62) white, which its author's preview shows pink, while 2862539849's
+    /// sunset (0.67) needs all of its strength to come out as yellow as its preview. A capture of WE would settle it.
+    fn gain(&self, levels: usize) -> f32 {
+        if self.feather.is_none() {
+            return 1.0;
+        }
+        #[expect(clippy::cast_precision_loss, reason = "at most ten levels")]
+        let count = levels.max(1) as f32;
+        let weights = std::iter::successors(Some(1.0), |weight| Some(weight * self.scatter.max(0.0)));
+        (weights.take(levels).sum::<f32>() / count).max(1.0)
+    }
 }
 
 pub fn compile(gl: &glow::Context, width: u32, height: u32, format: Format) -> Result<Bloom> {
     Ok(Bloom {
         extract: compile_program(gl, VERTEX, EXTRACT)?,
+        extract_hdr: compile_program(gl, VERTEX, EXTRACT_HDR)?,
         down: compile_program(gl, VERTEX, DOWN)?,
         up: compile_program(gl, VERTEX, UP)?,
         combine: compile_program(gl, VERTEX, COMBINE)?,
@@ -164,18 +209,20 @@ pub fn apply(gl: &glow::Context, bloom: &Bloom, frame: &Target, settings: Settin
     }
     // Back up the chain, each level bleeding into the one above it.
     for level in (1..depth).rev() {
-        draw_up(gl, bloom, level, settings.scatter);
+        draw_up(gl, bloom, level, settings);
     }
-    draw_combine(gl, bloom, frame, settings.strength);
+    draw_combine(gl, bloom, frame, settings.strength / settings.gain(depth));
 }
 
 fn draw_extract(gl: &glow::Context, bloom: &Bloom, frame: &Target, settings: Settings) {
     let Some(into) = bloom.levels.first() else { return };
+    let program = if settings.feather.is_some() { bloom.extract_hdr.handle } else { bloom.extract.handle };
     unsafe {
-        bind_pass(gl, into, bloom.extract.handle, bloom.quad.vertex_array, frame.texture);
-        set_vec2(gl, bloom.extract.handle, "u_Texel", half_texel(frame));
-        set_float(gl, bloom.extract.handle, "u_Threshold", settings.threshold);
-        if let Some(location) = gl.get_uniform_location(bloom.extract.handle, "u_Tint") {
+        bind_pass(gl, into, program, bloom.quad.vertex_array, frame.texture);
+        set_vec2(gl, program, "u_Texel", half_texel(frame));
+        set_float(gl, program, "u_Threshold", settings.threshold);
+        set_float(gl, program, "u_Knee", settings.threshold * settings.feather.unwrap_or(0.0).clamp(0.0, 1.0));
+        if let Some(location) = gl.get_uniform_location(program, "u_Tint") {
             gl.uniform_3_f32_slice(Some(&location), &settings.tint);
         }
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
@@ -195,18 +242,20 @@ fn draw_down(gl: &glow::Context, bloom: &Bloom, level: usize) {
     }
 }
 
-fn draw_up(gl: &glow::Context, bloom: &Bloom, level: usize, scatter: f32) {
+fn draw_up(gl: &glow::Context, bloom: &Bloom, level: usize, settings: Settings) {
     let (Some(source), Some(into)) = (bloom.levels.get(level), bloom.levels.get(level - 1)) else {
         return;
     };
+    let adds = settings.feather.is_some();
     unsafe {
         bind_pass(gl, into, bloom.up.handle, bloom.quad.vertex_array, source.texture);
         set_vec2(gl, bloom.up.handle, "u_Texel", half_texel(source));
-        set_float(gl, bloom.up.handle, "u_Scatter", scatter.clamp(0.0, 1.0));
-        // The tent writes its coverage as alpha, so the mix *is* the blend.
+        set_float(gl, bloom.up.handle, "u_Scatter", settings.scatter.clamp(0.0, if adds { 10.0 } else { 1.0 }));
+        // The tent writes the scatter as alpha, so the mix *is* the blend.
         gl.enable(glow::BLEND);
         gl.blend_equation(glow::FUNC_ADD);
-        gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
+        let kept = if adds { glow::ONE } else { glow::ONE_MINUS_SRC_ALPHA };
+        gl.blend_func_separate(glow::SRC_ALPHA, kept, glow::ZERO, glow::ONE);
         gl.draw_arrays(glow::TRIANGLE_STRIP, 0, 4);
         gl.disable(glow::BLEND);
         finish(gl);
@@ -279,5 +328,18 @@ unsafe fn set_vec2(gl: &glow::Context, program: glow::Program, name: &str, value
         if let Some(location) = gl.get_uniform_location(program, name) {
             gl.uniform_2_f32_slice(Some(&location), &value);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn a_wide_scatter_is_held_to_one_times_the_light_a_level() {
+        let gain = |scatter, feather, levels| Settings { strength: 1.0, threshold: 1.0, tint: [1.0; 3], scatter, feather, iterations: 8 }.gain(levels);
+        assert!((gain(2.0, Some(0.88), 6) - 63.0 / 6.0).abs() < 1e-4);
+        assert!((gain(0.67, Some(0.67), 8) - 1.0).abs() < 1e-6);
+        assert!((gain(2.0, None, 6) - 1.0).abs() < 1e-6);
     }
 }

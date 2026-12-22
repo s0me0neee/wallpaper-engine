@@ -1424,7 +1424,8 @@ fn image_kind(
         return Ok(LiveKind::Text { style: Box::new(style), shown, frame });
     }
     if layer.composition {
-        let region = pass::Target::new(gl, layer.image.width(), layer.image.height())
+        // As deep as the frame it copies: clamped to white, an HDR scene has nothing left to bloom.
+        let region = pass::Target::with_format(gl, layer.image.width(), layer.image.height(), target_format(scene.general.hdr))
             .with_context(|| format!("allocating {label}'s region"))?;
         let isolated = layer.object.copy_background == Some(false);
         return Ok(LiveKind::Composition { region, isolated, members: Vec::new() });

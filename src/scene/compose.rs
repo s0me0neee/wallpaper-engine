@@ -998,6 +998,7 @@ fn scene_bloom(scene: &Scene) -> Option<bloom::Settings> {
             // The plain path has no spread of its own; WE fixes it at a
             // quarter-then-eighth pair, which is two levels at full bleed.
             scatter: if general.hdr { general.bloomhdrscatter } else { 1.0 },
+            feather: general.hdr.then_some(general.bloomhdrfeather),
             iterations: if general.hdr { general.bloomhdriterations } else { 2 },
         }
     });

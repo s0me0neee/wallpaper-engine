@@ -2573,6 +2573,11 @@ start almost empty and fill over about 30 s where ours start full.
 **Sharpness.** A chain runs at the layer's *authored* size, up or down, and its output is shrunk once, through mipmaps.
 Running it at the size on screen blurred 3354366708.
 
+**HDR bloom** follows `hdr_downsample.frag`: a soft threshold, and levels that add `bloomhdrscatter` times over. Two
+things are assumed, not read: the knee is `threshold × feather`, and the strength is divided by the mean weight of a
+level when that is above 1. Undivided, 23 % of 2927802976's frame is white against 0.8 % in its preview; divided, 1.5 %.
+Previews are weak references, and 2967697841 stays far darker than its own either way. A WE capture should settle it.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing

@@ -448,6 +448,9 @@ pub struct General {
     pub bloomhdrthreshold: f32,
     #[serde(default = "bloom_hdr_scatter")]
     pub bloomhdrscatter: f32,
+    /// How softly its threshold sets in.
+    #[serde(default = "bloom_hdr_feather")]
+    pub bloomhdrfeather: f32,
     #[serde(default = "bloom_hdr_iterations")]
     pub bloomhdriterations: u32,
     /// Camera parallax: root layers pushed away from a focus point by their `parallaxDepth`
@@ -506,6 +509,10 @@ fn bloom_hdr_threshold() -> f32 {
 
 fn bloom_hdr_scatter() -> f32 {
     1.619
+}
+
+fn bloom_hdr_feather() -> f32 {
+    0.1
 }
 
 fn bloom_hdr_iterations() -> u32 {
