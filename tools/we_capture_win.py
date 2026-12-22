@@ -32,8 +32,11 @@ A scene with `cameraparallax` follows the cursor, so on those the cursor is
 parked at `--cursor` (the window's centre, parallax at rest, which is what our
 renderer draws) from just before the switch to the end of the recording, and put
 back where it was afterwards; a move made meanwhile is undone and reported.
-Other scenes leave the cursor alone. `--skip-parallax` leaves parallax scenes
-out, for when the machine is in use.
+Other scenes leave the cursor alone. When the machine is in use,
+`--skip-parallax` leaves parallax scenes out, and `--free-cursor` records them
+without touching the cursor, writing where it was, as fractions of the window,
+to <id>.cursor.csv: such a clip is offset by the parallax, so it shows what a
+scene does but does not score against ours pixel for pixel.
 
 Needs: ffmpeg 8+ with `gfxcapture` (`--ffmpeg`, or on PATH), ffprobe beside it.
 """
@@ -107,7 +110,7 @@ def resolve_wallpaper(arg, workshop):
 
 
 def we_running():
-    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout.lower()
+    out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True, errors="replace").stdout.lower()
     return [exe for exe in WE_EXES if f'"{exe}"' in out]
 
 
@@ -209,6 +212,20 @@ def hold_cursor(recorder, target):
     return moves
 
 
+def watch_cursor(recorder, hwnd, path):
+    """Write the cursor's place in the window, `seconds,x,y`, whenever it moves, until the recording ends."""
+    (left, top), (right, bottom) = window_point(hwnd, (0, 0)), window_point(hwnd, (1, 1))
+    began, last = time.monotonic(), None
+    with open(path, "w") as out:
+        while recorder.poll() is None:
+            now = cursor_pos()
+            if now != last:
+                last = now
+                x, y = (now[0] - left) / max(right - left, 1), (now[1] - top) / max(bottom - top, 1)
+                out.write(f"{time.monotonic() - began:.3f},{x:.4f},{y:.4f}\n")
+            time.sleep(0.02)
+
+
 def open_wallpaper(args, project, size, log):
     """Open `project` in the pop-out: starts WE if it is not running, else switches the window's wallpaper."""
     frame = frame_size()
@@ -307,10 +324,12 @@ def capture(wallpaper, args):
         time.sleep(0.05)
     time.sleep(args.lead)
     home, moves = cursor_pos(), 0
-    if parallax:
+    if parallax and not args.free_cursor:
         user32.SetCursorPos(*window_point(hwnd, args.cursor))  # before the switch, so WE never sees it elsewhere
     open_wallpaper(args, project, size, log)
-    if parallax:
+    if parallax and args.free_cursor:
+        watch_cursor(recorder, hwnd, args.out / f"{ident}.cursor.csv")
+    elif parallax:
         moves = hold_cursor(recorder, window_point(hwnd, args.cursor))
         user32.SetCursorPos(*home)
     recorder.wait()
@@ -367,6 +386,8 @@ def main():
     parser.add_argument("--out", type=Path, default=Path("papers/_we_captures/windows_1080p"))
     parser.add_argument("--ffmpeg", default=shutil.which("ffmpeg"), help="ffmpeg with gfxcapture (default: PATH)")
     parser.add_argument("--skip-parallax", action="store_true", help="leave out scenes with cameraparallax on")
+    parser.add_argument("--free-cursor", action="store_true",
+                        help="record parallax scenes without moving the cursor, logging where it was")
     parser.add_argument("--cursor", default="0.5,0.5",
                         help="where a parallax scene's cursor is parked, as fractions of the window")
     parser.add_argument("--lead-in", default="beach",
