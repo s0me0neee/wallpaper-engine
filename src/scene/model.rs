@@ -15,7 +15,9 @@
 //! module-wide allow — every other module keeps the warning.
 #![allow(dead_code)]
 
+use crate::scene::puppet::{self, ClipEvent, ClipPose, Puppet};
 use anyhow::Result;
+use std::sync::Arc;
 use serde::{Deserialize, Deserializer, de};
 use serde_json::{Map, Value, json};
 
@@ -88,7 +90,6 @@ fn r#true() -> bool {
 /// `properties` (`project.json`'s `general.properties`), anything else to the value it was published with.
 pub fn parse_scene(bytes: &[u8], properties: &Map<String, Value>) -> Result<Scene, serde_json::Error> {
     let mut document: Value = serde_json::from_slice(bytes)?;
-    hoist_alpha_tracks(&mut document);
     hoist_text_scripts(&mut document);
     hoist_property_scripts(&mut document);
     gather_control_points(&mut document);
@@ -151,19 +152,6 @@ const DRIVER_KEYS: [&str; 5] = ["user", "script", "scriptproperties", "animation
 /// (`scene_example4`'s cloud opacity is 0.3 here and 0.2 there; ⟦Horror⟧ hides
 /// its album widget behind a `media` checkbox that ships unticked). Script- and
 /// animation-driven values are simply frozen at their published value.
-/// Copy each object's `alpha` keyframe track somewhere `strip_driven_values`
-/// will not eat it.
-///
-/// The strip below replaces every driven value with the static one under it,
-/// which is right for a user setting or a script but throws away a track that
-/// genuinely varies. Alpha is the one that changes what is on screen rather
-/// than how it looks: `scene_example8`'s intro watermark fades 1 → 0 over its
-/// first seven seconds, and frozen at its published 1.0 it would sit on the
-/// wallpaper forever.
-/// Where `hoist_alpha_tracks` parks the track, and the key `strip_driven_values`
-/// leaves alone.
-const HOISTED_TRACK: &str = "alphatrack";
-
 /// Where `hoist_text_scripts` parks a text layer's script and its properties.
 const HOISTED_SCRIPT: &str = "textscript";
 const HOISTED_SCRIPT_PROPERTIES: &str = "textscriptproperties";
@@ -214,10 +202,14 @@ fn hoist_property_scripts(node: &mut Value) {
             Value::Object(map) => {
                 // Keyframes likewise: 150 tracks in 26 library scenes, only 42 of them on `alpha` —
                 // 3438699689 opens by sliding two black bars (`origin`) off a frame faded up from black.
-                // A value that carries a script as well is the script's: it gets the value to work with.
-                if let Some(track) = map.get("animation").filter(|track| track.is_object() && !map.contains_key("script")) {
-                    tracks.push(json!({ "path": path, "track": track }));
-                    return;
+                // A value can carry a script as well (91 in the library): the script starts, stops and scrubs the
+                // track through `getAnimation()` and has the last word on the value.
+                let scripted = map.get("script").is_some_and(Value::is_string);
+                if let Some(track) = map.get("animation").filter(|track| track.is_object()) {
+                    tracks.push(json!({ "path": path, "track": track, "scripted": scripted }));
+                    if !scripted {
+                        return;
+                    }
                 }
                 if let Some(Value::String(script)) = map.get("script") {
                     let mut entry = Map::new();
@@ -233,7 +225,7 @@ fn hoist_property_scripts(node: &mut Value) {
                     return;
                 }
                 for (key, value) in map {
-                    if key != HOISTED_TRACK && key != HOISTED_SCRIPT && key != HOISTED_SCRIPT_PROPERTIES {
+                    if key != HOISTED_SCRIPT && key != HOISTED_SCRIPT_PROPERTIES {
                         collect(value, &if path.is_empty() { key.clone() } else { format!("{path}.{key}") }, out, tracks);
                     }
                 }
@@ -258,22 +250,6 @@ fn hoist_property_scripts(node: &mut Value) {
         }
         if !tracks.is_empty() {
             map.insert(HOISTED_PROPERTY_TRACKS.to_string(), Value::Array(tracks));
-        }
-    }
-}
-
-fn hoist_alpha_tracks(node: &mut Value) {
-    let Some(objects) = node.get_mut("objects").and_then(Value::as_array_mut) else {
-        return;
-    };
-    for object in objects {
-        let Some(map) = object.as_object_mut() else { continue };
-        let track = map
-            .get("alpha")
-            .and_then(|alpha| alpha.get("animation"))
-            .cloned();
-        if let Some(track) = track {
-            map.insert(HOISTED_TRACK.to_string(), track);
         }
     }
 }
@@ -319,12 +295,11 @@ fn strip_driven_values(node: &mut Value, properties: &Map<String, Value>) {
             // An explicit `null` means "not set" to Wallpaper Engine; dropping it lets the field's default apply.
             map.retain(|_, value| !value.is_null());
             for (key, value) in map.iter_mut() {
-                // `hoist_alpha_tracks` put a keyframe track here precisely so
-                // it would survive; every control point in it carries `frame`,
-                // which is itself a driver key, so stripping would collapse the
-                // whole track to a list of bare numbers. So would the tracks
-                // `hoist_property_scripts` parked.
-                if key == HOISTED_TRACK || key == HOISTED_PROPERTY_TRACKS {
+                // `hoist_property_scripts` put the keyframe tracks here precisely
+                // so they would survive; every control point in one carries
+                // `frame`, which is itself a driver key, so stripping would
+                // collapse the whole track to a list of bare numbers.
+                if key == HOISTED_PROPERTY_TRACKS {
                     continue;
                 }
                 strip_driven_values(value, properties);
@@ -610,10 +585,6 @@ pub struct Object {
 
     #[serde(default = "one")]
     pub alpha: f32,
-    /// The `alpha` keyframe track, preserved by `hoist_alpha_tracks` from the
-    /// driver object `strip_driven_values` would otherwise flatten.
-    #[serde(default)]
-    pub alphatrack: Option<Track>,
     #[serde(default = "vec3_one")]
     pub color: Vec3,
     #[serde(default = "one")]
@@ -636,6 +607,12 @@ pub struct Object {
     /// inside the model's `*_puppet.mdl`; `rate` scales playback speed.
     #[serde(default)]
     pub animationlayers: Vec<AnimationLayer>,
+    /// The layer's puppet, once `scene::load` parsed it: for an object that plays clips or that others hang from.
+    #[serde(skip)]
+    pub puppet: Option<Arc<Puppet>>,
+    /// The layer's texture when that is an animated one, filled in by `scene::load` too.
+    #[serde(skip)]
+    pub sheet: Option<Arc<crate::tex::Sheet>>,
 }
 
 /// One scripted value (`hoist_property_scripts`): where it sits in the object, its source, the
@@ -651,7 +628,11 @@ pub struct PropertyScript {
 }
 
 #[derive(Debug, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "scene.json's own switches, one field each")]
 pub struct AnimationLayer {
+    /// What a script's `getAnimationLayer` calls it.
+    #[serde(default)]
+    pub name: String,
     /// The baked clip's id inside the puppet `.mdl`.
     #[serde(default)]
     pub animation: Option<u32>,
@@ -659,11 +640,34 @@ pub struct AnimationLayer {
     pub rate: f32,
     #[serde(default = "r#true")]
     pub visible: bool,
+    #[serde(default = "one")]
+    pub blend: f32,
+    #[serde(default)]
+    pub additive: bool,
+    /// Fade in over `blendtime` seconds when it starts, and out before it ends.
+    #[serde(default)]
+    pub blendin: bool,
+    #[serde(default)]
+    pub blendout: bool,
+    #[serde(default)]
+    pub blendtime: f32,
 }
 
-/// The first playable puppet clip bound to an object, if any.
-pub fn visible_animation_layer(object: &Object) -> Option<&AnimationLayer> {
-    object.animationlayers.iter().find(|layer| layer.visible)
+/// The clips `object` plays `time` seconds in, as published: every visible one, bottom first.
+pub fn published_clips(object: &Object, puppet: &Puppet, time: f32) -> Vec<ClipPose> {
+    object
+        .animationlayers
+        .iter()
+        .filter(|layer| layer.visible)
+        .filter_map(|layer| {
+            let animation = match layer.animation {
+                Some(id) => puppet::clip(puppet, id),
+                None => puppet.animations.first(),
+            }?;
+            let frame = puppet::frame_at(animation, time, layer.rate);
+            Some(ClipPose { id: animation.id, frame, blend: layer.blend, additive: layer.additive })
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, Deserialize)]
@@ -735,9 +739,8 @@ pub fn is_text(object: &Object) -> bool {
 
 /// A keyframe track: one channel per component (`c0`..`c2`), so a vector property animates each on its own.
 ///
-/// The control points carry bezier tangents (`back`/`front`) which are
-/// ignored — the segments in the corpus are straight ramps, and a linear read
-/// of a straight ramp is exact.
+/// The control points carry bezier tangents (`back`/`front`), and 233 of the library's 541 segments bend
+/// by more than 2 % of their own rise.
 #[derive(Debug, Clone, Deserialize)]
 pub struct Track {
     #[serde(default)]
@@ -759,14 +762,35 @@ pub struct Track {
 pub struct PropertyTrack {
     pub path: String,
     pub track: Track,
+    /// A script drives the value too, and what it makes of the track is the value.
+    #[serde(default)]
+    pub scripted: bool,
 }
 
-#[derive(Debug, Clone, Copy, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
 pub struct Keyframe {
     #[serde(default)]
     pub frame: f32,
     #[serde(default)]
     pub value: f32,
+    /// Towards the key before.
+    #[serde(default)]
+    pub back: Tangent,
+    /// Towards the key after.
+    #[serde(default)]
+    pub front: Tangent,
+}
+
+/// A bezier handle, relative to its key: `x` as a fraction of the segment (never past its other end), `y` in
+/// the value's units.
+#[derive(Debug, Clone, Copy, Default, Deserialize)]
+pub struct Tangent {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default)]
+    pub x: f32,
+    #[serde(default)]
+    pub y: f32,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -781,11 +805,31 @@ pub struct TrackOptions {
     /// Waits at its first frame until something plays it — a script, or the cursor (a hover animation).
     #[serde(default)]
     pub startpaused: bool,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub events: Vec<ClipEvent>,
+    /// The sibling value whose animation this one belongs to, and plays with.
+    #[serde(default)]
+    pub parent: Option<TrackLink>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct TrackLink {
+    pub key: String,
 }
 
 impl Default for TrackOptions {
     fn default() -> Self {
-        TrackOptions { fps: track_fps(), length: 0.0, mode: String::new(), startpaused: false }
+        TrackOptions {
+            fps: track_fps(),
+            length: 0.0,
+            mode: String::new(),
+            startpaused: false,
+            name: String::new(),
+            events: Vec::new(),
+            parent: None,
+        }
     }
 }
 
@@ -793,13 +837,26 @@ fn track_fps() -> f32 {
     60.0
 }
 
-/// Sample `track`'s first channel at `seconds`, or `None` when it has no keyframes.
-pub fn sample_track(track: &Track, seconds: f32) -> Option<f32> {
-    sample_channel(track, 0, seconds)
+/// The frame `track` is on `seconds` in, when no script plays it.
+pub fn frame_at(track: &Track, seconds: f32) -> f32 {
+    if track.options.startpaused {
+        return 0.0;
+    }
+    let frame = seconds * track.options.fps.max(1e-3);
+    let length = track.options.length;
+    match track.options.mode.as_str() {
+        _ if length <= 0.0 => frame,
+        "single" => frame.min(length),
+        "mirror" => {
+            let cycle = frame.rem_euclid(length * 2.0);
+            if cycle <= length { cycle } else { length * 2.0 - cycle }
+        }
+        _ => frame.rem_euclid(length),
+    }
 }
 
-/// Sample channel `channel` (0..=2) of `track` at `seconds`, or `None` when that channel has no keyframes.
-pub fn sample_channel(track: &Track, channel: usize, seconds: f32) -> Option<f32> {
+/// Sample channel `channel` (0..=2) of `track` at `frame`, or `None` when that channel has no keyframes.
+pub fn sample_channel(track: &Track, channel: usize, frame: f32) -> Option<f32> {
     let keys = match channel {
         0 => &track.c0,
         1 => &track.c1,
@@ -807,30 +864,37 @@ pub fn sample_channel(track: &Track, channel: usize, seconds: f32) -> Option<f32
     };
     let first = keys.first()?;
     let last = keys.last()?;
-    let seconds = if track.options.startpaused { 0.0 } else { seconds };
-    let mut frame = seconds * track.options.fps.max(1e-3);
-    if track.options.mode != "single" && track.options.length > 0.0 {
-        frame = frame.rem_euclid(track.options.length);
-    }
-
     if frame <= first.frame {
         return Some(first.value);
     }
     if frame >= last.frame {
         return Some(last.value);
     }
-    for pair in keys.windows(2) {
-        let [a, b] = pair else { continue };
-        if frame >= a.frame && frame <= b.frame {
-            let span = b.frame - a.frame;
-            if span <= 0.0 {
-                return Some(b.value);
-            }
-            let t = (frame - a.frame) / span;
-            return Some(a.value + (b.value - a.value) * t);
-        }
+    let pair = keys.windows(2).find(|pair| frame <= pair[1].frame)?;
+    let (a, b) = (pair[0], pair[1]);
+    let span = b.frame - a.frame;
+    Some(if span <= 0.0 { b.value } else { ease(a, b, (frame - a.frame) / span) })
+}
+
+/// The value `x` of the way (0..1) from key `a` to key `b`, along the bezier their tangents bend.
+fn ease(a: Keyframe, b: Keyframe, x: f32) -> f32 {
+    if !a.front.enabled && !b.back.enabled {
+        return a.value + (b.value - a.value) * x;
     }
-    Some(last.value)
+    let handle = |tangent: Tangent| if tangent.enabled { (tangent.x, tangent.y) } else { (0.0, 0.0) };
+    let ((front_x, front_y), (back_x, back_y)) = (handle(a.front), handle(b.back));
+    let (x1, x2) = (front_x.clamp(0.0, 1.0), (1.0 + back_x).clamp(0.0, 1.0));
+    let bezier = |p0: f32, p1: f32, p2: f32, p3: f32, t: f32| {
+        let u = 1.0 - t;
+        u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
+    };
+    // With both handles inside the segment `x` only ever grows with `t`, so halving finds it.
+    let (mut low, mut high) = (0.0f32, 1.0f32);
+    for _ in 0..24 {
+        let middle = f32::midpoint(low, high);
+        if bezier(0.0, x1, x2, 1.0, middle) < x { low = middle } else { high = middle }
+    }
+    bezier(a.value, a.value + front_y, b.value + back_y, b.value, f32::midpoint(low, high))
 }
 
 /// Wallpaper Engine's own default point size for a text layer.
@@ -1044,6 +1108,40 @@ pub fn base_refracts(material: &Material) -> bool {
 mod tests {
     use super::*;
 
+    /// `track`'s first channel, `seconds` in.
+    fn sample(track: &Track, seconds: f32) -> Option<f32> {
+        sample_channel(track, 0, frame_at(track, seconds))
+    }
+
+    #[test]
+    fn a_tangent_bends_the_segment_it_leaves() {
+        // 3438699689's sliding bars: 230 units over 58 frames, eased by handles that overlap.
+        let key = |frame, value, back, front| Keyframe { frame, value, back, front };
+        let tangent = |x, y| Tangent { enabled: true, x, y };
+        let straight = [key(0.0, 0.0, Tangent::default(), Tangent::default()), key(58.0, 230.0, Tangent::default(), Tangent::default())];
+        let eased = [key(0.0, 0.0, Tangent::default(), tangent(0.5, 0.0)), key(58.0, 230.0, tangent(-0.5, 0.0), Tangent::default())];
+        let at = |keys: &[Keyframe], frame| {
+            let track = Track { c0: keys.to_vec(), c1: Vec::new(), c2: Vec::new(), options: TrackOptions::default(), relative: false };
+            sample_channel(&track, 0, frame).unwrap()
+        };
+        assert!((at(&straight, 14.5) - 57.5).abs() < 1e-3);
+        assert!((at(&eased, 29.0) - 115.0).abs() < 0.01, "an even ease crosses the middle on time");
+        assert!(at(&eased, 14.5) < 40.0, "and sets off slowly, got {}", at(&eased, 14.5));
+        assert_eq!((at(&eased, 0.0), at(&eased, 58.0)), (0.0, 230.0));
+    }
+
+    #[test]
+    fn a_value_with_a_script_and_a_track_keeps_both() {
+        let scene = parse_published(
+            br#"{"objects":[{"image":"models/a.json","scale":{"value":"1 1 1","script":"export function init(v) {}",
+                "animation":{"c0":[{"frame":0,"value":0}],"options":{"name":"pop","startpaused":true}}}}]}"#,
+        )
+        .unwrap();
+        let object = &scene.objects[0];
+        assert_eq!((object.scripts.len(), object.tracks.len()), (1, 1));
+        assert!(object.tracks[0].scripted && object.tracks[0].track.options.name == "pop");
+    }
+
     fn parse_published(bytes: &[u8]) -> Result<Scene, serde_json::Error> {
         parse_scene(bytes, &Map::new())
     }
@@ -1160,13 +1258,13 @@ mod tests {
         )
         .unwrap();
 
-        let track = scene.objects[0].alphatrack.as_ref().expect("the track must survive");
+        let track = &scene.objects[0].tracks[0].track;
         assert_eq!(track.c0.len(), 2);
         // `scene_example8`'s intro watermark fades over seven seconds; halfway
         // in it is half gone, and past the end it stays gone.
-        assert!((sample_track(track, 0.0).unwrap() - 1.0).abs() < 1e-6);
-        assert!((sample_track(track, 3.5).unwrap() - 0.5).abs() < 1e-3);
-        assert!((sample_track(track, 30.0).unwrap() - 0.0).abs() < 1e-6);
+        assert!((sample(track, 0.0).unwrap() - 1.0).abs() < 1e-6);
+        assert!((sample(track, 3.5).unwrap() - 0.5).abs() < 1e-3);
+        assert!((sample(track, 30.0).unwrap() - 0.0).abs() < 1e-6);
     }
 
     #[test]
@@ -1180,9 +1278,9 @@ mod tests {
         )
         .unwrap();
 
-        let track = scene.objects[0].alphatrack.as_ref().expect("the track must survive");
+        let track = &scene.objects[0].tracks[0].track;
         // At 2.5s a one-second loop is halfway through its second repeat.
-        assert!((sample_track(track, 2.5).unwrap() - 0.5).abs() < 1e-3);
+        assert!((sample(track, 2.5).unwrap() - 0.5).abs() < 1e-3);
     }
 
     #[test]
@@ -1244,9 +1342,9 @@ mod tests {
         assert_eq!(object.scripts[0].initial, Value::from(1));
         assert_eq!(object.tracks[0].path, "origin");
         let track = &object.tracks[0].track;
-        assert_eq!(sample_channel(track, 0, 0.5), Some(-6.0));
-        assert_eq!(sample_channel(track, 1, 0.5), Some(5.0));
-        assert_eq!(sample_channel(track, 2, 0.5), None);
+        assert_eq!(sample_channel(track, 0, frame_at(track, 0.5)), Some(-6.0));
+        assert_eq!(sample_channel(track, 1, frame_at(track, 0.5)), Some(5.0));
+        assert_eq!(sample_channel(track, 2, frame_at(track, 0.5)), None);
     }
 
     #[test]

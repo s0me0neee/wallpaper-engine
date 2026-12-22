@@ -208,12 +208,13 @@ fn run_layer_chain(
     time: f32,
 ) -> Result<(RgbaImage, Vec<String>)> {
     let effects: Vec<(usize, &Effect)> = layer.object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
-    let base = ChainBase { image: &layer.image, texel_scale: layer.texel_scale, id: layer.object.id };
+    let (image, texel_scale) = layer.warp.as_ref().map_or((&layer.image, layer.texel_scale), |flat| (&flat.image, flat.texel_scale));
+    let base = ChainBase { image, texel_scale, id: layer.object.id };
     let chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
         .context("preparing the effect chain")?;
     let target = chain.render_with(&gpu.gl, None, finished, &[], time).context("running the effect chain")?;
     let image = capture::read_rgba(&gpu.gl, target.framebuffer, target.width, target.height)?;
-    Ok((image, chain.skipped))
+    Ok((layer.warp.as_ref().map_or_else(|| image.clone(), |flat| flat.warp.raster(&image)), chain.skipped))
 }
 
 /// One compiled effect pass: everything about it is fixed once prepared —

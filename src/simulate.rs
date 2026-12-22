@@ -22,6 +22,7 @@ use crate::pkg::Archive;
 use crate::render::{bloom, capture, particles, pass, skin, timer, yuv};
 use crate::scene::compose::{self, StaticItem};
 use crate::scene::model::{self, Blend, Scene};
+use crate::scene::puppet::ClipPose;
 use crate::scene::{particle, scripting, text, video};
 use crate::scene::render::{self, EffectChain};
 use crate::shader::shim;
@@ -33,6 +34,7 @@ use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval
 use glutin_winit::{DisplayBuilder, GlWindow};
 use image::RgbaImage;
 use raw_window_handle::HasWindowHandle;
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::CString;
@@ -122,9 +124,12 @@ struct Scripted {
     layers: Vec<scripting::LayerState>,
     /// The value of each script not bound to a layer field, by binding.
     values: Vec<serde_json::Value>,
+    bloom: Option<scripting::SceneBloom>,
     /// Every object's anchor as prepared, and as the scripts have it now.
     base: Vec<compose::Anchor>,
     now: Vec<compose::Anchor>,
+    /// `(child, parent)` for each object hung from a puppet's bone, which it follows (`compose::attachments`).
+    hung: Vec<(usize, usize)>,
     reported: bool,
     stopped: bool,
 }
@@ -133,17 +138,40 @@ impl Scripted {
     /// `None` when nothing in the scene moves by script or by a track `simulate` does not already play.
     fn new(host: Option<scripting::ScriptHost>, scene: &Scene) -> Option<Self> {
         let tracked = scene.objects.iter().flat_map(|object| &object.tracks).any(|track| track.path != "alpha");
-        (host.is_some() || tracked).then(|| Scripted {
+        let hung = compose::attachments(&scene.objects);
+        (host.is_some() || tracked || !hung.is_empty()).then(|| Scripted {
             host,
             clock: 0.0,
             layers: Vec::new(),
             values: Vec::new(),
+            bloom: None,
             base: compose::resolve_anchors(scene),
             now: compose::resolve_anchors(scene),
+            hung,
             reported: false,
             stopped: false,
         })
     }
+}
+
+/// The clips `object` plays at `time`: what its scripts left them at, or as published in a scene without any.
+fn clips_of<'l>(layers: &'l [scripting::LayerState], object_index: usize, object: &model::Object, time: f32) -> Cow<'l, [ClipPose]> {
+    match (layers.get(object_index), &object.puppet) {
+        (Some(state), _) => Cow::Borrowed(&state.clips),
+        (None, Some(puppet)) => Cow::Owned(model::published_clips(object, puppet, time)),
+        (None, None) => Cow::Borrowed(&[]),
+    }
+}
+
+/// The frame track `track` of object `object_index` is on at `time`: where the scripts have it, or by the clock.
+fn track_frame(layers: &[scripting::LayerState], object_index: usize, index: usize, track: &model::Track, time: f32) -> f32 {
+    let played = layers.get(object_index).and_then(|state| state.tracks.get(index));
+    played.copied().unwrap_or_else(|| model::frame_at(track, time))
+}
+
+/// The tracks that have the last word on their values, with their indices: those no script drives too.
+fn plain_tracks(object: &model::Object) -> impl Iterator<Item = (usize, &model::PropertyTrack)> {
+    object.tracks.iter().enumerate().filter(|(_, track)| !track.scripted)
 }
 
 /// Where and how strongly a layer lands this frame.
@@ -158,6 +186,9 @@ struct Placement {
 enum LiveKind {
     /// A plain image layer: texture uploaded once, never changes.
     Image,
+    /// An animated texture: `static_scene.items[item]`'s sheet, cut and re-uploaded at `size` whenever the frame
+    /// it is on differs from `shown`.
+    Sheet { item: usize, shown: usize, size: (u32, u32) },
     /// A text layer whose string a script drives (a clock): redrawn in `style` into `frame`'s box whenever
     /// the script's string differs from `shown`. The rect follows the string, since it covers the ink too.
     Text { style: Box<text::Style>, shown: String, frame: text::Frame },
@@ -411,6 +442,16 @@ impl LayerTextures {
     }
 }
 
+/// A keyframed uniform of a layer's chain.
+struct UniformTrack {
+    /// Its place in `Object::tracks`.
+    index: usize,
+    track: model::Track,
+    pass: usize,
+    uniform: String,
+    published: Vec<f32>,
+}
+
 /// One scene layer, in z-order, with everything the redraw loop needs.
 struct LiveLayer {
     kind: LiveKind,
@@ -425,8 +466,8 @@ struct LiveLayer {
     /// Scripted `constantshadervalues`: `(script binding, compiled pass, uniform)`, fed from
     /// `Scripted::values` each frame.
     uniform_scripts: Vec<(usize, usize, String)>,
-    /// Keyframed `constantshadervalues`: `(compiled pass, uniform, track, published value)`.
-    uniform_tracks: Vec<(usize, String, model::Track, Vec<f32>)>,
+    /// Keyframed `constantshadervalues`.
+    uniform_tracks: Vec<UniformTrack>,
     additive: bool,
     /// The layer's own effect chain, compiled once. `None` if it has no effects.
     chain: Option<EffectChain>,
@@ -449,10 +490,10 @@ struct LiveLayer {
     /// the entire field about the canvas centre instead of about the emitter —
     /// that rotation belongs in the placement and is applied there.
     roll: f32,
-    /// A keyframe track on the layer's alpha, and the static value already
+    /// A keyframe track on the layer's alpha (and its place in `Object::tracks`), and the static value already
     /// baked into its pixels — the compositor multiplies by their ratio so a
     /// fading layer fades. `scene_example8`'s intro watermark is one.
-    alpha_track: Option<model::Track>,
+    alpha_track: Option<(usize, model::Track)>,
     alpha_static: f32,
     /// The scene's camera shake as it moves this layer, when the scene shakes.
     camera: Option<LayerShake>,
@@ -486,9 +527,10 @@ impl LayerShake {
 }
 
 /// The layer's alpha multiplier at `time`, relative to what is baked in.
-fn track_alpha(layer: &LiveLayer, time: f32) -> f32 {
-    let Some(track) = &layer.alpha_track else { return 1.0 };
-    let Some(value) = model::sample_track(track, time) else { return 1.0 };
+fn track_alpha(layer: &LiveLayer, time: f32, layers: &[scripting::LayerState]) -> f32 {
+    let Some((index, track)) = &layer.alpha_track else { return 1.0 };
+    let frame = track_frame(layers, layer.object_index, *index, track, time);
+    let Some(value) = model::sample_channel(track, 0, frame) else { return 1.0 };
     (value / layer.alpha_static.max(1e-3)).clamp(0.0, 1.0)
 }
 
@@ -511,7 +553,7 @@ fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_u
 /// its anchor (parents included), rolled by the change in roll, and faded by its scripted alpha over the
 /// alpha baked into its pixels.
 fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, px_per_unit: f32) -> Placement {
-    let mut place = Placement { rect: layer.rect, roll: layer.roll, alpha: track_alpha(layer, time) };
+    let mut place = Placement { rect: layer.rect, roll: layer.roll, alpha: track_alpha(layer, time, scripted.map_or(&[], |scripted| scripted.layers.as_slice())) };
     let Some(scripted) = scripted else { return place };
     let (Some(base), Some(now)) = (scripted.base.get(layer.object_index), scripted.now.get(layer.object_index)) else {
         return place;
@@ -540,6 +582,11 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
         new_height.round().max(1.0) as i32,
     );
     place.rect = rect;
+    // Scaled to nothing, it draws nothing: the rectangle's one-pixel floor left a tick where 3438699689's seconds bar
+    // is empty.
+    if now.scale.x.abs().min(now.scale.y.abs()) < 1e-6 {
+        place.alpha = 0.0;
+    }
     place.roll = layer.roll + (now.roll - base.roll);
     place
 }
@@ -592,9 +639,10 @@ fn particle_overrides(scripted: &Scripted, scene: &Scene, object_index: usize, t
             _ => false,
         };
     };
-    for model::PropertyTrack { path, track } in &object.tracks {
+    for (index, model::PropertyTrack { path, track, .. }) in plain_tracks(object) {
         if let Some(field) = path.strip_prefix("instanceoverride.") {
-            set(field, &|channel| model::sample_channel(track, channel, time), track.relative);
+            let frame = track_frame(&scripted.layers, object_index, index, track, time);
+            set(field, &|channel| model::sample_channel(track, channel, frame), track.relative);
         }
     }
     if let Some(host) = &scripted.host {
@@ -609,17 +657,15 @@ fn particle_overrides(scripted: &Scripted, scene: &Scene, object_index: usize, t
 
 /// The keyframed `constantshadervalues` of `object` that `chain` compiled a pass for, each with its
 /// published value to be relative to.
-fn uniform_tracks(chain: &EffectChain, object: &model::Object) -> Vec<(usize, String, model::Track, Vec<f32>)> {
-    object
-        .tracks
-        .iter()
-        .filter_map(|model::PropertyTrack { path, track }| {
+fn uniform_tracks(chain: &EffectChain, object: &model::Object) -> Vec<UniformTrack> {
+    plain_tracks(object)
+        .filter_map(|(index, model::PropertyTrack { path, track, .. })| {
             let parts: Vec<&str> = path.split('.').collect();
             let ["effects", effect, "passes", pass, "constantshadervalues", key] = parts.as_slice() else { return None };
             let targets = chain.uniform_targets(effect.parse().ok()?, pass.parse().ok()?, key);
-            Some(targets.into_iter().filter_map(move |(compiled, uniform)| {
-                let published = chain.uniform_value(compiled, &uniform)?;
-                Some((compiled, uniform, track.clone(), published))
+            Some(targets.into_iter().filter_map(move |(pass, uniform)| {
+                let published = chain.uniform_value(pass, &uniform)?;
+                Some(UniformTrack { index, track: track.clone(), pass, uniform, published })
             }))
         })
         .flatten()
@@ -641,6 +687,14 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
     scripted.clock = time;
     let layers = &scripted.layers;
     let vector = |v: [f32; 3]| model::Vec3 { x: v[0], y: v[1], z: v[2] };
+    let bones: HashMap<usize, Option<(f32, f32, f32)>> = scripted
+        .hung
+        .iter()
+        .map(|&(child, parent)| {
+            let clips = clips_of(layers, parent, &scene.objects[parent], time);
+            (child, compose::attachment_place(&scene.objects, child, parent, Some(&clips)))
+        })
+        .collect();
     scripted.now = compose::anchors_from(&scene.objects, compose::Parallax::of(scene), |index, object| {
         let mut node = match layers.get(index) {
             Some(state) => compose::Node {
@@ -648,33 +702,37 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
                 scale: vector(state.scale),
                 roll: state.angles[2],
                 visible: state.visible,
-                bone: object.attached,
+                bone: None,
+                depth: model::Vec3 { x: state.depth[0], y: state.depth[1], z: 0.0 },
             },
             None => compose::Node::of(object),
         };
-        apply_tracks(&mut node, object, time);
+        node.bone = bones.get(&index).copied().flatten();
+        apply_tracks(&mut node, object, |track, keys| track_frame(layers, index, track, keys, time));
         node
     });
 }
 
-/// An object's `origin`, `scale` and `angles` keyframes at `time`, over whatever its node already holds.
-fn apply_tracks(node: &mut compose::Node, object: &model::Object, time: f32) {
-    let sample = |value: &mut model::Vec3, published: model::Vec3, track: &model::Track| {
+/// An object's `origin`, `scale` and `angles` keyframes at the `frame` each is on, over whatever its node
+/// already holds.
+fn apply_tracks(node: &mut compose::Node, object: &model::Object, frame: impl Fn(usize, &model::Track) -> f32) {
+    let sample = |value: &mut model::Vec3, published: model::Vec3, index: usize, track: &model::Track| {
+        let frame = frame(index, track);
         for (channel, (component, base)) in
             [(&mut value.x, published.x), (&mut value.y, published.y), (&mut value.z, published.z)].into_iter().enumerate()
         {
-            if let Some(sample) = model::sample_channel(track, channel, time) {
+            if let Some(sample) = model::sample_channel(track, channel, frame) {
                 *component = if track.relative { base + sample } else { sample };
             }
         }
     };
-    for model::PropertyTrack { path, track } in &object.tracks {
+    for (index, model::PropertyTrack { path, track, .. }) in plain_tracks(object) {
         match path.as_str() {
-            "origin" => sample(&mut node.origin, object.origin, track),
-            "scale" => sample(&mut node.scale, object.scale, track),
+            "origin" => sample(&mut node.origin, object.origin, index, track),
+            "scale" => sample(&mut node.scale, object.scale, index, track),
             "angles" => {
                 let mut angles = model::Vec3 { z: node.roll, ..object.angles };
-                sample(&mut angles, object.angles, track);
+                sample(&mut angles, object.angles, index, track);
                 node.roll = angles.z;
             }
             _ => {}
@@ -726,6 +784,7 @@ fn step_scripts(scripted: &mut Scripted, host: &scripting::ScriptHost, scene: &S
                 }
                 scripted.layers = frame.layers;
                 scripted.values = frame.values;
+                scripted.bloom = frame.bloom;
             }
             Err(error) => {
                 println!("  scripts stopped: {error:#}");
@@ -1126,16 +1185,13 @@ impl App<'_> {
             // `image` is the layer's t=0 pixels, which a chain compiles against
             // and a texture ring is sized from. A GPU particle layer has
             // neither, so it carries only the size its backdrop would need.
-            let (image, size, rect, blend, kind, object, texel_scale) = match item {
+            let (image, size, rect, blend, mut kind, object, texel_scale) = match item {
                 StaticItem::Image(layer) => {
-                    if let Some(error) = &layer.warp_error {
-                        swap_note(
-                            &mut omissions,
-                            &format!("{}: keyframe animation not applied", model::label(layer.object)),
-                            format!("{}: puppet warp skipped ({error})", model::label(layer.object)),
-                        );
-                    }
-                    let kind = image_kind(gl, archive, assets, layer)?;
+                    note_warp_error(&mut omissions, layer);
+                    let kind = match &layer.object.sheet {
+                        Some(_) => LiveKind::Sheet { item: index, shown: 0, size: layer.image.dimensions() },
+                        None => image_kind(gl, archive, assets, layer, scene)?,
+                    };
                     let (image, texel_scale) = chain_image(layer, &kind);
                     let rect = rect_of(layer.left, layer.top, &layer.image);
                     (Some(image.clone()), layer.image.dimensions(), rect, layer.blend, kind, layer.object, texel_scale)
@@ -1159,7 +1215,7 @@ impl App<'_> {
                     // alpha track scales the layer as a whole, so both need the
                     // system on a layer of its own before it meets the frame.
                     let layered =
-                        system.object.color_blend_mode != 0 || system.object.alphatrack.is_some();
+                        system.object.color_blend_mode != 0 || plain_tracks(system.object).any(|(_, track)| track.path == "alpha");
                     let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered)?;
                     (None, (static_scene.width, static_scene.height), full_rect, system.blend, kind, system.object, (1.0, 1.0))
                 }
@@ -1170,7 +1226,9 @@ impl App<'_> {
                 }
             };
 
-            let chain = image.as_ref().and_then(|image| {
+            let flat = if let StaticItem::Puppet(puppet) = item { compose::chain_base(puppet) } else { None };
+            let base = flat.as_ref().map(|(image, scale)| (image, *scale)).or(image.as_ref().map(|image| (image, texel_scale)));
+            let chain = base.and_then(|(image, texel_scale)| {
                 compile_chain(
                     gl,
                     archive,
@@ -1185,7 +1243,7 @@ impl App<'_> {
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);
 
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
-            let textures = layer_textures(gl, image.as_ref(), &kind)?;
+            let textures = layer_textures(gl, image.as_ref(), &mut kind)?;
             let backdrop = blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?;
             let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index, &kind));
             layers.push(LiveLayer {
@@ -1208,13 +1266,27 @@ impl App<'_> {
                 blend_mode: object.color_blend_mode,
                 backdrop,
                 roll: item_roll(item),
-                alpha_track: object.alphatrack.clone(),
+                alpha_track: plain_tracks(object)
+                    .find(|(_, track)| track.path == "alpha")
+                    .map(|(index, track)| (index, track.track.clone())),
                 alpha_static: object.alpha,
                 camera,
             });
         }
 
         Ok(Built { layers, omissions, particle_scale: gpu_scale })
+    }
+}
+
+/// Say that a layer's puppet was not warped, and why, in place of the static pass's note about it.
+fn note_warp_error(omissions: &mut [String], layer: &compose::StaticImage) {
+    if let Some(error) = &layer.warp_error {
+        let name = model::label(layer.object);
+        swap_note(
+            omissions,
+            &format!("{name}: keyframe animation not applied"),
+            format!("{name}: puppet warp skipped ({error})"),
+        );
     }
 }
 
@@ -1229,7 +1301,7 @@ fn static_scene_effects(static_scene: Option<&compose::StaticScene<'_>>) -> usiz
 /// effect resolution when that is smaller, and the compositor stretches its output into the rect on screen.
 fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i RgbaImage, (f32, f32)) {
     match &layer.effect {
-        Some((image, scale)) if matches!(kind, LiveKind::Image) => (image, *scale),
+        Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. }) => (image, *scale),
         _ => (&layer.image, layer.texel_scale),
     }
 }
@@ -1243,7 +1315,11 @@ fn drawn_image(item: &StaticItem, image: Option<RgbaImage>) -> Option<RgbaImage>
 }
 
 /// A layer's texture: uploaded once for a still image, a re-uploaded ring for anything that changes.
-fn layer_textures(gl: &glow::Context, image: Option<&RgbaImage>, kind: &LiveKind) -> Result<Option<LayerTextures>> {
+fn layer_textures(gl: &glow::Context, image: Option<&RgbaImage>, kind: &mut LiveKind) -> Result<Option<LayerTextures>> {
+    // Its later frames are cut to whichever size the layer turned out to be drawn or chained at.
+    if let (LiveKind::Sheet { size, .. }, Some(image)) = (&mut *kind, image) {
+        *size = image.dimensions();
+    }
     Ok(match image {
         Some(image) if matches!(kind, LiveKind::Image) => Some(LayerTextures::once(gl, image)?),
         // Drawn into in place every frame, so one texture is the whole ring.
@@ -1259,10 +1335,21 @@ fn layer_textures(gl: &glow::Context, image: Option<&RgbaImage>, kind: &LiveKind
 }
 
 /// What a static image layer needs per frame: nothing, the frame beneath it, or its video.
-fn image_kind(gl: &glow::Context, archive: &mut Archive, assets: Option<&Path>, layer: &compose::StaticImage) -> Result<LiveKind> {
+fn image_kind(
+    gl: &glow::Context,
+    archive: &mut Archive,
+    assets: Option<&Path>,
+    layer: &compose::StaticImage,
+    scene: &Scene,
+) -> Result<LiveKind> {
     let label = model::label(layer.object);
-    if layer.object.scripts.iter().any(|script| script.path == "text")
-        && let Some(frame) = layer.text
+    // Its own script, or any other's: 3689822347 writes its day and date from the script on their group.
+    let driven = || {
+        let writes_text = |object: &model::Object| object.scripts.iter().any(|script| script.script.contains(".text"));
+        layer.object.scripts.iter().any(|script| script.path == "text") || scene.objects.iter().any(writes_text)
+    };
+    if let Some(frame) = layer.text
+        && driven()
         && let Ok(style) = text::style(archive, assets, layer.object)
     {
         let shown = layer.object.text.clone().unwrap_or_default();
@@ -1626,7 +1713,7 @@ fn layer_output(
     state: &State,
     layer: &LiveLayer,
     finished: &HashMap<i64, glow::Texture>,
-    values: &[serde_json::Value],
+    scripted: Option<&Scripted>,
     time: f32,
 ) -> Result<Option<glow::Texture>> {
     let Some(textures) = &layer.textures else { return Ok(None) };
@@ -1636,23 +1723,25 @@ fn layer_output(
         && layer.drawn.get()
         && let Some(output) = chain.output()
     {
-        return Ok(Some(output.texture));
+        return Ok(Some(skinned(state, layer, output.texture)));
     }
-    // A static image's chain keeps its baked-in base; a puppet or
-    // particle layer's image changed this frame, so re-feed it.
+    // A static image's chain keeps its baked-in base, and a puppet's the flat texture its mesh draws after;
+    // a text or particle layer's image changed this frame, so re-feed it.
     let base = match &layer.kind {
-        LiveKind::Image => None,
-        LiveKind::Composition { region } => Some(region.texture),
-        LiveKind::Text { .. } => Some(textures.current()),
-        LiveKind::Puppet { .. } | LiveKind::Video { .. } | LiveKind::Particle { .. } | LiveKind::ParticleGpu { .. } => {
+        LiveKind::Image | LiveKind::Puppet { .. } => None,
+        LiveKind::Composition { region, .. } => Some(region.texture),
+        LiveKind::Text { .. } | LiveKind::Sheet { .. } => Some(textures.current()),
+        LiveKind::Video { .. } | LiveKind::Particle { .. } | LiveKind::ParticleGpu { .. } => {
             Some(textures.current())
         }
     };
-    let tracked = layer.uniform_tracks.iter().map(|(pass, uniform, track, published)| {
+    let (layers, values) = scripted.map_or((&[][..], &[][..]), |scripted| (&scripted.layers, &scripted.values));
+    let tracked = layer.uniform_tracks.iter().map(|UniformTrack { index, track, pass, uniform, published }| {
+        let frame = track_frame(layers, layer.object_index, *index, track, time);
         let value = published
             .iter()
             .enumerate()
-            .map(|(channel, &base)| match model::sample_channel(track, channel, time) {
+            .map(|(channel, &base)| match model::sample_channel(track, channel, frame) {
                 Some(sample) if track.relative => base + sample,
                 Some(sample) => sample,
                 None => base,
@@ -1667,13 +1756,20 @@ fn layer_output(
     let uniforms: Vec<(usize, String, Vec<f32>)> = tracked.chain(scripted).collect();
     let target = chain.render_with(&state.gl, base, finished, &uniforms, time)?;
     layer.drawn.set(true);
-    Ok(Some(target.texture))
+    Ok(Some(skinned(state, layer, target.texture)))
 }
 
-/// Whether `chain`'s output never changes: a still image, no `g_Time`, no scripted or keyframed uniform,
+/// A layer's processed pixels as they go on the canvas: a puppet's drawn through its mesh, any other's as they are.
+fn skinned(state: &State, layer: &LiveLayer, processed: glow::Texture) -> glow::Texture {
+    let LiveKind::Puppet { skin, .. } = &layer.kind else { return processed };
+    skin::draw(&state.gl, skin, Some(processed), [1.0; 3], 1.0);
+    skin.target.texture
+}
+
+/// Whether `chain`'s output never changes: a still image or a puppet's flat texture, no `g_Time`, no scripted or keyframed uniform,
 /// no other layer sampled. Such a chain is drawn once.
 fn still_chain(layer: &LiveLayer, chain: &EffectChain) -> bool {
-    matches!(layer.kind, LiveKind::Image)
+    matches!(layer.kind, LiveKind::Image | LiveKind::Puppet { .. })
         && !chain.animated()
         && layer.uniform_scripts.is_empty()
         && layer.uniform_tracks.is_empty()
@@ -1701,6 +1797,18 @@ fn shows(layer: &LiveLayer, scripted: Option<&Scripted>, time: f32, px_per_unit:
     visible && placement(layer, time, scripted, px_per_unit).alpha > 0.0
 }
 
+/// The bloom this frame: as published, unless a script has changed it. Scripts reach the plain pair, which an HDR
+/// scene does not read.
+fn bloom_now(published: bloom::Settings, scene: &Scene, scripted: Option<&Scripted>) -> Option<bloom::Settings> {
+    match scripted.and_then(|scripted| scripted.bloom) {
+        None => scene.general.bloom.then_some(published),
+        Some(driven) if scene.general.hdr => driven.on.then_some(published),
+        Some(driven) => {
+            driven.on.then_some(bloom::Settings { strength: driven.strength, threshold: driven.threshold, ..published })
+        }
+    }
+}
+
 /// Returns `true` when the caller should close the window (the debug dump hook
 /// asks for this after writing its frame).
 fn redraw(app: &mut App, time: f32) -> Result<bool> {
@@ -1724,13 +1832,12 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
     mark(state, || "clear".to_string());
     pass::clear_target(&state.gl, &state.composite, state.background);
 
-    let script_values: &[serde_json::Value] = scripted.as_ref().map_or(&[], |scripted| scripted.values.as_slice());
     // A layer another chain samples is finished first, so the chain sampling it sees this frame's pixels.
     let mut finished: HashMap<i64, glow::Texture> = HashMap::new();
     for &index in &state.sampled_order {
         let layer = &state.layers[index];
         mark(state, || format!("{} chain", layer.name));
-        if let Some(texture) = layer_output(state, layer, &finished, script_values, time)? {
+        if let Some(texture) = layer_output(state, layer, &finished, scripted.as_ref(), time)? {
             finished.insert(layer.id, texture);
         }
     }
@@ -1768,20 +1875,22 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         mark(state, || format!("{} chain", layer.name));
         let source = match finished.get(&layer.id) {
             Some(&texture) => texture,
-            None => match layer_output(state, layer, &finished, script_values, time)? {
+            None => match layer_output(state, layer, &finished, scripted.as_ref(), time)? {
                 Some(texture) => texture,
                 None => continue,
             },
         };
         mark(state, || format!("{} composite", layer.name));
-        composite_one(state, layer, source, place, false);
+        composite_one(state, layer, source, place, matches!(layer.kind, LiveKind::Puppet { .. }));
     }
 
     // Scene bloom runs over the finished stack, the way WE post-processes the
     // whole frame rather than any one layer.
-    if let Some((compiled, settings)) = &state.bloom {
+    if let Some((compiled, settings)) = &state.bloom
+        && let Some(settings) = bloom_now(*settings, scene, scripted.as_ref())
+    {
         mark(state, || "bloom".to_string());
-        bloom::apply(&state.gl, compiled, &state.composite, *settings);
+        bloom::apply(&state.gl, compiled, &state.composite, settings);
     }
 
     // The camera acts on the finished frame, after every layer and the bloom,
@@ -1910,7 +2019,11 @@ fn refresh_layers(
             }
             Some(Refreshed::Mesh(mesh)) => {
                 if let LiveKind::Puppet { skin, .. } = &layer.kind {
-                    skin::draw(&state.gl, skin, &mesh.positions, mesh.tint, mesh.alpha);
+                    skin::pose(&state.gl, skin, &mesh.positions, mesh.alphas.as_deref());
+                    // With a chain, `layer_output` draws it once the chain has run.
+                    if layer.chain.is_none() {
+                        skin::draw(&state.gl, skin, None, mesh.tint, mesh.alpha);
+                    }
                 }
                 shapes.push(None);
             }
@@ -1954,6 +2067,20 @@ fn refresh_one(
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
         LiveKind::Image | LiveKind::Composition { .. } => Ok(None),
+        LiveKind::Sheet { item, shown, size } => {
+            let StaticItem::Image(image) = &static_scene.items[*item] else {
+                unreachable!("a Sheet LiveKind always points at an Image item")
+            };
+            let Some(sheet) = &image.object.sheet else { return Ok(None) };
+            let wanted = texts.get(layer.object_index).and_then(|state| state.sheet).unwrap_or_else(|| sheet.frame_at(time));
+            if wanted == *shown {
+                return Ok(None);
+            }
+            *shown = wanted;
+            let cell = compose::sheet_frame(image, sheet, wanted, *size)
+                .with_context(|| format!("cutting frame {wanted} of {}'s texture", layer.name))?;
+            Ok(Some(Refreshed::Image(cell, layer.rect)))
+        }
         LiveKind::Text { style, shown, frame } => {
             let wanted = texts.get(layer.object_index).and_then(|state| state.text.as_ref());
             let Some(wanted) = wanted.filter(|wanted| *wanted != shown && text::drawable(wanted)) else {
@@ -1979,7 +2106,8 @@ fn refresh_one(
             let StaticItem::Puppet(puppet) = &static_scene.items[*item] else {
                 unreachable!("a Puppet LiveKind always points at a Puppet item")
             };
-            Ok(Some(Refreshed::Mesh(compose::warp_mesh(puppet, time))))
+            let clips = clips_of(texts, layer.object_index, puppet.object, time);
+            Ok(Some(Refreshed::Mesh(compose::warp_mesh(puppet, &clips))))
         }
         LiveKind::ParticleGpu { placement, preset_path, presets, table, cache, .. } => {
             if let Some(overrides) = overrides {
@@ -2099,6 +2227,7 @@ fn report_layer_roster(layers: &[LiveLayer]) {
         let kind = match layer.kind {
             LiveKind::Image => "image",
             LiveKind::Text { .. } => "text",
+            LiveKind::Sheet { .. } => "sheet",
             LiveKind::Video { .. } => "video",
             LiveKind::Composition { .. } => "composition",
             LiveKind::Puppet { .. } => "puppet",

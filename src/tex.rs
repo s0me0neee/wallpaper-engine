@@ -31,7 +31,7 @@
 //!     uint32 sheet_width          \_ v3 only
 //!     uint32 sheet_height         /
 //!     repeat frame_count times:
-//!         uint32 frame_number
+//!         uint32 image               which of the container's images holds the cell
 //!         float  seconds
 //!         float  x, y             |- int32 in v1, and in a different order
 //!         float  width            |
@@ -52,6 +52,7 @@ use std::{
     fs::File,
     io::{BufReader, BufWriter, Read, Seek},
     path::{Path, PathBuf},
+    sync::OnceLock,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -131,6 +132,8 @@ pub struct Mipmap {
 
 /// One cell of an animated texture, in pixels of the whole sheet.
 pub struct Frame {
+    /// Which of the texture's images holds it: 3448877775 spreads 151 cells of 1500x1500 over seven.
+    pub image: usize,
     pub seconds: f32,
     pub x: f32,
     pub y: f32,
@@ -349,7 +352,7 @@ fn parse_frames<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Vec<Frame>> {
 
     let mut frames = Vec::with_capacity(frame_count as usize);
     for _ in 0..frame_count {
-        let _frame_number = reader.u32()?;
+        let image = reader.u32()? as usize;
         let seconds = reader.f32()?;
         // v1 stores the rect as integers, and puts height last after two words
         // whose purpose is unknown; v2 and v3 keep that order in floats.
@@ -364,7 +367,7 @@ fn parse_frames<R: Read + Seek>(reader: &mut Reader<R>) -> Result<Vec<Frame>> {
             let (_unknown_a, _unknown_b) = (reader.f32()?, reader.f32()?);
             (x, y, width, reader.f32()?)
         };
-        frames.push(Frame { seconds, x, y, width, height });
+        frames.push(Frame { image, seconds, x, y, width, height });
     }
     Ok(frames)
 }
@@ -377,6 +380,124 @@ pub fn is_video(tex: &Tex) -> bool {
 /// A video texture's mp4, which is the whole of its single mipmap.
 pub fn video_bytes(tex: &Tex) -> Result<Vec<u8>> {
     Ok(mipmap_pixels(largest_mipmap(tex)?)?.into_owned())
+}
+
+/// Whether the `.tex` starting with `head` (its first 64 bytes will do) carries a frame table.
+pub fn is_animated(head: &[u8]) -> bool {
+    // Two 9-byte magics, then `format` and `flags`.
+    head.get(22..26).is_some_and(|flags| flags[0] & 4 != 0)
+}
+
+/// An animated texture as a layer plays it: each cell is decoded when it is asked for. Whole, 3448877775's
+/// sheet would be 1.5 GB of pixels.
+pub struct Sheet {
+    tex: Tex,
+    pages: Vec<OnceLock<Option<Page>>>,
+    /// One cycle; the library's sheets give every frame the same share of it.
+    pub seconds: f32,
+}
+
+/// One image of a sheet, as far decoded as it can be while still being cut cheaply.
+enum Page {
+    /// Pixels or 4x4 blocks in the texture's own format, out of their LZ4 wrapper.
+    Stored(Vec<u8>),
+    Decoded(image::RgbaImage),
+}
+
+impl std::fmt::Debug for Sheet {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Sheet").field("frames", &self.tex.frames.len()).field("seconds", &self.seconds).finish_non_exhaustive()
+    }
+}
+
+impl Sheet {
+    /// `None` for a texture that is not animated.
+    pub fn new(tex: Tex) -> Option<Sheet> {
+        if tex.frames.is_empty() || is_video(&tex) {
+            return None;
+        }
+        let pages = tex.images.iter().map(|_| OnceLock::new()).collect();
+        let seconds = tex.frames.iter().map(|frame| frame.seconds).sum();
+        Some(Sheet { tex, pages, seconds })
+    }
+
+    pub fn frames(&self) -> usize {
+        self.tex.frames.len()
+    }
+
+    /// The frame it shows `time` seconds in.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a share of a cycle times a count of at most 4096, floored"
+    )]
+    pub fn frame_at(&self, time: f32) -> usize {
+        if self.seconds <= 0.0 {
+            return 0;
+        }
+        ((time / self.seconds).rem_euclid(1.0) * self.frames() as f32) as usize % self.frames()
+    }
+
+    /// Frame `index`, wrapped into range.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "cell corners are texture pixel coordinates, checked against the page"
+    )]
+    pub fn cell(&self, index: usize) -> Result<image::RgbaImage> {
+        let frame = &self.tex.frames[index % self.frames()];
+        let [x, y, width, height] = [frame.x, frame.y, frame.width, frame.height].map(|side| side.max(0.0).round() as usize);
+        let mipmap = self.tex.images.get(frame.image).and_then(|mipmaps| mipmaps.first()).context("a frame of an image the sheet lacks")?;
+        let page = self.pages[frame.image]
+            .get_or_init(|| {
+                if self.tex.embedded_ext().is_some() {
+                    decode_rgba(&self.tex, mipmap).ok().map(Page::Decoded)
+                } else {
+                    mipmap_pixels(mipmap).ok().map(|payload| Page::Stored(payload.into_owned()))
+                }
+            })
+            .as_ref()
+            .context("the sheet's image does not decode")?;
+        let crop = |image: &image::RgbaImage, x: usize, y: usize| -> Result<image::RgbaImage> {
+            let [x, y, width, height] = [x, y, width, height].map(|side| u32::try_from(side).unwrap_or(u32::MAX));
+            let fits = |at: u32, side: u32, whole: u32| side > 0 && at.checked_add(side).is_some_and(|end| end <= whole);
+            if !fits(x, width, image.width()) || !fits(y, height, image.height()) {
+                bail!("a {width}x{height} cell at {x},{y} is outside its {:?} image", image.dimensions());
+            }
+            Ok(image::imageops::crop_imm(image, x, y, width, height).to_image())
+        };
+        let payload = match page {
+            Page::Decoded(image) => return crop(image, x, y),
+            Page::Stored(payload) => payload,
+        };
+        // Only the blocks (or pixels) under the cell, copied out as a small texture of their own.
+        let (block, bytes) = match (self.tex.format.block_format(), self.tex.format) {
+            (Some(format), _) => (4, format.compressed_size(4, 4)),
+            (None, Format::Rgba8888) => (1, 4),
+            (None, Format::Rg88) => (1, 2),
+            (None, _) => (1, 1),
+        };
+        let (left, top) = (x / block, y / block);
+        let (right, bottom) = ((x + width).div_ceil(block), (y + height).div_ceil(block));
+        let stride = mipmap.width.div_ceil(block);
+        if right > stride {
+            bail!("a {width}x{height} cell at {x},{y} is outside its {}x{} image", mipmap.width, mipmap.height);
+        }
+        let mut data = Vec::with_capacity((right - left) * (bottom - top) * bytes);
+        for row in top..bottom {
+            let row = payload.get((row * stride + left) * bytes..(row * stride + right) * bytes);
+            data.extend_from_slice(row.context("a cell runs past the end of its image")?);
+        }
+        let small = Mipmap {
+            width: (right - left) * block,
+            height: (bottom - top) * block,
+            decompressed_size: data.len(),
+            data,
+            lz4_compressed: false,
+        };
+        crop(&decode_padded(&self.tex, &small)?, x - left * block, y - top * block)
+    }
 }
 
 /// Decompress a mipmap payload, returning it borrowed when already plain.

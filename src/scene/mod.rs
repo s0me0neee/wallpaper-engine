@@ -23,6 +23,6 @@ pub fn load(archive: &mut crate::pkg::Archive, properties: &serde_json::Map<Stri
         .read("scene.json")
         .context("the package has no scene.json")?;
     let mut scene = model::parse_scene(&bytes, properties).context("parsing scene.json")?;
-    compose::resolve_attachments(archive, &mut scene);
+    compose::resolve_moving_parts(archive, &mut scene);
     Ok(scene)
 }

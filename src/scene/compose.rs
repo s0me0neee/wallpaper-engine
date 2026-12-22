@@ -12,6 +12,7 @@ use super::model::{
     self, Blend, Material, Model, Object, Orthographic, Scene, Vec3, base_blend, base_texture,
     is_image, is_particle, is_sound, is_text,
 };
+use super::puppet::ClipPose;
 use super::{particle, puppet, text, video};
 use crate::{export::Resolution, pkg::Archive, render::bloom, tex};
 use anyhow::{Context, Result, bail};
@@ -19,6 +20,7 @@ use glam::{Vec2, Vec3 as GVec3};
 use image::{Rgba, RgbaImage, imageops};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A finished still, plus what could not be represented in it.
 pub struct Composite {
@@ -54,6 +56,15 @@ pub struct PreparedLayer<'a> {
     pub texel_scale: (f32, f32),
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
+    /// For a puppet with effects, whose chain runs before the warp.
+    pub warp: Option<Box<Unwarped>>,
+}
+
+/// A puppet's `chain_base`, its texel scale, and the mesh that draws what the chain makes of it.
+pub struct Unwarped {
+    pub image: RgbaImage,
+    pub texel_scale: (f32, f32),
+    pub warp: Warp,
 }
 
 /// A scene resolved as far as a plain flatten can take it: the output canvas
@@ -128,6 +139,8 @@ pub struct StaticImage<'a> {
     pub video: Option<Vec<u8>>,
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
+    /// Which way round `image` was turned (`mirror`), for the frames that follow it.
+    pub mirror: Anchor,
     /// For a layer with effects drawn larger than WE runs them: its pixels at WE's effect resolution and
     /// their texel scale. `simulate` runs the chain over these and stretches the result into the layer's
     /// rect, as WE does, rather than over `image` (ex8's 3x clouds: 4x the pixels through two blur passes).
@@ -162,15 +175,15 @@ fn effect_size(pixels: (u32, u32), texel_scale: (f32, f32)) -> Option<((u32, u32
 /// re-skin it at a new time without touching the archive again.
 pub struct StaticPuppet<'a> {
     pub object: &'a Object,
-    pub puppet: puppet::Puppet,
+    pub puppet: Arc<puppet::Puppet>,
     /// Source texture, untinted — the tint is re-applied after each raster.
     pub texture: RgbaImage,
-    pub animation: Option<u32>,
-    pub rate: f32,
     /// Rest-rectangle extent and top-left, in canvas pixels.
     pub rect_px: (f32, f32),
     pub rect_left: f32,
     pub rect_top: f32,
+    /// How far past the rest rectangle the raster reaches on each side, in rectangles (`warp_margin`).
+    pub margin: (f32, f32),
     /// See `StaticImage::texel_scale`.
     pub texel_scale: (f32, f32),
     /// Where the layer sits, for `mirror` to flip each fresh raster by.
@@ -306,6 +319,10 @@ fn layer_texture(archive: &mut Archive, object: &Object) -> Result<Option<LayerT
     // Material texture names are relative to `materials/` and carry no
     // extension, so `masks/foo` means `materials/masks/foo.tex`.
     let texture_path = format!("materials/{name}.tex");
+    if let Some(sheet) = &object.sheet {
+        let first = sheet.cell(0).with_context(|| format!("cutting the first frame of {texture_path}"))?;
+        return Ok(Some(LayerTexture { image: first, puppet: model.puppet, blend: base_blend(&material), video: None }));
+    }
     let bytes = archive
         .read(&texture_path)
         .with_context(|| format!("reading the texture of {:?}", object.name))?;
@@ -434,11 +451,13 @@ pub struct Node {
     pub visible: bool,
     /// The parent bone this node hangs from (`Object::attached`), applied before its own origin.
     pub bone: Option<(f32, f32, f32)>,
+    /// Camera parallax weight, which only a root's is read of. 3497488774 re-centres all of its layers' from a script.
+    pub depth: Vec3,
 }
 
 impl Node {
     pub fn of(object: &Object) -> Self {
-        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, visible: object.visible, bone: object.attached }
+        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, visible: object.visible, bone: object.attached, depth: object.parallax_depth }
     }
 }
 
@@ -468,7 +487,8 @@ impl Parallax {
             .then_some(Parallax { amount: general.cameraparallaxamount, focus: centre })
     }
 
-    fn push(self, node: &mut Node, depth: Vec3) {
+    fn push(self, node: &mut Node) {
+        let depth = node.depth;
         node.origin.x += self.amount * depth.x * (node.origin.x - self.focus.0);
         node.origin.y += self.amount * depth.y * (node.origin.y - self.focus.1);
     }
@@ -551,7 +571,6 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
         let mut chain = vec![node(index, object)];
         let mut seen = HashSet::from([index]);
         let mut cursor = object.parent;
-        let mut root = object;
         while let Some(parent_index) = cursor.and_then(|id| index_of.get(&id).copied()) {
             if !seen.insert(parent_index) {
                 break;
@@ -559,10 +578,9 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
             let parent = &objects[parent_index];
             chain.push(node(parent_index, parent));
             cursor = parent.parent;
-            root = parent;
         }
         if let (Some(parallax), Some(top)) = (parallax, chain.last_mut()) {
-            parallax.push(top, root.parallax_depth);
+            parallax.push(top);
         }
 
         let mut anchor = Anchor::default();
@@ -682,6 +700,7 @@ fn static_composition<'a>(
         texel_scale: texel_scale(canvas, if fullscreen { (1.0, 1.0) } else { (anchor.scale.x, anchor.scale.y) }),
         video: None,
         roll: anchor.roll,
+        mirror: *anchor,
         effect: None,
         text: None,
     })
@@ -725,6 +744,7 @@ fn static_text<'a>(
         texel_scale: texel_scale(canvas, (anchor.scale.x, anchor.scale.y)),
         video: None,
         roll: anchor.roll,
+        mirror: *anchor,
         effect: None,
     })
 }
@@ -797,6 +817,7 @@ fn static_solid<'a>(
         texel_scale: scale,
         video: None,
         roll: anchor.roll,
+        mirror: *anchor,
         effect,
         text: None,
     })
@@ -833,8 +854,13 @@ fn omissions_for(object: &Object) -> Vec<String> {
 /// defaults, so which pair to read follows `hdr` — `scene_example8` writes
 /// 0.12/0.55 for HDR and stock 2.0/0.65 for the other, and reading the wrong
 /// one drives the bloom sixteen times too hard.
-fn scene_bloom(general: &model::General) -> Option<bloom::Settings> {
-    let settings = general.bloom.then(|| {
+///
+/// Settings also come back for a scene that only a script turns it on for (3497488774, at night); `simulate` asks
+/// the scripts each frame.
+fn scene_bloom(scene: &Scene) -> Option<bloom::Settings> {
+    let general = &scene.general;
+    let scripted = || scene.objects.iter().flat_map(|object| &object.scripts).any(|script| script.script.contains("thisScene.bloom"));
+    let settings = (general.bloom || scripted()).then(|| {
         let (strength, threshold) = if general.hdr {
             (general.bloomhdrstrength, general.bloomhdrthreshold)
         } else {
@@ -904,6 +930,18 @@ fn background_pixel(scene: &Scene) -> Rgba<u8> {
 /// that. Puppet motion in practice is a few percent; 30% is comfortably safe.
 const WARP_PAD: f32 = 0.3;
 
+/// The margin `puppet` needs per axis: `WARP_PAD` past the rest rectangle, or past the mesh where it is bound
+/// outside it. 3490034653's petals lie up to three half-widths away from the layer that carries them.
+fn warp_margin(puppet: &puppet::Puppet, object: &Object) -> (f32, f32) {
+    let (u_slope, u_intercept, v_slope, v_intercept) = puppet::rect_map(puppet, object.size.map(|size| (size.x, size.y)));
+    let beyond = |at: f32| (-at).max(at - 1.0);
+    let (x, y) = puppet.vertices.iter().fold((0.0_f32, 0.0_f32), |(x, y), vertex| {
+        (x.max(beyond(u_slope * vertex.x + u_intercept)), y.max(beyond(v_slope * vertex.y + v_intercept)))
+    });
+    // Past this a stray vertex would only cost memory.
+    (x.min(4.0) + WARP_PAD, y.min(4.0) + WARP_PAD)
+}
+
 /// Round a scene-unit extent to a whole pixel count, floored at 1.
 #[expect(
     clippy::cast_possible_truncation,
@@ -961,15 +999,15 @@ fn static_image_or_puppet<'a>(
     // A puppet layer replaces the flat scale with a skinned-mesh deformation
     // re-run every frame; keep the parsed mesh rather than the flat image.
     let mut warp_error = None;
-    if let (Some(path), Some(clip)) = (puppet_path.as_deref(), model::visible_animation_layer(object)) {
-        match load_puppet_mesh(archive, path) {
+    // With no clip as well: 3490034653's fallen petals have none, and their mesh alone lays the three pieces apart.
+    if let Some(path) = puppet_path.as_deref() {
+        match object.puppet.clone().map_or_else(|| load_puppet_mesh(archive, path).map(Arc::new), Ok) {
             Ok(puppet) => {
                 return Ok(Some(StaticItem::Puppet(StaticPuppet {
                     object,
+                    margin: warp_margin(&puppet, object),
                     puppet,
                     texture,
-                    animation: clip.animation,
-                    rate: clip.rate,
                     rect_px: (extent_x * canvas.scale, extent_y * canvas.scale),
                     rect_left,
                     rect_top,
@@ -1005,36 +1043,80 @@ fn static_image_or_puppet<'a>(
         texel_scale: scale,
         video,
         roll: anchor.roll,
+        mirror: *anchor,
         effect,
         text: None,
     })))
 }
 
-/// Fill in `Object::attached` for every object hung from a bone of its parent puppet. Without it a part
-/// attached to a bone sits at the parent's origin instead: 3492627662's hair hung from `头发` dropped a whole
-/// head lower than WE draws it, and its hand from `手臂` floated off the fan.
-pub fn resolve_attachments(archive: &mut Archive, scene: &mut Scene) {
-    let index_of: HashMap<i64, usize> = scene.objects.iter().enumerate().map(|(index, object)| (object.id, index)).collect();
-    let mut puppets: HashMap<usize, Option<puppet::Puppet>> = HashMap::new();
-    for child in 0..scene.objects.len() {
-        let (Some(bone), Some(parent)) = (scene.objects[child].attachment.clone(), scene.objects[child].parent) else {
-            continue;
-        };
-        let Some(&parent) = index_of.get(&parent) else { continue };
-        let mesh = puppets.entry(parent).or_insert_with(|| {
-            let path = scene.objects[parent].image.clone()?;
-            let model: Model = crate::json::from_slice(&archive.read(&path).ok()?).ok()?;
-            load_puppet_mesh(archive, model.puppet.as_deref()?).ok()
-        });
-        let clip = model::visible_animation_layer(&scene.objects[parent]).and_then(|layer| layer.animation);
-        let rest = mesh.as_ref().and_then(|mesh| puppet::attachment_rest(mesh, &bone, clip));
-        if std::env::var_os("SIMULATE_TRACE").is_some() {
-            eprintln!("    attachment {} -> {bone}: {:?}", model::label(&scene.objects[child]), rest.map(|rest| (rest.tx, rest.ty)));
+/// Parse what the scene's layers move with, which its scripts play too: the puppets it animates or hangs
+/// something from (`Object::puppet`) and the animated textures (`Object::sheet`). Then find where each attached
+/// object rests (`Object::attached`): without that a part attached to a bone sits at the parent's origin
+/// instead, and 3492627662's hair hung from `头发` dropped a whole head lower than WE draws it, and its hand
+/// from `手臂` floated off the fan.
+///
+/// Whatever will not parse is left out here; `prepare_static` meets the same error and reports it.
+pub fn resolve_moving_parts(archive: &mut Archive, scene: &mut Scene) {
+    let hung_from: HashSet<i64> =
+        scene.objects.iter().filter(|object| object.attachment.is_some()).filter_map(|object| object.parent).collect();
+    let mut puppets: HashMap<String, Option<Arc<puppet::Puppet>>> = HashMap::new();
+    let mut sheets: HashMap<String, Option<Arc<tex::Sheet>>> = HashMap::new();
+    for object in &mut scene.objects {
+        let Some(image) = object.image.clone() else { continue };
+        if !object.animationlayers.is_empty() || hung_from.contains(&object.id) {
+            let puppet = puppets.entry(image.clone()).or_insert_with_key(|image| {
+                let model: Model = crate::json::from_slice(&archive.read(image).ok()?).ok()?;
+                load_puppet_mesh(archive, model.puppet.as_deref()?).ok().map(Arc::new)
+            });
+            object.puppet.clone_from(puppet);
         }
-        if let Some(rest) = rest {
-            scene.objects[child].attached = Some((rest.tx, rest.ty, rest.b.atan2(rest.a)));
-        }
+        let sheet = sheets.entry(image).or_insert_with_key(|image| load_sheet(archive, image));
+        object.sheet.clone_from(sheet);
     }
+    for (child, parent) in attachments(&scene.objects) {
+        let rest = attachment_place(&scene.objects, child, parent, None);
+        if std::env::var_os("SIMULATE_TRACE").is_some() {
+            eprintln!("    attachment {} -> {:?}: {rest:?}", model::label(&scene.objects[child]), scene.objects[child].attachment);
+        }
+        scene.objects[child].attached = rest;
+    }
+}
+
+/// Every `(child, parent)` pair, by index, where the child hangs from a bone of the parent.
+pub fn attachments(objects: &[Object]) -> Vec<(usize, usize)> {
+    let index_of: HashMap<i64, usize> = objects.iter().enumerate().map(|(index, object)| (object.id, index)).collect();
+    let hung = |(index, object): (usize, &Object)| {
+        object.attachment.as_ref()?;
+        Some((index, *index_of.get(&object.parent?)?))
+    };
+    objects.iter().enumerate().filter_map(hung).collect()
+}
+
+/// Where `child`'s attachment point sits in its parent while the parent plays `clips`, or as published at the
+/// first frame: `(x, y, roll)`.
+pub fn attachment_place(objects: &[Object], child: usize, parent: usize, clips: Option<&[ClipPose]>) -> Option<(f32, f32, f32)> {
+    let puppet = objects[parent].puppet.as_ref()?;
+    let published = clips.is_none().then(|| model::published_clips(&objects[parent], puppet, 0.0));
+    let at = puppet::attachment(puppet, objects[child].attachment.as_ref()?, clips.or(published.as_deref())?)?;
+    Some((at.tx, at.ty, at.b.atan2(at.a)))
+}
+
+/// The animated texture behind an image layer's model, if that is what it has.
+fn load_sheet(archive: &mut Archive, model_path: &str) -> Option<Arc<tex::Sheet>> {
+    let model: Model = crate::json::from_slice(&archive.read(model_path).ok()?).ok()?;
+    let material: Material = crate::json::from_slice(&archive.read(&model.material).ok()?).ok()?;
+    let path = format!("materials/{}.tex", base_texture(&material)?);
+    if !tex::is_animated(&archive.read_head(&path, 64).ok()?) {
+        return None;
+    }
+    tex::Sheet::new(tex::parse_bytes(&archive.read(&path).ok()?).ok()?).map(Arc::new)
+}
+
+/// Frame `index` of an animated layer at `size`: placed, tinted and mirrored as its first one was.
+pub fn sheet_frame(layer: &StaticImage, sheet: &tex::Sheet, index: usize, size: (u32, u32)) -> Result<RgbaImage> {
+    let mut image = scaled_tinted(layer.object, sheet.cell(index)?, size.0, size.1);
+    mirror(&mut image, &layer.mirror);
+    Ok(image)
 }
 
 /// Read and parse a puppet `.mdl`, rejecting an empty mesh.
@@ -1047,37 +1129,76 @@ fn load_puppet_mesh(archive: &mut Archive, puppet_path: &str) -> Result<puppet::
     Ok(puppet)
 }
 
+/// A puppet's mesh deformed at one time, ready to draw a texture through.
+pub struct Warp {
+    puppet: Arc<puppet::Puppet>,
+    positions: Vec<(f32, f32)>,
+    alphas: Option<Vec<f32>>,
+    /// `puppet::rect_map`: model space to the rest rectangle.
+    map: (f32, f32, f32, f32),
+    rect_px: (f32, f32),
+    margin: (f32, f32),
+    mirror: Anchor,
+}
+
+impl Warp {
+    fn of(item: &StaticPuppet, time: f32) -> Self {
+        let clips = model::published_clips(item.object, &item.puppet, time);
+        Warp {
+            puppet: item.puppet.clone(),
+            positions: puppet::deform(&item.puppet, &puppet::skin_transforms(&item.puppet, &clips)),
+            alphas: puppet::vertex_alphas(&item.puppet, &clips),
+            map: puppet::rect_map(&item.puppet, item.object.size.map(|size| (size.x, size.y))),
+            rect_px: item.rect_px,
+            margin: item.margin,
+            mirror: item.mirror,
+        }
+    }
+
+    /// Rasterize the mesh through `texture`, over the rest rectangle plus its margin.
+    pub fn raster(&self, texture: &RgbaImage) -> RgbaImage {
+        let ((u_slope, u_intercept, v_slope, v_intercept), rect_px, margin) = (self.map, self.rect_px, self.margin);
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "layer extents are at most a few thousand px")]
+        let (out_w, out_h) = (
+            ((rect_px.0 * (1.0 + 2.0 * margin.0)).ceil() as u32).clamp(1, 16384),
+            ((rect_px.1 * (1.0 + 2.0 * margin.1)).ceil() as u32).clamp(1, 16384),
+        );
+        // A deformed vertex lands at its model position in the rest rectangle, offset by the pad.
+        let place = |x: f32, y: f32| -> (f32, f32) {
+            let u = u_slope * x + u_intercept;
+            let v = v_slope * y + v_intercept;
+            ((margin.0 + u) * rect_px.0, (margin.1 + v) * rect_px.1)
+        };
+        let mut image = puppet::rasterize(&self.puppet, &self.positions, self.alphas.as_deref(), texture, out_w, out_h, place);
+        mirror(&mut image, &self.mirror);
+        image
+    }
+}
+
 /// Skin `item`'s mesh at `time` and rasterize it through the source texture —
 /// the whole of a puppet layer's per-frame work, touching no files. Returns the
 /// deformed image (covering the rest rectangle plus a margin) and its canvas
 /// top-left.
 pub fn warp_frame(item: &StaticPuppet, time: f32) -> (RgbaImage, i64, i64) {
-    let skins = puppet::skin_transforms(&item.puppet, item.animation, time, item.rate);
-    let positions = puppet::deform(&item.puppet, &skins);
-    let (u_slope, u_intercept, v_slope, v_intercept) =
-        puppet::rect_map(&item.puppet, item.object.size.map(|size| (size.x, size.y)));
-
-    let rect_px = item.rect_px;
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "layer extents are at most a few thousand px")]
-    let (out_w, out_h) = (
-        ((rect_px.0 * (1.0 + 2.0 * WARP_PAD)).ceil() as u32).clamp(1, 16384),
-        ((rect_px.1 * (1.0 + 2.0 * WARP_PAD)).ceil() as u32).clamp(1, 16384),
-    );
-
-    // A deformed vertex lands at its model position in the rest rectangle, offset by the pad.
-    let place = |x: f32, y: f32| -> (f32, f32) {
-        let u = u_slope * x + u_intercept;
-        let v = v_slope * y + v_intercept;
-        ((WARP_PAD + u) * rect_px.0, (WARP_PAD + v) * rect_px.1)
-    };
-
-    let mut image = puppet::rasterize(&item.puppet, &positions, &item.texture, out_w, out_h, place);
-    mirror(&mut image, &item.mirror);
+    let mut image = Warp::of(item, time).raster(&item.texture);
     apply_tint(&mut image, item.object.color, item.object.brightness, item.object.alpha);
 
-    let left = round_to_i64(item.rect_left - WARP_PAD * rect_px.0);
-    let top = round_to_i64(item.rect_top - WARP_PAD * rect_px.1);
+    let left = round_to_i64(item.rect_left - item.margin.0 * item.rect_px.0);
+    let top = round_to_i64(item.rect_top - item.margin.1 * item.rect_px.1);
     (image, left, top)
+}
+
+/// What a puppet's effect chain runs over, if it has effects, and its texel scale: the flat, tinted texture, filling the layer's
+/// rectangle. The mesh then draws the chain's output.
+///
+/// The masks are painted over the layer's rectangle, so they fit the flat texture and not the deformed raster with
+/// its margin. Native WE agrees on the order: 3448877775's character, whose hair sways by a masked `waterwaves`,
+/// scores 31.3 dB this way against 25.5 with the effects run over the warped layer.
+pub fn chain_base(item: &StaticPuppet) -> Option<(RgbaImage, (f32, f32))> {
+    model::visible_effects(item.object).next()?;
+    let shown = to_pixel_size(item.rect_px.0, item.rect_px.1);
+    let ((width, height), scale) = effect_size(shown, item.texel_scale).unwrap_or((shown, item.texel_scale));
+    Some((scaled_tinted(item.object, item.texture.clone(), width, height), scale))
 }
 
 /// A puppet's mesh deformed at one time, for the GPU to draw instead of `warp_frame` rasterizing it.
@@ -1085,25 +1206,26 @@ pub struct WarpMesh {
     /// Each vertex's `(x, y)` in output pixels from the top-left, mirrored as `warp_frame` mirrors; the
     /// output's size and place on the canvas are `warp_frame`'s, which never change frame to frame.
     pub positions: Vec<f32>,
+    /// Each vertex's opacity, when a clip playing fades some bone (`puppet::vertex_alphas`).
+    pub alphas: Option<Vec<f32>>,
     /// `apply_tint`'s factors: RGB multiplier and alpha, both clamped.
     pub tint: [f32; 3],
     pub alpha: f32,
 }
 
-/// `warp_frame`'s geometry without the raster: the same skin, placement and pad.
-pub fn warp_mesh(item: &StaticPuppet, time: f32) -> WarpMesh {
-    let skins = puppet::skin_transforms(&item.puppet, item.animation, time, item.rate);
-    let deformed = puppet::deform(&item.puppet, &skins);
+/// `warp_frame`'s geometry without the raster, under `clips`: the same skin, placement and pad.
+pub fn warp_mesh(item: &StaticPuppet, clips: &[ClipPose]) -> WarpMesh {
+    let deformed = puppet::deform(&item.puppet, &puppet::skin_transforms(&item.puppet, clips));
     let (u_slope, u_intercept, v_slope, v_intercept) =
         puppet::rect_map(&item.puppet, item.object.size.map(|size| (size.x, size.y)));
-    let rect_px = item.rect_px;
-    let (out_w, out_h) = ((rect_px.0 * (1.0 + 2.0 * WARP_PAD)).ceil(), (rect_px.1 * (1.0 + 2.0 * WARP_PAD)).ceil());
+    let (rect_px, margin) = (item.rect_px, item.margin);
+    let (out_w, out_h) = ((rect_px.0 * (1.0 + 2.0 * margin.0)).ceil(), (rect_px.1 * (1.0 + 2.0 * margin.1)).ceil());
     // `mirror` flips pixel `p` to `side - 1 - p`, which moves a pixel centre `x` to `side - x`.
     let flip = (item.mirror.scale.x < 0.0, item.mirror.scale.y < 0.0);
     let mut positions = Vec::with_capacity(deformed.len() * 2);
     for &(x, y) in &deformed {
-        let px = (WARP_PAD + u_slope * x + u_intercept) * rect_px.0;
-        let py = (WARP_PAD + v_slope * y + v_intercept) * rect_px.1;
+        let px = (margin.0 + u_slope * x + u_intercept) * rect_px.0;
+        let py = (margin.1 + v_slope * y + v_intercept) * rect_px.1;
         positions.push(if flip.0 { out_w - px } else { px });
         positions.push(if flip.1 { out_h - py } else { py });
     }
@@ -1111,6 +1233,7 @@ pub fn warp_mesh(item: &StaticPuppet, time: f32) -> WarpMesh {
     let tint = [object.color.x, object.color.y, object.color.z].map(|channel| (channel * object.brightness).clamp(0.0, 1.0));
     WarpMesh {
         positions,
+        alphas: puppet::vertex_alphas(&item.puppet, clips),
         tint,
         alpha: object.alpha.clamp(0.0, 1.0),
     }
@@ -1229,7 +1352,7 @@ pub fn prepare_static<'a>(
         width: canvas.width,
         height: canvas.height,
         background: background_pixel(scene),
-        bloom: scene_bloom(&scene.general),
+        bloom: scene_bloom(scene),
         hdr: scene.general.hdr,
         zoom: scene.general.zoom,
         items,
@@ -1323,6 +1446,7 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                 composition: image.composition,
                 texel_scale: image.texel_scale,
                 roll: image.roll,
+                warp: None,
             },
             StaticItem::Puppet(puppet) => {
                 let (image, left, top) = warp_frame(puppet, time);
@@ -1337,6 +1461,8 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                     composition: false,
                     texel_scale: puppet.texel_scale,
                     roll: puppet.roll,
+                    warp: chain_base(puppet)
+                        .map(|(image, texel_scale)| Box::new(Unwarped { image, texel_scale, warp: Warp::of(puppet, time) })),
                 }
             }
             StaticItem::Particle(particle) => {
@@ -1356,6 +1482,7 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                             texel_scale: (1.0, 1.0),
                             // Rolled inside the simulation, about the emitter.
                             roll: 0.0,
+                            warp: None,
                         }
                     }
                     Err(error) => {

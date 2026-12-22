@@ -19,11 +19,12 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context as _, Result, anyhow};
 use regex::Regex;
-use rquickjs::{Context, Ctx, Runtime};
+use rquickjs::{Context, Ctx, Function, Runtime};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
-use crate::scene::model::{Object, Scene};
+use crate::scene::model::{self, Object, PropertyTrack, Scene, Track};
+use crate::scene::puppet::{self, ClipPose, Mode};
 
 const HOST: &str = include_str!("scripting.js");
 
@@ -40,7 +41,22 @@ pub struct LayerState {
     pub scale: [f32; 3],
     pub angles: [f32; 3],
     pub color: [f32; 3],
+    pub depth: [f32; 2],
     pub text: Option<String>,
+    /// The puppet clips it plays, bottom first; empty without any, or when the scripts hid them all.
+    pub clips: Vec<ClipPose>,
+    /// The frame each of the object's `tracks` is on.
+    pub tracks: Vec<f32>,
+    /// The frame its animated texture is on, if it has one.
+    pub sheet: Option<usize>,
+}
+
+/// The scene's bloom as the scripts left it.
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+pub struct SceneBloom {
+    pub on: bool,
+    pub strength: f32,
+    pub threshold: f32,
 }
 
 /// One step's result.
@@ -53,6 +69,8 @@ pub struct Frame {
     pub failures: Vec<Option<String>>,
     /// What the scripts logged through `console`, capped.
     pub messages: Vec<String>,
+    /// `None` while the scripts leave the published bloom alone.
+    pub bloom: Option<SceneBloom>,
 }
 
 /// Where each registered script sits: `(object index, path)`, in the order `Frame::values` lists them.
@@ -87,12 +105,19 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
 
     let user: Map<String, Value> =
         properties.iter().filter_map(|(name, spec)| Some((name.clone(), spec.get("value")?.clone()))).collect();
+    let is_color = |spec: &Value| spec.get("type").and_then(Value::as_str) == Some("color") && spec.get("value").is_some();
+    let colors: Vec<&String> = properties.iter().filter(|(_, spec)| is_color(spec)).map(|(name, _)| name).collect();
+    let mut sampled = Vec::new();
+    let layers: Vec<Value> = scene.objects.iter().map(|object| layer_config(object, &mut sampled)).collect();
     let config = json!({
         "canvas": [canvas.0, canvas.1],
         "userProperties": user,
+        "colors": colors,
         "epoch": epoch_ms,
-        "layers": scene.objects.iter().map(layer_config).collect::<Vec<_>>(),
+        "bloom": [scene.general.bloom, scene.general.bloomstrength, scene.general.bloomthreshold],
+        "layers": layers,
     });
+    host.share_tracks(sampled).map_err(|error| anyhow!("sharing the keyframe tracks: {error}"))?;
     host.eval(HOST).map_err(|error| anyhow!("the script host: {error}"))?;
     host.eval(&format!("__we.configure({config});")).map_err(|error| anyhow!("configuring the scripts: {error}"))?;
 
@@ -100,11 +125,11 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
         for script in &object.scripts {
             let properties = script.properties.as_ref().map_or(Value::Null, |map| Value::Object(map.clone()));
             let registration = format!(
-                "__we.register({index}, {path}, function (thisLayer, thisObject) {{\n{body}\n;return {{ \
+                "__we.register({index}, {path}, function () {{\n{body}\n;return {{ \
                  init: typeof init === 'function' ? init : undefined, \
                  update: typeof update === 'function' ? update : undefined, \
                  applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : undefined, \
-                 properties: () => (typeof scriptProperties === 'object' ? scriptProperties : undefined) }}; }}, \
+                 animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined }}; }}, \
                  {properties}, {initial});",
                 path = Value::String(script.path.clone()),
                 body = module_body(&script.script),
@@ -164,6 +189,18 @@ pub fn unbake_scripted_alpha(scene: &mut Scene) {
 }
 
 impl ScriptHost {
+    /// Give the host `__weSample(track, frame)`, so a keyframed value a script also drives bends along the same
+    /// curves as one it does not.
+    fn share_tracks(&self, tracks: Vec<Track>) -> rquickjs::Result<()> {
+        self.context.with(|ctx| {
+            let sample = move |track: usize, frame: f32| -> Vec<Option<f32>> {
+                let Some(track) = tracks.get(track) else { return Vec::new() };
+                (0..3).map(|channel| model::sample_channel(track, channel, frame)).collect()
+            };
+            ctx.globals().set("__weSample", Function::new(ctx.clone(), sample)?)
+        })
+    }
+
     /// Run the current pass over every script, resuming past each one the budget interrupts.
     fn run_scripts(&self) -> Result<()> {
         for _ in 0..=self.bindings.len() {
@@ -197,8 +234,30 @@ impl ScriptHost {
     }
 }
 
-/// An object's fields as the scripts see them on its layer.
-fn layer_config(object: &Object) -> Value {
+/// An object's fields as the scripts see them on its layer, with the tracks behind any scripted value added to
+/// `sampled`, where the host finds them by number.
+fn layer_config(object: &Object, sampled: &mut Vec<Track>) -> Value {
+    let clips = object.puppet.as_ref().map_or(&[][..], |puppet| puppet.animations.as_slice());
+    let tracks: Vec<Value> = object
+        .tracks
+        .iter()
+        .map(|PropertyTrack { path, track, .. }| {
+            let options = &track.options;
+            sampled.push(track.clone());
+            json!({
+                "path": path,
+                "name": options.name,
+                "fps": options.fps,
+                "length": options.length,
+                "mode": options.mode,
+                "paused": options.startpaused,
+                "events": options.events,
+                "parent": options.parent.as_ref().map(|link| &link.key),
+                "relative": track.relative,
+                "sample": sampled.len() - 1,
+            })
+        })
+        .collect();
     let vector = |v: crate::scene::model::Vec3| json!([v.x, v.y, v.z]);
     json!({
         "id": object.id,
@@ -214,9 +273,35 @@ fn layer_config(object: &Object) -> Value {
         "alpha": object.alpha,
         "brightness": object.brightness,
         "text": object.text,
-        "parallaxDepth": [1, 1],
+        "parallaxDepth": [object.parallax_depth.x, object.parallax_depth.y],
         // Whether `getVideoTexture` answers: only an image layer can hold a video.
         "imageLayer": object.image.is_some(),
+        "effects": object.effects.iter().map(|effect| json!({
+            "name": effect.name,
+            "visible": effect.visible,
+            "passes": effect.passes.iter().map(|pass| &pass.constantshadervalues).collect::<Vec<_>>(),
+        })).collect::<Vec<_>>(),
+        "clips": clips.iter().map(|clip| json!({
+            "id": clip.id,
+            "name": clip.name,
+            "fps": clip.fps,
+            "frameCount": puppet::last_frame(clip),
+            "mode": match clip.mode { Mode::Loop => "loop", Mode::Mirror => "mirror", Mode::Single => "single" },
+            "events": clip.events,
+        })).collect::<Vec<_>>(),
+        "animationLayers": object.animationlayers.iter().map(|layer| json!({
+            "name": layer.name,
+            "animation": layer.animation,
+            "rate": layer.rate,
+            "visible": layer.visible,
+            "blend": layer.blend,
+            "additive": layer.additive,
+            "blendin": layer.blendin,
+            "blendout": layer.blendout,
+            "blendtime": layer.blendtime,
+        })).collect::<Vec<_>>(),
+        "tracks": tracks,
+        "sheet": object.sheet.as_ref().map(|sheet| json!({ "frames": sheet.frames(), "seconds": sheet.seconds })),
     })
 }
 
@@ -259,6 +344,31 @@ mod tests {
     }
 
     #[test]
+    fn a_script_rewrites_its_parallax_depth() {
+        // 3497488774: every layer starts from the published depth and moves it by half the scene's deepest.
+        let frame = run(
+            r#"{"objects":[{"id":1,"image":"a.json","parallaxDepth":{"value":"-1.4 -1.1",
+                "script":"export function init(value) { thisLayer.parallaxDepth = value.add(new Vec2(1, 0.5)); return thisLayer.parallaxDepth; }"}}]}"#,
+            &[0.1],
+        );
+        assert!(frame.layers[0].depth.iter().zip([-0.4, -0.6]).all(|(now, wanted)| (now - wanted).abs() < 1e-5));
+    }
+
+    #[test]
+    fn a_script_drives_the_scenes_bloom() {
+        // 3497488774 turns its bloom on and up at nightfall.
+        let scene = |body: &str| {
+            format!(
+                r#"{{"general":{{"bloom":false,"bloomstrength":2,"bloomthreshold":0.65}},"objects":[
+                    {{"id":1,"visible":{{"script":"export function update(value) {{ {body} return value; }}","value":true}}}}]}}"#
+            )
+        };
+        let driven = run(&scene("thisScene.bloom = true; thisScene.bloomstrength = 0.35; thisScene.bloomthreshold = 0.1;"), &[0.1]);
+        assert_eq!(driven.bloom, Some(SceneBloom { on: true, strength: 0.35, threshold: 0.1 }));
+        assert_eq!(run(&scene(""), &[0.1]).bloom, None);
+    }
+
+    #[test]
     fn update_drives_its_property_and_shared_links_scripts() {
         // 3438699689: one layer's alpha waits on a flag another layer's script sets.
         let frame = run(
@@ -279,6 +389,17 @@ mod tests {
             &[0.1],
         );
         assert_eq!(frame.layers[0].scale, [3.0, 3.0, 3.0]);
+    }
+
+    #[test]
+    fn published_script_properties_are_there_while_the_module_loads() {
+        // 3497488774 picks its clock's language, and multiplies its saved colours, from module level.
+        let frame = run(
+            r#"{"objects":[{"id":1,"image":"models/a.json","scale":{"script":"export var scriptProperties = createScriptProperties().addSlider({name: 'n', value: 1}).addCombo({name: 'mode', options: [{label: 'A', value: 4}]}).addColor({name: 'c', value: '0 0 0'}).finish();\nconst atLoad = scriptProperties.c.multiply(scriptProperties.n);\nexport function update() { return new Vec3(atLoad.x, scriptProperties.mode, 1); }","scriptproperties":{"n":2,"c":"0.5 0 0"},"value":"1 1 1"}}]}"#,
+            &[0.1],
+        );
+        assert!(frame.failures.iter().all(Option::is_none), "{:?}", frame.failures);
+        assert_eq!(frame.layers[0].scale.map(f32::to_bits), [1.0_f32, 4.0, 1.0].map(f32::to_bits));
     }
 
     #[test]

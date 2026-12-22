@@ -144,6 +144,12 @@ impl Archive {
 
     /// Read one entry into memory.
     pub fn read(&mut self, path: &str) -> Result<Vec<u8>> {
+        self.read_head(path, usize::MAX)
+    }
+
+    /// The first `limit` bytes of an entry, or all of a shorter one: enough to tell what a texture is without
+    /// reading the tens of megabytes behind its header.
+    pub fn read_head(&mut self, path: &str, limit: usize) -> Result<Vec<u8>> {
         let Some(entry) = self.index.get(&normalize(path)) else {
             return self.read_fallback(path).with_context(|| format!("{path:?} is not in the package"));
         };
@@ -158,7 +164,7 @@ impl Archive {
             );
         }
 
-        let length = entry.length as usize;
+        let length = (entry.length as usize).min(limit);
         let mut reader = Reader::new(&mut self.file);
         reader.seek_to(start)?;
         let mut buffer = vec![0u8; length];

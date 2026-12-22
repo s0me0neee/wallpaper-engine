@@ -57,7 +57,7 @@ const MAX_BONES: usize = 256;
 const MAX_FRAMES: usize = 8192;
 const MAX_ANIMATIONS: usize = 256;
 
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Vertex {
     pub x: f32,
     pub y: f32,
@@ -67,6 +67,7 @@ pub struct Vertex {
     pub weights: [f32; 4],
 }
 
+#[derive(Debug)]
 pub struct Bone {
     pub parent: i32,
     /// Where the mesh was bound to the bone, relative to its parent. Clip frame 0 usually repeats it, but a
@@ -77,7 +78,7 @@ pub struct Bone {
 /// One sampled bone pose: local translation, rotation about Z (radians) and
 /// axis scale. Scale carries the blinks — an eye clip squashes `scale_y` to
 /// ~0 and leaves translation and rotation almost untouched.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Pose {
     pub x: f32,
     pub y: f32,
@@ -92,14 +93,57 @@ pub struct Pose {
 
 pub const POSE_REST: Pose = Pose { x: 0.0, y: 0.0, rotation: 0.0, scale_x: 1.0, scale_y: 1.0, tilt_x: 0.0, tilt_y: 0.0 };
 
+/// What a clip does at its last frame.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    Loop,
+    /// Plays back down to its first frame, and round again.
+    Mirror,
+    /// Plays once and holds.
+    Single,
+}
+
+/// A named moment in a clip, which the scripts' `animationEvent` hears.
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
+pub struct ClipEvent {
+    #[serde(default)]
+    pub frame: f32,
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug)]
 pub struct Animation {
     pub id: u32,
-    pub mirrors: bool,
+    pub name: String,
+    pub mode: Mode,
     pub fps: f32,
     /// `frames[frame][bone]`.
     pub frames: Vec<Vec<Pose>>,
+    /// Which bones the clip moves. The word ahead of each track is 1 for a bone the clip leaves alone: 13098 of
+    /// the library's 13100 such tracks never move and sit at the bind pose. It is what lets 3497488774 stack a
+    /// body, a head and a leg clip, none of them additive, at full strength.
+    pub keyed: Vec<bool>,
+    /// `alphas[bone][frame]`: each bone's opacity, in the few clips that carry it — 3497488774's blink fades a
+    /// lid out as it closes, and 2925278995's arm swaps one drawing for another.
+    pub alphas: Vec<Vec<f32>>,
+    pub events: Vec<ClipEvent>,
 }
 
+/// One clip as a puppet layer plays it at an instant (`scene.json`'s `animationlayers`, or what the scripts
+/// made of them).
+#[derive(Debug, Clone, Copy, PartialEq, serde::Deserialize)]
+pub struct ClipPose {
+    /// The clip's id in the model.
+    pub id: u32,
+    pub frame: f32,
+    /// How far it pulls the pose built so far towards its own.
+    pub blend: f32,
+    /// Adds its movement since its own first frame, instead.
+    pub additive: bool,
+}
+
+#[derive(Debug)]
 pub struct Puppet {
     pub vertices: Vec<Vertex>,
     /// Flat triangle list into `vertices`.
@@ -111,6 +155,7 @@ pub struct Puppet {
 
 /// A named point riding a bone (`MDAT0001`), which a child object's `attachment` hangs from. Bones themselves
 /// are unnamed throughout the library; these names are the ones scenes use.
+#[derive(Debug)]
 pub struct Attachment {
     pub name: String,
     pub bone: usize,
@@ -244,6 +289,9 @@ pub fn parse(bytes: &[u8]) -> Result<Puppet> {
         bones.push(Bone { parent, bind });
     }
 
+    // An `MDLE` block, on 18 of the library's 116 puppets, is the editor's too: a second matrix per bone, which the
+    // mesh is *not* bound with. Its vertices sit a median 33 units from `MDLS`'s bones and 639 from `MDLE`'s.
+    //
     // `MDLS0004` follows its bones with an editor rig section — handle
     // positions, colours, a per-bone record we have no use for — so the
     // animation block is found by looking for it rather than by assuming it
@@ -392,10 +440,11 @@ fn parse_animations(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec
     }
 
     let mut animations = Vec::with_capacity(animation_count);
+    let mut records = 0;
     for _ in 0..animation_count {
         let id = cursor.read_u32::<LittleEndian>()?;
         cursor.read_u32::<LittleEndian>()?;
-        read_cstring(cursor)?; // clip name, unused
+        let name = read_cstring(cursor)?;
         let mode = read_cstring(cursor)?;
         let fps = cursor.read_f32::<LittleEndian>()?;
         cursor.read_u32::<LittleEndian>()?; // declared frame count; the tracks carry frame count + 1
@@ -407,8 +456,9 @@ fn parse_animations(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec
 
         // tracks[bone][frame]
         let mut tracks: Vec<Vec<Pose>> = Vec::with_capacity(track_count);
+        let mut keyed = Vec::with_capacity(track_count);
         for _ in 0..track_count {
-            cursor.read_u32::<LittleEndian>()?;
+            keyed.push(cursor.read_u32::<LittleEndian>()? != 1);
             let track_bytes = cursor.read_u32::<LittleEndian>()? as usize;
             if !track_bytes.is_multiple_of(FRAME_SIZE) || track_bytes / FRAME_SIZE > MAX_FRAMES {
                 bail!("implausible puppet track ({track_bytes} bytes)");
@@ -428,12 +478,19 @@ fn parse_animations(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec
             }
             tracks.push(poses);
         }
+        let from = cursor.position();
         skip(cursor, trailer)?;
-        if animations.len() + 1 < animation_count && !record_at(cursor.get_ref(), cursor.position()) {
-            let from = cursor.position().saturating_sub(u64::try_from(trailer).unwrap_or(0));
+        records += 1;
+        if records < animation_count && !record_at(cursor.get_ref(), cursor.position()) {
             let next = next_record(cursor.get_ref(), from).context("puppet animation record not found")?;
             cursor.seek(SeekFrom::Start(next))?;
         }
+        let end = if records < animation_count { cursor.position() } else { u64::try_from(cursor.get_ref().len()).unwrap_or(from) };
+        let (alphas, events) = if &magic == b"MDLA0001" {
+            (Vec::new(), Vec::new())
+        } else {
+            clip_extras(cursor.get_ref().get(from as usize..end as usize).unwrap_or_default(), bone_count)
+        };
 
         let frame_count = tracks.iter().map(Vec::len).min().unwrap_or(0);
         if frame_count == 0 {
@@ -445,16 +502,57 @@ fn parse_animations(cursor: &mut Cursor<&[u8]>, bone_count: usize) -> Result<Vec
 
         animations.push(Animation {
             id,
-            mirrors: mode.eq_ignore_ascii_case("mirror"),
+            name,
+            mode: match mode.as_str() {
+                "mirror" => Mode::Mirror,
+                "single" => Mode::Single,
+                _ => Mode::Loop,
+            },
             fps: if fps > 0.0 { fps } else { 30.0 },
             frames,
+            keyed,
+            alphas,
+            events,
         });
     }
     Ok(animations)
 }
 
+/// What sits between a clip's tracks and the next record: a zero word, a byte saying whether per-bone opacity
+/// follows (a word, a byte length and one float per frame for each bone), then further down the clip's events,
+/// each a time in seconds and a JSON `{"frame":15,"name":"eyesClosed"}`.
+///
+/// Anything unexpected reads as absent: neither is worth losing the clip over.
+fn clip_extras(block: &[u8], bone_count: usize) -> (Vec<Vec<f32>>, Vec<ClipEvent>) {
+    let alphas = if block.get(4) == Some(&1) { bone_alphas(&block[5..], bone_count).unwrap_or_default() } else { Vec::new() };
+    let mut events = Vec::new();
+    let mut rest = block;
+    while let Some(at) = find(rest, b"{\"") {
+        let end = rest[at..].iter().position(|&byte| byte == 0).map_or(rest.len(), |end| at + end);
+        events.extend(serde_json::from_slice::<ClipEvent>(&rest[at..end]).ok().filter(|event| !event.name.is_empty()));
+        rest = &rest[end..];
+    }
+    (alphas, events)
+}
+
+fn bone_alphas(bytes: &[u8], bone_count: usize) -> Result<Vec<Vec<f32>>> {
+    let mut cursor = Cursor::new(bytes);
+    let mut alphas = Vec::with_capacity(bone_count);
+    for _ in 0..bone_count {
+        cursor.read_u32::<LittleEndian>()?;
+        let size = cursor.read_u32::<LittleEndian>()? as usize;
+        if !size.is_multiple_of(4) || size / 4 > MAX_FRAMES {
+            bail!("implausible bone opacity track ({size} bytes)");
+        }
+        let mut track = vec![0.0; size / 4];
+        cursor.read_f32_into::<LittleEndian>(&mut track)?;
+        alphas.push(track);
+    }
+    Ok(alphas)
+}
+
 /// A 2D affine map: `(x, y) -> (a·x + c·y + tx, b·x + d·y + ty)`.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 pub struct Affine {
     pub a: f32,
     pub b: f32,
@@ -512,13 +610,8 @@ fn affine_apply(m: Affine, x: f32, y: f32) -> (f32, f32) {
     (m.a * x + m.c * y + m.tx, m.b * x + m.d * y + m.ty)
 }
 
-/// World transform per bone, following parents (`parent` is always earlier in
-/// the list, or `-1` for a root).
-fn world_transforms(bones: &[Bone], poses: &[Pose]) -> PerBone<Affine> {
-    accumulate(bones, |index| affine_trs(poses.get(index).copied().unwrap_or(POSE_REST)))
-}
-
-/// Each bone's `local` transform carried through its parents.
+/// Each bone's `local` transform carried through its parents (`parent` is always earlier in the list, or `-1`
+/// for a root).
 fn accumulate(bones: &[Bone], local: impl Fn(usize) -> Affine) -> PerBone<Affine> {
     let mut world: PerBone<Affine> = smallvec::smallvec![AFFINE_IDENTITY; bones.len()];
     for (index, bone) in bones.iter().enumerate() {
@@ -532,39 +625,45 @@ fn accumulate(bones: &[Bone], local: impl Fn(usize) -> Affine) -> PerBone<Affine
     world
 }
 
-/// Sample every bone's pose at `time` seconds, looping (or ping-ponging, for
-/// `mirror` clips) and linearly interpolating between stored frames.
-fn sample_poses(animation: &Animation, time: f32, rate: f32) -> PerBone<Pose> {
-    let Some(first) = animation.frames.first() else {
-        return PerBone::new();
-    };
-    if animation.frames.len() == 1 {
-        return first.iter().copied().collect();
+/// A clip's last frame. The tracks carry one more than it, closing the loop.
+pub fn last_frame(animation: &Animation) -> f32 {
+    animation.frames.len().saturating_sub(1) as f32
+}
+
+/// The frame `animation` shows `time` seconds in at `rate`, when no script plays it.
+pub fn frame_at(animation: &Animation, time: f32, rate: f32) -> f32 {
+    let span = last_frame(animation);
+    if span <= 0.0 {
+        return 0.0;
     }
-    let span = (animation.frames.len() - 1) as f32;
-    let mut position = time * animation.fps.max(0.01) * rate;
-    if animation.mirrors {
-        let cycle = positive_rem(position, span * 2.0);
-        position = if cycle <= span { cycle } else { span * 2.0 - cycle };
-    } else {
-        position = positive_rem(position, span);
+    let position = time * animation.fps.max(0.01) * rate;
+    match animation.mode {
+        Mode::Loop => positive_rem(position, span),
+        Mode::Mirror => {
+            let cycle = positive_rem(position, span * 2.0);
+            if cycle <= span { cycle } else { span * 2.0 - cycle }
+        }
+        Mode::Single => position.clamp(0.0, span),
     }
-    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "position is non-negative and < frame count")]
-    let lower = (position as usize).min(animation.frames.len() - 2);
-    let fraction = position - lower as f32;
-    animation.frames[lower]
-        .iter()
-        .zip(&animation.frames[lower + 1])
-        .map(|(start, end)| Pose {
-            x: start.x + (end.x - start.x) * fraction,
-            y: start.y + (end.y - start.y) * fraction,
-            rotation: start.rotation + (end.rotation - start.rotation) * fraction,
-            scale_x: start.scale_x + (end.scale_x - start.scale_x) * fraction,
-            scale_y: start.scale_y + (end.scale_y - start.scale_y) * fraction,
-            tilt_x: start.tilt_x + (end.tilt_x - start.tilt_x) * fraction,
-            tilt_y: start.tilt_y + (end.tilt_y - start.tilt_y) * fraction,
-        })
-        .collect()
+}
+
+/// Bone `bone`'s pose at `frame`, linearly between the stored ones.
+fn sample_pose(animation: &Animation, bone: usize, frame: f32) -> Pose {
+    let position = frame.clamp(0.0, last_frame(animation));
+    let lower = (position as usize).min(animation.frames.len().saturating_sub(1));
+    let upper = (lower + 1).min(animation.frames.len().saturating_sub(1));
+    let at = |frame: usize| animation.frames.get(frame).and_then(|poses| poses.get(bone)).copied().unwrap_or(POSE_REST);
+    let (start, end, fraction) = (at(lower), at(upper), position - lower as f32);
+    let mix = |start: f32, end: f32| start + (end - start) * fraction;
+    Pose {
+        x: mix(start.x, end.x),
+        y: mix(start.y, end.y),
+        rotation: mix(start.rotation, end.rotation),
+        scale_x: mix(start.scale_x, end.scale_x),
+        scale_y: mix(start.scale_y, end.scale_y),
+        tilt_x: mix(start.tilt_x, end.tilt_x),
+        tilt_y: mix(start.tilt_y, end.tilt_y),
+    }
 }
 
 fn positive_rem(value: f32, divisor: f32) -> f32 {
@@ -572,39 +671,136 @@ fn positive_rem(value: f32, divisor: f32) -> f32 {
     if remainder >= 0.0 { remainder } else { remainder + divisor }
 }
 
-/// The bone this animation belongs to, by id — falling back to the first clip.
-fn pick_animation(puppet: &Puppet, animation_id: Option<u32>) -> Option<&Animation> {
-    match animation_id {
-        Some(id) => puppet.animations.iter().find(|a| a.id == id).or_else(|| puppet.animations.first()),
-        None => puppet.animations.first(),
+/// The clip with this id, falling back to the first.
+pub fn clip(puppet: &Puppet, id: u32) -> Option<&Animation> {
+    puppet.animations.iter().find(|animation| animation.id == id).or_else(|| puppet.animations.first())
+}
+
+/// A bone's bind matrix as the pose that makes it. Bind matrices carry no shear; a flip comes out as a
+/// negative `scale_y`.
+fn pose_of(bind: Affine) -> Pose {
+    let scale_x = bind.a.hypot(bind.b);
+    if scale_x < 1e-6 {
+        return Pose { x: bind.tx, y: bind.ty, scale_x: 0.0, scale_y: bind.c.hypot(bind.d), rotation: (-bind.c).atan2(bind.d), ..POSE_REST };
     }
+    let scale_y = (bind.a * bind.d - bind.b * bind.c) / scale_x;
+    Pose { x: bind.tx, y: bind.ty, rotation: bind.b.atan2(bind.a), scale_x, scale_y, ..POSE_REST }
+}
+
+/// `pose` with its tilts folded into its scale, the only thing they do to a flat mesh, so two poses can blend.
+fn flat(pose: Pose) -> Pose {
+    Pose { scale_x: pose.scale_x * pose.tilt_y.cos(), scale_y: pose.scale_y * pose.tilt_x.cos(), tilt_x: 0.0, tilt_y: 0.0, ..pose }
+}
+
+/// Bone `bone`'s pose under every clip playing, in order over its bind pose: a clip pulls the pose towards
+/// its own by `blend`, an additive one adds how far it stands from the bind pose, and neither
+/// touches a bone the clip does not key.
+///
+/// From the bind pose, not from its own first frame: 3490034653's hand adds a clip that starts 150 units below the
+/// bind, reaches it and holds. In WE the hand rises into its place; from the first frame it overshot by as much.
+fn blended_pose(puppet: &Puppet, clips: &[(&Animation, ClipPose)], bone: usize) -> Pose {
+    let rest = pose_of(puppet.bones[bone].bind);
+    let mut pose = rest;
+    for (animation, clip) in clips {
+        if !animation.keyed.get(bone).copied().unwrap_or(true) {
+            continue;
+        }
+        let sample = flat(sample_pose(animation, bone, clip.frame));
+        if clip.additive {
+            let grow = |scale: f32, sample: f32, rest: f32| {
+                if rest.abs() > 1e-4 { scale * (1.0 + (sample / rest - 1.0) * clip.blend) } else { scale + (sample - rest) * clip.blend }
+            };
+            pose.x += (sample.x - rest.x) * clip.blend;
+            pose.y += (sample.y - rest.y) * clip.blend;
+            pose.rotation += (sample.rotation - rest.rotation) * clip.blend;
+            pose.scale_x = grow(pose.scale_x, sample.scale_x, rest.scale_x);
+            pose.scale_y = grow(pose.scale_y, sample.scale_y, rest.scale_y);
+        } else if clip.blend >= 1.0 {
+            pose = sample;
+        } else {
+            let mix = |from: f32, to: f32| from + (to - from) * clip.blend;
+            // The short way round: a bind angle of -179 degrees is a clip's 181.
+            let turn = positive_rem(sample.rotation - pose.rotation + std::f32::consts::PI, std::f32::consts::TAU) - std::f32::consts::PI;
+            pose = Pose {
+                x: mix(pose.x, sample.x),
+                y: mix(pose.y, sample.y),
+                rotation: pose.rotation + turn * clip.blend,
+                scale_x: mix(pose.scale_x, sample.scale_x),
+                scale_y: mix(pose.scale_y, sample.scale_y),
+                ..POSE_REST
+            };
+        }
+    }
+    pose
+}
+
+/// The clips of `clips` the model has and that count for something, each with its frames.
+fn playing<'p>(puppet: &'p Puppet, clips: &[ClipPose]) -> Vec<(&'p Animation, ClipPose)> {
+    clips
+        .iter()
+        .filter(|pose| pose.blend != 0.0)
+        .filter_map(|&pose| Some((clip(puppet, pose.id)?, pose)))
+        .filter(|(animation, _)| !animation.frames.is_empty())
+        .collect()
+}
+
+/// World transform per bone under `clips`.
+fn posed_world(puppet: &Puppet, clips: &[ClipPose]) -> PerBone<Affine> {
+    let playing = playing(puppet, clips);
+    accumulate(&puppet.bones, |bone| if playing.is_empty() { puppet.bones[bone].bind } else { affine_trs(blended_pose(puppet, &playing, bone)) })
 }
 
 /// One skin transform per bone: maps a bind-pose vertex into its animated
 /// position. Against the skeleton's own bind matrices, not clip frame 0: the two agree except where a piece
 /// was moved after binding, and there frame 0 is where WE draws it.
-pub fn skin_transforms(puppet: &Puppet, animation_id: Option<u32>, time: f32, rate: f32) -> Vec<Affine> {
-    let Some(animation) = pick_animation(puppet, animation_id) else {
-        return vec![AFFINE_IDENTITY; puppet.bones.len()];
-    };
+pub fn skin_transforms(puppet: &Puppet, clips: &[ClipPose]) -> Vec<Affine> {
     let bind_world = accumulate(&puppet.bones, |index| puppet.bones[index].bind);
-    let animated_world = world_transforms(&puppet.bones, &sample_poses(animation, time, rate));
-    animated_world
+    posed_world(puppet, clips)
         .into_iter()
         .zip(bind_world)
         .map(|(animated, bind)| affine_mul(animated, affine_inv(bind)))
         .collect()
 }
 
-/// Where the attachment point `name` rests, in model units from the layer's origin: its bone as the first
-/// frame of the clip the layer plays poses it (the bind pose when it plays none), then its own offset.
-pub fn attachment_rest(puppet: &Puppet, name: &str, animation_id: Option<u32>) -> Option<Affine> {
-    let attachment = puppet.attachments.iter().find(|attachment| attachment.name == name)?;
-    let world = match pick_animation(puppet, animation_id).and_then(|animation| animation.frames.first()) {
-        Some(first) => world_transforms(&puppet.bones, first),
-        None => accumulate(&puppet.bones, |bone| puppet.bones[bone].bind),
+/// Each vertex's opacity under `clips`, or `None` when no clip playing carries any: its bones' own, by weight.
+///
+/// A bone's opacity is its own, not its parents': 3497488774's brow clip writes the fade into 23 of its 28
+/// bones one by one.
+pub fn vertex_alphas(puppet: &Puppet, clips: &[ClipPose]) -> Option<Vec<f32>> {
+    let playing = playing(puppet, clips);
+    if playing.iter().all(|(animation, _)| animation.alphas.is_empty()) {
+        return None;
+    }
+    let bones: PerBone<f32> = (0..puppet.bones.len())
+        .map(|bone| {
+            playing.iter().fold(1.0, |alpha, (animation, clip)| {
+                let Some(track) = animation.alphas.get(bone).filter(|track| !track.is_empty()) else { return alpha };
+                let position = clip.frame.clamp(0.0, (track.len() - 1) as f32);
+                let (lower, upper) = (position as usize, (position as usize + 1).min(track.len() - 1));
+                let sample = track[lower] + (track[upper] - track[lower]) * (position - lower as f32);
+                let blend = clip.blend.min(1.0);
+                if clip.additive { alpha * (1.0 + (sample - 1.0) * blend) } else { alpha + (sample - alpha) * blend }
+            })
+        })
+        .collect();
+    let of = |vertex: &Vertex| {
+        let (mut alpha, mut total) = (0.0, 0.0);
+        for (&bone, &weight) in vertex.bones.iter().zip(&vertex.weights) {
+            if let Some(bone) = usize::try_from(bone).ok().and_then(|bone| bones.get(bone)).filter(|_| weight > 1e-4) {
+                alpha += bone * weight;
+                total += weight;
+            }
+        }
+        if total > 1e-4 { (alpha / total).clamp(0.0, 1.0) } else { 1.0 }
     };
-    Some(affine_mul(*world.get(attachment.bone)?, attachment.offset))
+    Some(puppet.vertices.iter().map(of).collect())
+}
+
+/// Where the attachment point `name` sits under `clips`, in model units from the layer's origin: its bone,
+/// then its own offset.
+pub fn attachment(puppet: &Puppet, name: &str, clips: &[ClipPose]) -> Option<Affine> {
+    let attachment = puppet.attachments.iter().find(|attachment| attachment.name == name)?;
+    Some(affine_mul(*posed_world(puppet, clips).get(attachment.bone)?, attachment.offset))
 }
 
 /// Deform every vertex by its weighted bone skins.
@@ -688,6 +884,7 @@ pub fn rect_map(puppet: &Puppet, size: Option<(f32, f32)>) -> (f32, f32, f32, f3
 pub fn rasterize(
     puppet: &Puppet,
     positions: &[(f32, f32)],
+    alphas: Option<&[f32]>,
     texture: &RgbaImage,
     out_w: u32,
     out_h: u32,
@@ -713,6 +910,7 @@ pub fn rasterize(
             continue;
         }
         let inv_area = 1.0 / area;
+        let alpha = alphas.map(|alphas| [alphas[i0], alphas[i1], alphas[i2]]);
 
         let min_x = p0.0.min(p1.0).min(p2.0).floor().max(0.0) as u32;
         let max_x = ((p0.0.max(p1.0).max(p2.0).ceil()) as i64).clamp(0, i64::from(out_w) - 1) as u32;
@@ -730,7 +928,10 @@ pub fn rasterize(
                 }
                 let u = w0 * v0.u + w1 * v1.u + w2 * v2.u;
                 let v = w0 * v0.v + w1 * v1.v + w2 * v2.v;
-                let sample = sample_bilinear(texture, tw, th, u, v);
+                let mut sample = sample_bilinear(texture, tw, th, u, v);
+                if let Some([a0, a1, a2]) = alpha {
+                    sample[3] *= (w0 * a0 + w1 * a1 + w2 * a2).clamp(0.0, 1.0);
+                }
                 blend_over(output.get_pixel_mut(px, py), sample);
             }
         }
@@ -764,6 +965,7 @@ fn sample_bilinear(texture: &RgbaImage, tw: u32, th: u32, u: f32, v: f32) -> [f3
     out
 }
 
+/// `src` over `dst`, both straight alpha, as is the result: its colour is not darkened where it stays see-through.
 fn blend_over(dst: &mut Rgba<u8>, src: [f32; 4]) {
     let sa = src[3] / 255.0;
     if sa <= 0.0 {
@@ -773,7 +975,7 @@ fn blend_over(dst: &mut Rgba<u8>, src: [f32; 4]) {
     let out_a = sa + da * (1.0 - sa);
     let byte = |value: f32| value.round().clamp(0.0, 255.0) as u8;
     for (channel, slot) in dst.0[..3].iter_mut().enumerate() {
-        *slot = byte(src[channel] * sa + f32::from(*slot) * (1.0 - sa));
+        *slot = byte((src[channel] * sa + f32::from(*slot) * da * (1.0 - sa)) / out_a);
     }
     dst.0[3] = byte(out_a * 255.0);
 }
@@ -781,6 +983,116 @@ fn blend_over(dst: &mut Rgba<u8>, src: [f32; 4]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_translucent_texel_keeps_its_colour() {
+        let mut pixel = Rgba([0, 0, 0, 0]);
+        blend_over(&mut pixel, [255.0, 200.0, 100.0, 127.5]);
+        assert_eq!(pixel, Rgba([255, 200, 100, 128]));
+        blend_over(&mut pixel, [0.0, 0.0, 0.0, 255.0]);
+        assert_eq!(pixel, Rgba([0, 0, 0, 255]));
+    }
+
+    /// A one-frame clip at rest, for a test to give its own frames.
+    fn still(id: u32) -> Animation {
+        Animation {
+            id,
+            name: String::new(),
+            mode: Mode::Loop,
+            fps: 30.0,
+            frames: vec![vec![POSE_REST]],
+            keyed: Vec::new(),
+            alphas: Vec::new(),
+            events: Vec::new(),
+        }
+    }
+
+    fn at_frame(id: u32, frame: f32) -> ClipPose {
+        ClipPose { id, frame, blend: 1.0, additive: false }
+    }
+
+    /// Two unparented bones a vertex each, at rest, under `animations`.
+    fn bone(parent: i32, bind: Affine) -> Bone {
+        Bone { parent, bind }
+    }
+
+    fn pair(animations: Vec<Animation>) -> Puppet {
+        let vertex = |bone: i32| Vertex { x: 0.0, y: 0.0, u: 0.0, v: 0.0, bones: [bone, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] };
+        Puppet {
+            vertices: vec![vertex(0), vertex(1)],
+            triangles: vec![],
+            attachments: vec![],
+            bones: vec![bone(-1, AFFINE_IDENTITY), bone(-1, AFFINE_IDENTITY)],
+            animations,
+        }
+    }
+
+    fn at(x: f32) -> Pose {
+        Pose { x, ..POSE_REST }
+    }
+
+    #[test]
+    fn a_clip_leaves_the_bones_it_does_not_key_to_the_clips_beneath() {
+        // 3497488774 stacks a body, a head and a leg clip, all at blend 1 and none additive.
+        let body = Animation { frames: vec![vec![at(5.0), at(0.0)]], keyed: vec![true, false], ..still(1) };
+        let head = Animation { frames: vec![vec![at(0.0), at(7.0)]], keyed: vec![false, true], ..still(2) };
+        let puppet = pair(vec![body, head]);
+        let placed = deform(&puppet, &skin_transforms(&puppet, &[at_frame(1, 0.0), at_frame(2, 0.0)]));
+        assert_eq!(placed, vec![(5.0, 0.0), (7.0, 0.0)]);
+    }
+
+    #[test]
+    fn an_additive_clip_adds_how_far_it_stands_from_the_bind_pose() {
+        let base = Animation { frames: vec![vec![at(10.0), at(0.0)]], ..still(1) };
+        // Like 3490034653's hand, it starts away from the bind (0) and ends near it: only the end counts.
+        let sway = Animation { frames: vec![vec![at(100.0), at(100.0)], vec![at(4.0), at(0.0)]], ..still(2) };
+        let puppet = pair(vec![base, sway]);
+        let half = ClipPose { id: 2, frame: 1.0, blend: 0.5, additive: true };
+        let placed = deform(&puppet, &skin_transforms(&puppet, &[at_frame(1, 0.0), half]));
+        assert_eq!(placed, vec![(12.0, 0.0), (0.0, 0.0)]);
+    }
+
+    #[test]
+    fn a_partly_blended_clip_pulls_the_pose_part_way() {
+        let puppet = pair(vec![Animation { frames: vec![vec![at(8.0), at(0.0)]], ..still(1) }]);
+        let placed = deform(&puppet, &skin_transforms(&puppet, &[ClipPose { blend: 0.25, ..at_frame(1, 0.0) }]));
+        assert_eq!(placed[0], (2.0, 0.0));
+    }
+
+    #[test]
+    fn a_single_clip_holds_its_last_frame_and_a_mirror_comes_back() {
+        let frames = || vec![vec![POSE_REST]; 5];
+        let clip = |mode| Animation { mode, fps: 1.0, frames: frames(), ..still(1) };
+        for (mode, expected) in [(Mode::Loop, 1.0), (Mode::Mirror, 3.0), (Mode::Single, 4.0)] {
+            assert!((frame_at(&clip(mode), 5.0, 1.0) - expected).abs() < 1e-5, "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_clip_can_fade_a_bone() {
+        let blink = Animation { frames: vec![vec![POSE_REST; 2]; 2], alphas: vec![vec![1.0, 0.0], vec![1.0, 1.0]], ..still(1) };
+        let puppet = pair(vec![blink]);
+        assert_eq!(vertex_alphas(&puppet, &[at_frame(1, 0.5)]), Some(vec![0.5, 1.0]));
+        assert_eq!(vertex_alphas(&puppet, &[]), None);
+    }
+
+    #[test]
+    fn a_clips_opacity_and_events_follow_its_tracks() {
+        let mut block = vec![0, 0, 0, 0, 1];
+        for track in [[1.0f32, 0.0], [1.0, 1.0]] {
+            block.extend_from_slice(&[0, 0, 0, 0, 8, 0, 0, 0]);
+            block.extend(track.iter().flat_map(|value: &f32| value.to_le_bytes()));
+        }
+        block.extend_from_slice(&[0; 26]);
+        block.extend_from_slice(&1u32.to_le_bytes());
+        block.extend_from_slice(&0.46875f32.to_le_bytes());
+        block.extend_from_slice(b"{\"frame\":15,\"name\":\"eyesClosed\"}\0");
+        let (alphas, events) = clip_extras(&block, 2);
+        assert_eq!(alphas, vec![vec![1.0, 0.0], vec![1.0, 1.0]]);
+        assert_eq!((events.len(), events[0].name.as_str()), (1, "eyesClosed"));
+        assert!((events[0].frame - 15.0).abs() < 1e-6);
+        assert!(clip_extras(&[0; 35], 2).0.is_empty(), "the common trailer carries neither");
+    }
 
     #[test]
     fn the_next_clip_record_is_found_past_a_block_of_its_own() {
@@ -859,11 +1171,8 @@ mod tests {
             vertices: vec![],
             triangles: vec![],
             attachments: vec![],
-            bones: vec![Bone { parent: -1, bind: affine_trs(root) }, Bone { parent: 0, bind: affine_trs(child) }],
+            bones: vec![bone(-1, affine_trs(root)), bone(0, affine_trs(child))],
             animations: vec![Animation {
-                id: 1,
-                mirrors: false,
-                fps: 30.0,
                 frames: vec![
                     vec![root, child],
                     vec![
@@ -871,9 +1180,10 @@ mod tests {
                         Pose { x: 1.0, y: 5.0, rotation: 0.3, scale_x: 1.4, scale_y: 0.0, ..POSE_REST },
                     ],
                 ],
+                ..still(1)
             }],
         };
-        for skin in skin_transforms(&puppet, Some(1), 0.0, 1.0) {
+        for skin in skin_transforms(&puppet, &[at_frame(1, 0.0)]) {
             assert!((skin.a - 1.0).abs() < 1e-4 && (skin.d - 1.0).abs() < 1e-4);
             assert!(skin.b.abs() < 1e-4 && skin.c.abs() < 1e-4);
             assert!(skin.tx.abs() < 1e-3 && skin.ty.abs() < 1e-3);
@@ -908,10 +1218,10 @@ mod tests {
             vertices: vec![Vertex { x: 10.0, y: 20.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
             triangles: vec![],
             attachments: vec![],
-            bones: vec![Bone { parent: -1, bind: affine_trs(Pose { x: 100.0, y: 0.0, ..POSE_REST }) }],
-            animations: vec![Animation { id: 1, mirrors: false, fps: 30.0, frames: vec![vec![Pose { x: 40.0, y: 5.0, ..POSE_REST }]] }],
+            bones: vec![bone(-1, affine_trs(Pose { x: 100.0, y: 0.0, ..POSE_REST }))],
+            animations: vec![Animation { frames: vec![vec![Pose { x: 40.0, y: 5.0, ..POSE_REST }]], ..still(1) }],
         };
-        let placed = deform(&puppet, &skin_transforms(&puppet, Some(1), 0.0, 1.0));
+        let placed = deform(&puppet, &skin_transforms(&puppet, &[at_frame(1, 0.0)]));
         assert!((placed[0].0 + 50.0).abs() < 1e-3 && (placed[0].1 - 25.0).abs() < 1e-3, "got {:?}", placed[0]);
     }
 
@@ -930,16 +1240,10 @@ mod tests {
             vertices: vec![Vertex { x: 0.0, y: 10.0, u: 0.0, v: 0.0, bones: [0, 0, 0, 0], weights: [1.0, 0.0, 0.0, 0.0] }],
             triangles: vec![],
             attachments: vec![],
-            bones: vec![Bone { parent: -1, bind: AFFINE_IDENTITY }],
-            animations: vec![Animation {
-                id: 1,
-                mirrors: false,
-                fps: 1.0,
-                frames: vec![vec![POSE_REST], vec![Pose { scale_y: 0.0, ..POSE_REST }]],
-            }],
+            bones: vec![bone(-1, AFFINE_IDENTITY)],
+            animations: vec![Animation { frames: vec![vec![POSE_REST], vec![Pose { scale_y: 0.0, ..POSE_REST }]], ..still(1) }],
         };
-        // Half way to the flattened frame, so the sample does not wrap round.
-        let squashed = deform(&puppet, &skin_transforms(&puppet, Some(1), 0.5, 1.0));
+        let squashed = deform(&puppet, &skin_transforms(&puppet, &[at_frame(1, 0.5)]));
         assert!((squashed[0].1 - 5.0).abs() < 1e-3, "scale_y should halve y, got {}", squashed[0].1);
     }
 
