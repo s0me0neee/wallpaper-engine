@@ -503,6 +503,7 @@ pub struct Orthographic {
 /// that is how the file models them — they are distinguished by which of
 /// `image`, `particle` and `sound` is present, not by a type tag.
 #[derive(Debug, Deserialize)]
+#[expect(clippy::struct_excessive_bools, reason = "the format's own independent flags")]
 pub struct Object {
     #[serde(default)]
     pub name: String,
@@ -564,7 +565,20 @@ pub struct Object {
     pub horizontalalign: Option<String>,
     #[serde(default)]
     pub verticalalign: Option<String>,
-    /// A text layer's inset from each side of its box, in its own units; a bare number in the corpus.
+    /// Wrap lines at `maxwidth`, in the layer's own units.
+    #[serde(default)]
+    pub limitwidth: bool,
+    #[serde(default)]
+    pub maxwidth: f32,
+    /// Draw no more than `maxrows` lines, the last ending in an ellipsis if `limituseellipsis`.
+    #[serde(default)]
+    pub limitrows: bool,
+    #[serde(default)]
+    pub maxrows: usize,
+    #[serde(default)]
+    pub limituseellipsis: bool,
+    /// A text layer's inset from each side of its box. WE applies it only under an opaque background, so nothing
+    /// here reads it (`text::Frame`).
     #[serde(default)]
     pub padding: Option<Vec3>,
 

@@ -26,12 +26,13 @@
 use super::model::Object;
 use super::script;
 use crate::pkg::Archive;
-use ab_glyph::{Font, FontVec, PxScale, ScaleFont};
+use ab_glyph::{Font, FontRef, FontVec, GlyphId, PxScale, PxScaleFont, ScaleFont};
 use image::{Rgba, RgbaImage};
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
-/// Horizontal placement of each line within the layer's box.
+/// Which end of each line sits at the layer's origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Align {
     Left,
@@ -47,7 +48,7 @@ pub fn parse_align(name: &str) -> Align {
     }
 }
 
-/// Vertical placement of the block of lines within the layer's box.
+/// Which end of the block of lines sits at the layer's origin.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VAlign {
     Top,
@@ -79,7 +80,7 @@ pub struct Drawn {
 /// (0.9, 0.8, 0.9). At those scales the em per point is 4.13–4.20 (clock, `spincycle_3d`), 4.15–4.19 (date,
 /// Quicksand) and 4.09–4.48 (weekday, Alcubierre), where a line height per point spreads 4.1–4.9. Read at
 /// the published scales instead, line height looked like the constant (~3.9).
-const EM_PER_POINT: f32 = 4.17;
+const EM_PER_POINT: f32 = 300.0 / 72.0;
 
 /// Whether `value` is the editor's placeholder rather than real content.
 ///
@@ -103,16 +104,24 @@ fn live_text(object: &Object, stored: &str) -> Option<String> {
     script::run_text(script, object.text_script_properties.as_ref(), stored).ok()
 }
 
-/// Where a text layer's box lands on the canvas, in canvas pixels, and how many canvas pixels one of the
-/// layer's own units covers per axis. `flip` mirrors the layer about the box's centre (a negative scale).
+/// Where a text layer lands on the canvas, in canvas pixels.
+///
+/// The text hangs from the layer's origin by its alignment: left-aligned text starts there, right-aligned text
+/// ends there, and top and bottom do the same. Native WE puts 3749558337's day at x 1120.7 and the end of its
+/// clock at 1395.7, where their origins compute to 1120 and 1395, with their `padding` of 32 nowhere. It is around the
+/// text all the same: the layer's texture is the text plus its padding on every side, and the effects see that.
+/// 3497488774's button, filled by an effect, reaches 32 units past its text and 32 below its origin. The published
+/// `size` is only what the editor last measured.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame {
-    pub left: f32,
-    pub top: f32,
-    pub width: f32,
-    pub height: f32,
+    /// The layer's origin.
+    pub anchor: (f32, f32),
+    /// How many canvas pixels one of the layer's own units covers per axis.
     pub unit: (f32, f32),
+    /// Mirrored about the origin (a negative scale).
     pub flip: (bool, bool),
+    /// The roll the raster will be drawn at about its own centre, though the layer turns about its origin.
+    pub roll: f32,
 }
 
 /// Render one text object at `frame`.
@@ -139,7 +148,11 @@ pub struct Style {
     align: Align,
     valign: VAlign,
     pointsize: f32,
-    /// Inset from the box per side, in the layer's own units.
+    /// Where lines wrap, in the layer's own units.
+    max_width: Option<f32>,
+    max_rows: Option<usize>,
+    ellipsis: bool,
+    /// Room around the text, in the layer's own units.
     padding: (f32, f32),
 }
 
@@ -149,8 +162,17 @@ pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> R
         .ok_or_else(|| format!("font {font_name:?} is not in the package and no system font matched"))?;
     let align = parse_align(object.horizontalalign.as_deref().unwrap_or("center"));
     let valign = parse_valign(object.verticalalign.as_deref().unwrap_or("center"));
-    let padding = object.padding.map_or((0.0, 0.0), |padding| (padding.x.max(0.0), padding.y.max(0.0)));
-    Ok(Style { font, color: tint(object), align, valign, pointsize: object.pointsize, padding })
+    Ok(Style {
+        font,
+        color: tint(object),
+        align,
+        valign,
+        pointsize: object.pointsize,
+        max_width: Some(object.maxwidth).filter(|&width| object.limitwidth && width > 0.0),
+        max_rows: Some(object.maxrows).filter(|&rows| object.limitrows && rows > 0),
+        ellipsis: object.limituseellipsis,
+        padding: object.padding.map_or((0.0, 0.0), |padding| (padding.x.max(0.0), padding.y.max(0.0))),
+    })
 }
 
 /// Whether `text` is something to draw rather than an editor placeholder.
@@ -158,54 +180,100 @@ pub fn drawable(text: &str) -> bool {
     !is_placeholder(text)
 }
 
-/// `text` at `style`'s point size, aligned in `frame`'s box less its padding, on a raster covering both the
-/// box and wherever the glyphs run past it.
+/// `text` as the lines to draw: wrapped at `style`'s width, given here in pixels, and cut to its rows.
+fn layout(style: &Style, scaled: &Faces, text: &str, max_width: Option<f32>) -> Vec<String> {
+    let mut lines: Vec<String> = match max_width {
+        Some(width) => text.split('\n').flat_map(|line| wrap(scaled, line, width)).collect(),
+        None => text.split('\n').map(str::to_string).collect(),
+    };
+    if let Some(rows) = style.max_rows.filter(|&rows| rows < lines.len()) {
+        lines.truncate(rows);
+        if let Some(last) = lines.last_mut().filter(|_| style.ellipsis) {
+            while max_width.is_some_and(|width| line_advance(scaled, &format!("{last}...")) > width) && last.pop().is_some() {}
+            last.push_str("...");
+        }
+    }
+    lines
+}
+
+/// Break `line` so each piece fits `width`: at spaces, or beside an ideograph or kana, which no space separates.
+/// A single word longer than that stays whole.
+fn wrap(scaled: &Faces, line: &str, width: f32) -> Vec<String> {
+    // CJK radicals onwards, full-width forms included.
+    let ideographic = |character: char| character >= '\u{2E80}';
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    let mut word = String::new();
+    let mut characters = line.chars().peekable();
+    while let Some(character) = characters.next() {
+        word.push(character);
+        let breaks = characters.peek().is_none_or(|&next| character == ' ' || ideographic(character) || ideographic(next));
+        if !breaks {
+            continue;
+        }
+        if !current.is_empty() && line_advance(scaled, format!("{current}{word}").trim_end()) > width {
+            lines.push(std::mem::take(&mut current).trim_end().to_string());
+        }
+        current.push_str(&word);
+        word.clear();
+    }
+    lines.push(current);
+    lines
+}
+
+/// `text` at `style`'s point size, hung from `frame`'s anchor, on a raster covering both the published box and
+/// wherever the glyphs run past it.
 pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     // `PxScale` is a line height (ascent − descent); the em is a fixed fraction of it in each font.
     let line_per_em = style.font.units_per_em().map_or(1.0, |units| style.font.height_unscaled() / units);
     let per_line = EM_PER_POINT * style.pointsize.max(0.0) * line_per_em;
     let scale = PxScale { x: (per_line * frame.unit.0).max(1.0), y: (per_line * frame.unit.1).max(1.0) };
-    let scaled = style.font.as_scaled(scale);
-    let line_height = scaled.height() + scaled.line_gap();
+    let scaled = Faces { main: style.font.as_scaled(scale), em: (scale.x / line_per_em, scale.y / line_per_em), unit: frame.unit.0 };
+    let line_height = scaled.main.height() + scaled.main.line_gap();
 
-    let (inset_x, inset_y) = (style.padding.0 * frame.unit.0, style.padding.1 * frame.unit.1);
-    let inner_left = frame.left + inset_x.min(frame.width / 2.0);
-    let inner_top = frame.top + inset_y.min(frame.height / 2.0);
-    let inner_width = (frame.width - 2.0 * inset_x).max(0.0);
-    let inner_height = (frame.height - 2.0 * inset_y).max(0.0);
-
-    let lines: Vec<&str> = text.split('\n').collect();
-    #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
-    let block = scaled.height() + line_height * lines.len().saturating_sub(1) as f32;
-    let block_top = inner_top
-        + match style.valign {
-            VAlign::Top => 0.0,
-            VAlign::Center => (inner_height - block) / 2.0,
-            VAlign::Bottom => inner_height - block,
-        };
-
-    // Every glyph placed in canvas pixels, and the union of the box and their ink.
-    let mut glyphs = Vec::new();
-    let (mut min_x, mut min_y) = (frame.left, frame.top);
-    let (mut max_x, mut max_y) = (frame.left + frame.width, frame.top + frame.height);
-    for (index, line) in lines.iter().enumerate() {
-        let advance = line_advance(&scaled, line);
-        let mut pen = inner_left
-            + match style.align {
+    // Where something `width` across, or `height` down, starts for its alignment to put it on the anchor.
+    let start_x = |width: f32| {
+        frame.anchor.0
+            - match style.align {
                 Align::Left => 0.0,
-                Align::Center => (inner_width - advance) / 2.0,
-                Align::Right => inner_width - advance,
-            };
+                Align::Center => width / 2.0,
+                Align::Right => width,
+            }
+    };
+    let start_y = |height: f32| {
+        frame.anchor.1
+            - match style.valign {
+                VAlign::Top => 0.0,
+                // Centred without the last line's descent: WE's baseline is half the ascent below the origin, measured
+                // in Atami, Alcubierre, Noto Sans and Quicksand (0.48, 0.38, 0.55 and 0.48 em; plan.md §4.39).
+                VAlign::Center => f32::midpoint(height, scaled.main.descent()),
+                VAlign::Bottom => height,
+            }
+    };
+
+    let lines = layout(style, &scaled, text, style.max_width.map(|width| width * frame.unit.0));
+    #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
+    let block = scaled.main.height() + line_height * lines.len().saturating_sub(1) as f32;
+    let block_top = start_y(block);
+
+    // Every glyph placed in canvas pixels, and the union of the padded text and their ink.
+    let mut glyphs = Vec::new();
+    let widest = lines.iter().map(|line| line_advance(&scaled, line)).fold(0.0_f32, f32::max);
+    let padding = (style.padding.0 * frame.unit.0, style.padding.1 * frame.unit.1);
+    let (mut min_x, mut min_y) = (start_x(widest) - padding.0, block_top - padding.1);
+    let (mut max_x, mut max_y) = (min_x + widest + 2.0 * padding.0, min_y + block + 2.0 * padding.1);
+    for (index, line) in lines.iter().enumerate() {
+        let mut pen = start_x(line_advance(&scaled, line));
         #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
-        let baseline = block_top + scaled.ascent() + line_height * index as f32;
+        let baseline = block_top + scaled.main.ascent() + line_height * index as f32;
         let mut previous = None;
         for character in line.chars() {
-            let id = scaled.glyph_id(character);
-            if let Some(last) = previous {
-                pen += scaled.kern(last, id);
+            let (font, id) = scaled.face(character);
+            if let (Some(last), true) = (previous, scaled.is_main(&font)) {
+                pen += scaled.main.kern(last, id);
             }
-            let glyph = id.with_scale_and_position(scale, ab_glyph::point(pen, baseline));
-            if let Some(outline) = scaled.outline_glyph(glyph) {
+            let glyph = id.with_scale_and_position(font.scale(), ab_glyph::point(pen, baseline));
+            if let Some(outline) = font.outline_glyph(glyph) {
                 let bounds = outline.px_bounds();
                 min_x = min_x.min(bounds.min.x);
                 min_y = min_y.min(bounds.min.y);
@@ -213,8 +281,8 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
                 max_y = max_y.max(bounds.max.y);
                 glyphs.push(outline);
             }
-            pen += scaled.h_advance(id);
-            previous = Some(id);
+            pen += scaled.advance(&font, id);
+            previous = scaled.is_main(&font).then_some(id);
         }
     }
 
@@ -235,19 +303,31 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
         });
     }
 
-    // A mirrored layer mirrors about its box's centre, so text running past one side lands past the other.
+    // A mirrored layer mirrors about its origin, so text hanging to one side of it lands on the other.
     #[expect(clippy::cast_possible_truncation, reason = "canvas coordinates, a few thousand pixels")]
-    let (box_x, box_y) = ((2.0 * frame.left + frame.width).round() as i64, (2.0 * frame.top + frame.height).round() as i64);
+    let (twice_x, twice_y) = ((2.0 * frame.anchor.0).round() as i64, (2.0 * frame.anchor.1).round() as i64);
     let (mut left, mut top) = (left, top);
     if frame.flip.0 {
         image::imageops::flip_horizontal_in_place(&mut image);
-        left = box_x - right;
+        left = twice_x - right;
     }
     if frame.flip.1 {
         image::imageops::flip_vertical_in_place(&mut image);
-        top = box_y - bottom;
+        top = twice_y - bottom;
     }
-    Drawn { image, left, top }
+    let (dx, dy) = roll_offset(frame, (left, top), (width, height));
+    Drawn { image, left: left + dx, top: top + dy }
+}
+
+/// How far to move a raster, drawn turned about its own centre, for it to have turned about the layer's origin.
+fn roll_offset(frame: &Frame, (left, top): (i64, i64), (width, height): (u32, u32)) -> (i64, i64) {
+    #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
+    let (x, y) = (left as f32 + width as f32 / 2.0 - frame.anchor.0, top as f32 + height as f32 / 2.0 - frame.anchor.1);
+    let (sin, cos) = frame.roll.sin_cos();
+    // Counter-clockwise on screen, in y-down pixels.
+    #[expect(clippy::cast_possible_truncation, reason = "canvas coordinates, a few thousand pixels")]
+    let moved = ((x * cos + y * sin - x).round() as i64, (y * cos - x * sin - y).round() as i64);
+    moved
 }
 
 /// The layer's `color` with the object's alpha. Not times `brightness`, unlike an image layer: WE's
@@ -273,20 +353,61 @@ fn tint(object: &Object) -> Rgba<u8> {
     Rgba([channel(object.color.x), channel(object.color.y), channel(object.color.z), alpha])
 }
 
-fn line_advance<F: Font>(scaled: &impl ScaleFont<F>, line: &str) -> f32 {
+/// The layer's font at its size, and the system's for whatever it has no glyph for: 3490034653's font lacks one of the
+/// five characters in its caption and 3497488774's all the Chinese ones, and WE draws every one of them.
+struct Faces<'f> {
+    main: PxScaleFont<&'f FontVec>,
+    /// Pixels per em, by axis, which every face is drawn at.
+    em: (f32, f32),
+    /// Canvas pixels per unit of the layer, which advances are whole numbers of.
+    unit: f32,
+}
+
+impl<'f> Faces<'f> {
+    /// The face that draws `character`, and its glyph there; the layer's own missing glyph when no face has it.
+    fn face(&self, character: char) -> (PxScaleFont<&'f FontVec>, GlyphId) {
+        let id = self.main.glyph_id(character);
+        if id.0 != 0 || character.is_control() || character.is_whitespace() {
+            return (self.main, id);
+        }
+        let Some(font) = fallback_font(character) else { return (self.main, id) };
+        let line_per_em = font.units_per_em().map_or(1.0, |units| font.height_unscaled() / units);
+        (font.as_scaled(PxScale { x: self.em.0 * line_per_em, y: self.em.1 * line_per_em }), font.glyph_id(character))
+    }
+
+    /// How far a glyph moves the pen. WE lays text out at 300 dpi and drops the fraction of every advance: of the
+    /// library's 31 unlimited strings, whose measured `size` the scene stores, 58 % then agree to a pixel, against 6 %
+    /// with the fraction kept, which ran 4 % wide and wrapped 3497488774's notice elsewhere. `FreeType` hands
+    /// advances out in 64ths, hence the rounding first.
+    fn advance(&self, font: &PxScaleFont<&'f FontVec>, id: GlyphId) -> f32 {
+        if self.unit <= 0.0 {
+            return font.h_advance(id);
+        }
+        ((font.h_advance(id) / self.unit * 64.0).round() / 64.0).floor() * self.unit
+    }
+
+    fn is_main(&self, font: &PxScaleFont<&'f FontVec>) -> bool {
+        std::ptr::eq(font.font, self.main.font)
+    }
+}
+
+fn line_advance(scaled: &Faces, line: &str) -> f32 {
     let mut total = 0.0;
     let mut previous = None;
     for character in line.chars() {
-        let id = scaled.glyph_id(character);
-        if let Some(last) = previous {
-            total += scaled.kern(last, id);
+        let (font, id) = scaled.face(character);
+        if let (Some(last), true) = (previous, scaled.is_main(&font)) {
+            total += scaled.main.kern(last, id);
         }
-        total += scaled.h_advance(id);
-        previous = Some(id);
+        total += scaled.advance(&font, id);
+        previous = scaled.is_main(&font).then_some(id);
     }
     total
 }
 
+/// One glyph pixel over whatever is there. A layer has one text colour, and the raster is straight alpha, so the colour
+/// goes in whole and only the alpha accumulates (glyphs overlap in accented forms and tight kerning). Weighting the
+/// colour by its coverage too darkened every edge, and 3689822347's 0.8 text from WE's 233 to 185.
 fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32) {
     let (Ok(x), Ok(y)) = (u32::try_from(x), u32::try_from(y)) else {
         return;
@@ -294,38 +415,13 @@ fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage:
     if x >= image.width() || y >= image.height() {
         return;
     }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "coverage is 0.0..=1.0 and alpha is a u8"
-    )]
-    let alpha = (f32::from(color.0[3]) * coverage.clamp(0.0, 1.0)).round() as u8;
-    if alpha == 0 {
-        return;
+    let source = f32::from(color.0[3]) * coverage.clamp(0.0, 1.0);
+    let behind = f32::from(image.get_pixel(x, y).0[3]);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "two alphas combined stay in 0..=255")]
+    let alpha = (source + behind * (1.0 - source / 255.0)).round() as u8;
+    if alpha > 0 {
+        image.put_pixel(x, y, Rgba([color.0[0], color.0[1], color.0[2], alpha]));
     }
-    let existing = image.get_pixel(x, y).0;
-    // Straight-alpha "over"; glyphs in one line rarely overlap, but accented
-    // forms and tight kerning do.
-    let mix = |src: u8, dst: u8| -> u8 {
-        let a = f32::from(alpha) / 255.0;
-        #[expect(
-            clippy::cast_possible_truncation,
-            clippy::cast_sign_loss,
-            reason = "a convex combination of two u8s"
-        )]
-        let out = (f32::from(src) * a + f32::from(dst) * (1.0 - a)).round() as u8;
-        out
-    };
-    image.put_pixel(
-        x,
-        y,
-        Rgba([
-            mix(color.0[0], existing[0]),
-            mix(color.0[1], existing[1]),
-            mix(color.0[2], existing[2]),
-            alpha.max(existing[3]),
-        ]),
-    );
 }
 
 // ---------------------------------------------------------------------------
@@ -362,13 +458,55 @@ fn family_hint(path: &str) -> Option<&str> {
     (!stem.is_empty()).then_some(stem)
 }
 
-fn system_font(family: Option<&str>) -> Option<FontVec> {
+fn system_fonts() -> &'static fontdb::Database {
     static DB: OnceLock<fontdb::Database> = OnceLock::new();
-    let db = DB.get_or_init(|| {
+    DB.get_or_init(|| {
         let mut db = fontdb::Database::new();
         db.load_system_fonts();
         db
+    })
+}
+
+/// The system face to draw `character` with when a layer's own font cannot: a usual CJK or symbol face if it has it,
+/// else the first upright regular one that does. Each face is loaded once and kept for the life of the process.
+fn fallback_font(character: char) -> Option<&'static FontVec> {
+    const USUAL: [&str; 7] =
+        ["Microsoft YaHei", "PingFang SC", "Noto Sans CJK SC", "Yu Gothic", "Malgun Gothic", "Segoe UI Symbol", "Noto Sans"];
+    static CHOSEN: Mutex<Option<HashMap<char, Option<&'static FontVec>>>> = Mutex::new(None);
+    static LOADED: Mutex<Option<HashMap<fontdb::ID, &'static FontVec>>> = Mutex::new(None);
+    if let Some(&font) = CHOSEN.lock().ok()?.get_or_insert_default().get(&character) {
+        return font;
+    }
+    let db = system_fonts();
+    let has = |id: fontdb::ID| {
+        db.with_face_data(id, |data, index| {
+            FontRef::try_from_slice_and_index(data, index).is_ok_and(|font| font.glyph_id(character).0 != 0)
+        }) == Some(true)
+    };
+    let usual = USUAL.iter().filter_map(|name| {
+        db.query(&fontdb::Query { families: &[fontdb::Family::Name(name)], ..fontdb::Query::default() })
     });
+    let any = db
+        .faces()
+        .filter(|face| face.style == fontdb::Style::Normal && face.weight == fontdb::Weight::NORMAL)
+        .map(|face| face.id);
+    let font = usual.chain(any).find(|&id| has(id)).and_then(|id| {
+        let mut loaded = LOADED.lock().ok()?;
+        let loaded = loaded.get_or_insert_default();
+        if let Some(&font) = loaded.get(&id) {
+            return Some(font);
+        }
+        let font = db.with_face_data(id, |data, index| FontVec::try_from_vec_and_index(data.to_vec(), index).ok())??;
+        let font: &'static FontVec = Box::leak(Box::new(font));
+        loaded.insert(id, font);
+        Some(font)
+    });
+    CHOSEN.lock().ok()?.get_or_insert_default().insert(character, font);
+    font
+}
+
+fn system_font(family: Option<&str>) -> Option<FontVec> {
+    let db = system_fonts();
 
     let mut families: Vec<fontdb::Family> = Vec::new();
     if let Some(name) = family {
@@ -415,41 +553,96 @@ mod tests {
 
     fn test_style(align: Align) -> Style {
         let font = system_font(None).expect("a system face");
-        Style { font, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, padding: (0.0, 0.0) }
+        Style { font, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, max_width: None, max_rows: None, ellipsis: false, padding: (0.0, 0.0) }
     }
 
-    fn frame(width: f32, height: f32, flip: (bool, bool)) -> Frame {
-        Frame { left: 100.0, top: 50.0, width, height, unit: (0.5, 0.5), flip }
+    fn frame(flip: (bool, bool)) -> Frame {
+        Frame { anchor: (1000.0, 500.0), unit: (0.5, 0.5), flip, roll: 0.0 }
     }
 
     #[test]
-    fn glyphs_follow_pointsize_not_the_box() {
-        // 3326873240's weekday draws 3.5x wider than its box; the box only aligns it.
-        let style = test_style(Align::Center);
-        let small = draw(&style, "SATURDAY", &frame(20.0, 10.0, (false, false)));
-        let large = draw(&style, "SATURDAY", &frame(2000.0, 1000.0, (false, false)));
-        assert!(small.image.width() > 20 && small.image.height() > 10);
-        assert!(small.left < 100 && small.top < 50);
-        let ink_height = |drawn: &Drawn| {
-            let rows: Vec<u32> = (0..drawn.image.height())
-                .filter(|&y| (0..drawn.image.width()).any(|x| drawn.image.get_pixel(x, y).0[3] > 0))
-                .collect();
-            rows.last().zip(rows.first()).map_or(0, |(last, first)| last - first)
+    fn padding_surrounds_the_text_without_moving_it() {
+        let ends = |padding| {
+            let style = Style { valign: VAlign::Bottom, padding, ..test_style(Align::Left) };
+            let drawn = draw(&style, "close", &frame((false, false)));
+            let (width, height) = drawn.image.dimensions();
+            [drawn.left, drawn.top, drawn.left + i64::from(width), drawn.top + i64::from(height)]
         };
-        assert_eq!(ink_height(&small), ink_height(&large));
-        assert_eq!((large.left, large.top, large.image.width()), (100, 50, 2000));
+        let (bare, padded) = (ends((0.0, 0.0)), ends((32.0, 20.0)));
+        // Half a pixel to a unit, and the text still ends at its origin.
+        assert_eq!([bare[0], bare[3]], [1000, 500]);
+        assert_eq!([padded[0] - bare[0], padded[1] - bare[1], padded[2] - bare[2], padded[3] - bare[3]], [-16, -10, 16, 10]);
     }
 
     #[test]
-    fn a_mirrored_layer_mirrors_about_its_box() {
+    fn translucent_glyphs_keep_their_colour() {
+        let mut image = RgbaImage::new(1, 1);
+        blend_pixel(&mut image, 0, 0, Rgba([200, 100, 50, 204]), 0.5);
+        assert_eq!(image.get_pixel(0, 0).0, [200, 100, 50, 102]);
+        blend_pixel(&mut image, 0, 0, Rgba([200, 100, 50, 204]), 0.5);
+        assert_eq!(image.get_pixel(0, 0).0, [200, 100, 50, 163]);
+    }
+
+    #[test]
+    fn a_mirrored_layer_mirrors_about_its_origin() {
         let style = test_style(Align::Left);
-        let plain = draw(&style, "WEDNESDAY", &frame(40.0, 10.0, (false, false)));
-        let flipped = draw(&style, "WEDNESDAY", &frame(40.0, 10.0, (true, false)));
+        let plain = draw(&style, "WEDNESDAY", &frame((false, false)));
+        let flipped = draw(&style, "WEDNESDAY", &frame((true, false)));
         let right = |drawn: &Drawn| drawn.left + i64::from(drawn.image.width());
-        // Left-aligned text runs out of the box's right edge; mirrored, out of its left edge by as much.
-        assert_eq!(plain.left, 100);
-        assert_eq!(right(&flipped), 140);
-        assert_eq!(flipped.left - 100, 140 - right(&plain));
+        assert_eq!(plain.left, 1000, "left-aligned text starts at the origin");
+        assert_eq!(right(&flipped), 1000, "and mirrored, ends there");
+        assert_eq!(flipped.left - 1000, 1000 - right(&plain));
+    }
+
+    #[test]
+    fn text_hangs_from_its_origin_by_its_alignment() {
+        // 3749558337's day and clock sit at the two ends of one panel.
+        let ends = |align, valign| {
+            let drawn = draw(&Style { valign, ..test_style(align) }, "22:34", &frame((false, false)));
+            let (width, height) = drawn.image.dimensions();
+            (drawn.left, drawn.left + i64::from(width), drawn.top, drawn.top + i64::from(height))
+        };
+        let (left, _, top, _) = ends(Align::Left, VAlign::Top);
+        assert_eq!((left, top), (1000, 500));
+        let (_, right, _, bottom) = ends(Align::Right, VAlign::Bottom);
+        assert_eq!((right, bottom), (1000, 500));
+    }
+
+    #[test]
+    fn rolled_text_turns_about_its_origin() {
+        // A quarter turn counter-clockwise takes text that ran right of the origin to run up from it.
+        let frame = Frame { roll: std::f32::consts::FRAC_PI_2, ..frame((false, false)) };
+        assert_eq!(roll_offset(&frame, (1000, 490), (100, 20)), (-50, -50));
+    }
+
+    #[test]
+    fn an_advance_drops_its_fraction_of_a_unit() {
+        let font = system_font(None).expect("a system face");
+        // Half a canvas pixel per unit, so whole units are half pixels.
+        let scaled = Faces { main: font.as_scaled(PxScale::from(20.0)), em: (10.0, 10.0), unit: 0.5 };
+        for character in "response".chars() {
+            let (face, id) = scaled.face(character);
+            let (exact, units) = (face.h_advance(id), scaled.advance(&face, id) / 0.5);
+            assert!((units - units.round()).abs() < 1e-4);
+            assert!(exact - units * 0.5 > -0.01 && exact - units * 0.5 < 0.5);
+        }
+    }
+
+    #[test]
+    fn a_limited_width_wraps_and_limited_rows_cut() {
+        // 3497488774's notice: an 80-unit-tall box holding what was drawn as one line past the panel's edge.
+        let mut style = test_style(Align::Left);
+        let font = system_font(None).expect("a system face");
+        let scaled = Faces { main: font.as_scaled(PxScale::from(20.0)), em: (10.0, 10.0), unit: 1.0 };
+        let width = line_advance(&scaled, "one two");
+        assert_eq!(layout(&style, &scaled, "one two three\nfour", Some(width)), ["one two", "three", "four"]);
+        assert_eq!(layout(&style, &scaled, "one two three", None), ["one two three"]);
+        assert_eq!(layout(&style, &scaled, "unbreakable", Some(1.0)), ["unbreakable"]);
+        // Every ideograph may end a line.
+        assert_eq!(layout(&style, &scaled, "\u{91cd}\u{8981}", Some(1.0)), ["\u{91cd}", "\u{8981}"]);
+        style.max_rows = Some(1);
+        style.ellipsis = true;
+        assert_eq!(layout(&style, &scaled, "Artist\nTHIS LAYER", None), ["Artist..."]);
     }
 
     #[test]

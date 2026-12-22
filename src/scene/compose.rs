@@ -750,19 +750,14 @@ fn static_composition<'a>(
     })
 }
 
-/// Where a text layer's box lands: the object's own `size · scale` about its origin. The box only aligns
-/// the text; the glyphs follow `pointsize`, scaled like the rest of the layer (`text::draw`).
-fn text_frame(canvas: &Canvas, object: &Object, anchor: &Anchor) -> text::Frame {
-    let size = object.size.unwrap_or_default();
-    let (extent_x, extent_y) = ((size.x * anchor.scale.x).abs(), (size.y * anchor.scale.y).abs());
-    let (left, top) = to_pixels(canvas, anchor.origin.x - extent_x / 2.0, anchor.origin.y + extent_y / 2.0);
+/// Where a text layer lands: hung from its origin, with its published `size · scale` for the least its raster
+/// covers. The glyphs follow `pointsize`, scaled like the rest of the layer (`text::draw`).
+fn text_frame(canvas: &Canvas, anchor: &Anchor) -> text::Frame {
     text::Frame {
-        left,
-        top,
-        width: extent_x * canvas.scale,
-        height: extent_y * canvas.scale,
+        anchor: to_pixels(canvas, anchor.origin.x, anchor.origin.y),
         unit: ((anchor.scale.x * canvas.scale).abs(), (anchor.scale.y * canvas.scale).abs()),
         flip: (anchor.scale.x < 0.0, anchor.scale.y < 0.0),
+        roll: anchor.roll,
     }
 }
 
@@ -774,7 +769,7 @@ fn static_text<'a>(
     object: &'a Object,
     anchor: &Anchor,
 ) -> Result<StaticImage<'a>, String> {
-    let frame = text_frame(canvas, object, anchor);
+    let frame = text_frame(canvas, anchor);
     let drawn = text::render(archive, assets, object, &frame)?;
     Ok(StaticImage {
         object,
