@@ -321,6 +321,8 @@ evidence.
 - **A `.tex` without the `ClampUVs` flag (2) repeats**, and a layer whose material names a shader of its own (`flag`,
   `tint`) runs it before its effects.
 - **Parent transforms combine as matrices**: a child turned inside an unevenly scaled parent scales along its own axes.
+- **`vortex` is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
+  `directions` fills a flat disc (plan.md §4.40).
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.
 

@@ -2557,10 +2557,18 @@ velocity by speed × `length`, clamped (the 0.05/10/0 defaults are assumed); `ro
 **Puppets.** The mesh is drawn without a clip too, additive clips are measured from the bind pose, and `MDLE` is
 editor-only. **Other.** `null` members of package JSON mean absent; `smoothstep(A, A - w, x)` with w = 0 needs a floor.
 
-Open: 3497488774's remaining text error; 3307673833's thin blue arcs outside its circle, which WE draws and we do not;
+Open: 3497488774's remaining text error;
 3490034653's last rows; 3450697231's card count and sword glow; 3438699689's smoke is thinner than WE's;
 3293156956's blue blobs are far brighter than its preview's (no capture). An `eventfollow` child moves with its parent
 where a world-space one (`flags` bit 0) should leave its trail behind, and it vanishes with its parent. Roboto Mono and 3483456356's date do not fit the centring rule (weak matches).
+
+### 4.40 Star trails, sharpness, and a scene in 3D (2026-12-22)
+
+**Star trails.** `vortex` pushes along the tangent in proportion to the radius: it is not divided by it, so every star
+turns through a like angle and the trails are arcs of one circle (3354366708, and 3307673833's outer blue arcs). A
+`sphererandom` that names no `directions` fills a flat disc (`1 1 0`), and a `colorrandom` naming only one end wears
+`colorn` twice (3307673833's light; 3497488774 and 3460097090 name both and wear it once; why is unknown). WE's trails
+start almost empty and fill over about 30 s where ours start full.
 
 ## 5. The `common.h` problem
 

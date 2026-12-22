@@ -73,7 +73,7 @@ const SIM_HZ: f32 = 60.0;
 /// `Placement::max_sim_steps` so an old firefly does not cost 1000+ steps a
 /// frame (once the cap bites, the step count is fixed and the path stays
 /// frame-to-frame stable, just coarser).
-const MAX_STEPS: u32 = 4096;
+const MAX_STEPS: u32 = 18_000;
 /// Recursion cap for child systems: WE's own `rain_screen_4k` nests two levels.
 const MAX_DEPTH: u32 = 3;
 /// What a preset's `size` has to be divided by to land on screen, beyond the
@@ -228,7 +228,7 @@ enum Emitter {
         distancemin: model::Vec3,
         #[serde(default = "vec3_one")]
         distancemax: model::Vec3,
-        #[serde(default = "vec3_one")]
+        #[serde(default = "in_plane")]
         directions: model::Vec3,
         /// Per axis, which side of the origin to stay on: `0 0 1` puts the snow between the canvas and the viewer.
         #[serde(default)]
@@ -256,6 +256,11 @@ enum Emitter {
     },
     #[serde(other)]
     Unknown,
+}
+
+/// A sphere emitter naming no `directions` fills a disc.
+fn in_plane() -> model::Vec3 {
+    model::Vec3 { x: 1.0, y: 1.0, z: 0.0 }
 }
 
 impl Emitter {
@@ -1077,27 +1082,53 @@ fn integrate_stepped(
     points: &ControlPoints,
     speed: f32,
     age: f32,
-    prior: Option<Resume>,
+    prior: Option<&Resume>,
 ) -> (Integrated, Option<Resume>) {
     let whole = (age * SIM_HZ).floor().max(0.0) as u32;
     if whole > MAX_STEPS {
         return (integrate(preset, r, flow, points, speed, age, MAX_STEPS), None);
     }
     let dt = 1.0 / SIM_HZ;
-    let (mut motion, mut steps) = match prior {
-        Some((motion, steps)) if steps <= whole => (motion, steps),
-        _ => (Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 }, 0),
+    // The path a rope is drawn along: where the particle was every so many steps.
+    let rope = match preset.renderer.first() {
+        Some(Renderer::RopeTrail { length, segments }) => {
+            let segments = (*segments).clamp(2, 64);
+            Some((((length * SIM_HZ / segments as f32).round() as u32).max(1), segments as usize))
+        }
+        _ => None,
     };
-    while steps < whole {
-        advance(preset, r, flow, points, speed, &mut motion, dt);
-        steps += 1;
+    let mut now = prior.filter(|prior| prior.steps <= whole).cloned().unwrap_or_else(|| Resume {
+        motion: Motion { pos: r.start, vel: r.velocity * speed, rotation: r.rotation, spin: r.spin, age: 0.0 },
+        steps: 0,
+        trail: rope.map_or_else(Vec::new, |_| vec![r.start]),
+    });
+    while now.steps < whole {
+        advance(preset, r, flow, points, speed, &mut now.motion, dt);
+        now.steps += 1;
+        if let Some((every, segments)) = rope
+            && now.steps % every == 0
+        {
+            if now.trail.len() > segments {
+                now.trail.remove(0);
+            }
+            now.trail.push(now.motion.pos);
+        }
     }
-    let kept = (motion, steps);
+    let mut motion = now.motion;
     let rest = age - whole as f32 * dt;
     if rest > 0.0 {
         advance(preset, r, flow, points, speed, &mut motion, rest);
     }
-    (Integrated { pos: motion.pos, vel: motion.vel, rotation: motion.rotation, trail: Vec::new() }, Some(kept))
+    let mut trail = now.trail.clone();
+    if let Some((every, segments)) = rope {
+        // The far end creeps up as the near one grows, so that the length stays the same between two points.
+        if trail.len() > segments {
+            let since = ((whole % every) as f32 + rest * SIM_HZ) / every as f32;
+            trail[0] = trail[0].lerp(trail[1], since.min(1.0));
+        }
+        trail.push(motion.pos);
+    }
+    (Integrated { pos: motion.pos, vel: motion.vel, rotation: motion.rotation, trail }, Some(now))
 }
 
 /// Each live particle's state after its last whole step, by `(salt, emission)`, carried from frame to frame
@@ -1113,7 +1144,13 @@ pub struct SimCache {
 type Alive = (u64, f32, Live, Option<Resume>);
 
 /// A particle's state after some number of whole steps, to resume integrating from.
-type Resume = (Motion, u32);
+#[derive(Clone)]
+struct Resume {
+    motion: Motion,
+    steps: u32,
+    /// Where it was at regular steps, oldest first, for as long as a `ropetrail` is. Empty for any other renderer.
+    trail: Vec<Vec3>,
+}
 
 /// A particle's integrated state: where `advance` leaves it after each step.
 #[derive(Clone, Copy)]
@@ -1155,14 +1192,16 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
             }
             Operator::Vortex { distanceinner, distanceouter, speedinner, speedouter, audioprocessingmode: 0 } => {
                 // Tangential, about the same system origin: the radius picks
-                // the speed, and the sign of the speed picks the direction.
+                // the force, and its sign the direction. Not weaker with distance
+                // of itself: 3354366708's stars, held back by `drag` 5, then trace
+                // a like angle at every radius, the star trails WE shows.
                 let radius = pos.truncate().length();
                 if radius > 1.0 {
                     let reach = (distanceouter - distanceinner).max(1e-3);
                     let k = ((radius - distanceinner) / reach).clamp(0.0, 1.0);
                     let tangential = speedinner + (speedouter - speedinner) * k;
                     let around = Vec3::new(-pos.y, pos.x, 0.0) / radius;
-                    vel += around * (tangential * speed) * dt / radius.max(4.0);
+                    vel += around * (tangential * speed) * dt;
                 }
             }
             Operator::AngularMovement { force, drag } => {
@@ -1189,7 +1228,10 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
 fn display(preset: &Preset, r: &Rolled, age: f32, path: Integrated, tint: Option<Vec3>) -> Live {
     let mut size = r.size;
     let mut alpha = r.alpha;
-    let mut color = tint.unwrap_or(r.color);
+    // A `colorrandom` naming only one end leaves the tint applied twice too: 3307673833's star trails add light in the ratio
+    // 0.06 : 0.015 : 1 for a tint of 0.27 : 0.16 : 1. Fireflies (3497488774) and embers (3460097090), whose presets name both, wear it once.
+    let twice = preset.initializer.iter().any(|init| matches!(init, Initializer::ColorRandom { min, max } if min.is_some() != max.is_some()));
+    let mut color = tint.map_or(r.color, |tint| if twice { tint * tint } else { tint });
     let mut draw_pos = path.pos;
     let life_frac = (age / r.lifetime).clamp(0.0, 1.0);
 
@@ -1826,12 +1868,11 @@ fn collect_preset(
     // shapes and hang `eventfollow` children serially, which is what fixes
     // their draw order.
     let points = control_points(preset, place);
-    // A rope needs its path's history, which only the from-birth integration keeps.
-    let known = cache.as_deref().filter(|_| !matches!(renderer, Renderer::RopeTrail { .. }));
+    let known = cache.as_deref();
     let longest = longest_lifetime(preset, &place.overrides);
     let life = |n| lifetime(preset, &place.overrides, salt, n);
     let rolled = |born: &Born| Rolled { lifetime: born.lifetime, birth: born.birth, ..roll(preset, emitter, seed(salt, born.n)) };
-    let alive: Vec<Alive> = emitted(&em, time, 0.0, longest, life)
+    let mut alive: Vec<Alive> = emitted(&em, time, 0.0, longest, life)
         .into_par_iter()
         .map(|born| {
             let Born { n, birth, .. } = born;
@@ -1839,7 +1880,7 @@ fn collect_preset(
             let rolled = rolled(&born);
             match known {
                 Some(known) => {
-                    let prior = known.states.get(&(salt, n)).map(|&(resume, _)| resume);
+                    let prior = known.states.get(&(salt, n)).map(|(resume, _)| resume);
                     let (path, resume) = integrate_stepped(preset, &rolled, &flow, &points, speed, age, prior);
                     (n, birth, display(preset, &rolled, age, path, tint), resume)
                 }
@@ -1849,9 +1890,9 @@ fn collect_preset(
         .collect();
     if let Some(cache) = cache.as_deref_mut() {
         let seen = cache.frame;
-        for (n, _, _, resume) in &alive {
-            if let Some(resume) = resume {
-                cache.states.insert((salt, *n), (*resume, seen));
+        for (n, _, _, resume) in &mut alive {
+            if let Some(resume) = resume.take() {
+                cache.states.insert((salt, *n), (resume, seen));
             }
         }
     }
@@ -2394,12 +2435,51 @@ mod tests {
         let flow = Perlin::new(7);
         let rolled = roll(&drifting, &drifting.emitter[0], seed(7, 3));
         let (cold, _) = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, 12.345, None);
-        let mut resume = None;
+        let mut resume: Option<Resume> = None;
         for age in [0.01, 1.0, 1.5, 7.77, 12.0] {
-            resume = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, age, resume).1;
+            resume = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, age, resume.as_ref()).1;
         }
-        let (warm, _) = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, 12.345, resume);
+        let (warm, _) = integrate_stepped(&drifting, &rolled, &flow, &NO_CONTROL_POINTS, 1.0, 12.345, resume.as_ref());
         assert_eq!((cold.pos, cold.vel, cold.rotation), (warm.pos, warm.vel, warm.rotation));
+    }
+
+    /// 3354366708's star trails: every star turns by a like angle, whatever its distance, and its trail is where it was
+    /// over the last `length` seconds, on the disc a sphere emitter fills when it names no `directions`.
+    #[test]
+    fn a_vortex_draws_star_trails() {
+        let stars = preset(
+            r#"{"emitter":[{"name":"sphererandom","distancemax":1600,"rate":500}],
+                "initializer":[{"name":"lifetimerandom","min":300,"max":300}],
+                "operator":[{"name":"movement","drag":5},
+                    {"name":"vortex","distanceinner":0,"distanceouter":7000,"speedinner":0,"speedouter":-500}],
+                "renderer":[{"name":"ropetrail","length":30,"segments":16}],"maxcount":10}"#,
+        );
+        let flow = Perlin::new(7);
+        for n in 0..6 {
+            let star = roll(&stars, &stars.emitter[0], seed(7, n));
+            assert!(star.start.z.abs() < 1e-6);
+            let (seen, resume) = integrate_stepped(&stars, &star, &flow, &NO_CONTROL_POINTS, 1.0, 100.3, None);
+            let (first, last) = (seen.trail[0].truncate(), seen.trail[seen.trail.len() - 1].truncate());
+            assert_eq!((seen.trail.len(), last), (18, seen.pos.truncate()));
+            let turned = last.angle_to(first);
+            assert!((0.35..0.5).contains(&turned), "turned {turned} clockwise");
+            // Resumed a frame later, it is the same trail.
+            let (warm, _) = integrate_stepped(&stars, &star, &flow, &NO_CONTROL_POINTS, 1.0, 101.7, resume.as_ref());
+            let (cold, _) = integrate_stepped(&stars, &star, &flow, &NO_CONTROL_POINTS, 1.0, 101.7, None);
+            assert_eq!(warm.trail, cold.trail);
+        }
+    }
+
+    #[test]
+    fn a_tint_is_worn_twice_where_colorrandom_names_one_end() {
+        let tint = Vec3::new(0.5, 0.25, 1.0);
+        let worn = |color: &str| {
+            let p = preset(&format!(r#"{{"emitter":[{{"name":"sphererandom"}}],"initializer":[{{"name":"colorrandom",{color}}}]}}"#));
+            let rolled = roll(&p, &p.emitter[0], seed(3, 4));
+            simulate(&p, &rolled, &Perlin::new(1), &NO_CONTROL_POINTS, 1.0, 0.5, MAX_STEPS, Some(tint)).color
+        };
+        assert_eq!(worn(r#""min":"255 255 255""#), tint * tint);
+        assert_eq!(worn(r#""min":"0 0 0","max":"255 255 255""#), tint);
     }
 
     /// A full system stops emitting until a particle dies, however fast its emitter asks to run. Recycling a slot
