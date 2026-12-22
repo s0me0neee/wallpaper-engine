@@ -3294,6 +3294,12 @@ browser down, the same separation §14.3 decided for the daemon. The desktop mod
 purpose until the daemon exists; launching it from the UI today would tie the background to the
 UI's lifetime, the thing §14.3 rules out.
 
+What WE lists is less than what is on disk. Steam keeps every account's Workshop items in one folder, and WE shows only
+the signed-in account's (`subscribedby` in `appworkshop_431960.acf`, which can name several); `category: Asset` items
+belong to the editor; and `defaultprojects/visibility.json` says which bundled wallpapers the user has hidden. On the
+Windows machine that took 174 entries down to 117: Steam's own subscription list for the account has 120, one not
+downloaded and two assets. A dropdown beside the sort order brings the other accounts' back ("All accounts", 153).
+
 Open: no per-wallpaper property overrides yet (§14.2, persisted state); unpacked scenes (`defaultprojects`, no `scene.pkg`) need the archive
 layer to read a directory before they can play; the engine binary is found beside the UI or in the
 repo's `target/release`, not yet shipped as a Tauri sidecar.

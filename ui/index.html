@@ -21,6 +21,10 @@
         <button data-kind="application" class="chip">App</button>
       </div>
       <label class="toggle"><input id="playable" type="checkbox" /> Playable only</label>
+      <select id="accounts" class="select" aria-label="Steam accounts" title="Whose Workshop subscriptions to list" hidden>
+        <option value="mine">My Steam account</option>
+        <option value="all">All accounts</option>
+      </select>
       <select id="sort" class="select" aria-label="Sort">
         <option value="added">Recently added</option>
         <option value="title">Title</option>

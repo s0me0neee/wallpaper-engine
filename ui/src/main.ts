@@ -15,6 +15,7 @@ interface Wallpaper {
   rating: string | null;
   description: string | null;
   added: number;
+  foreign: boolean;
   blocked: string | null;
 }
 
@@ -37,6 +38,7 @@ interface Settings {
   fps: string;
   scale: string;
   weAssets: boolean;
+  allAccounts: boolean;
 }
 
 const SOURCE_LABEL: Record<Source, string> = { workshop: "Workshop", default: "Bundled with WE", mine: "My projects" };
@@ -60,7 +62,7 @@ const state = {
 };
 
 function loadSettings(): Settings {
-  const fallback = { fps: "", scale: "", weAssets: true };
+  const fallback = { fps: "", scale: "", weAssets: true, allAccounts: false };
   try {
     return { ...fallback, ...JSON.parse(localStorage.getItem("simulate-settings") ?? "{}") };
   } catch {
@@ -87,9 +89,14 @@ function byDir(dir: string | null): Wallpaper | undefined {
   return state.library?.wallpapers.find((wallpaper) => wallpaper.dir === dir);
 }
 
+// What the account filter leaves, which is what the "Installed" count counts.
+function accountWallpapers(): Wallpaper[] {
+  return (state.library?.wallpapers ?? []).filter((wallpaper) => state.settings.allAccounts || !wallpaper.foreign);
+}
+
 function visibleWallpapers(): Wallpaper[] {
   const query = state.query.trim().toLowerCase();
-  const list = (state.library?.wallpapers ?? []).filter((wallpaper) => {
+  const list = accountWallpapers().filter((wallpaper) => {
     if (state.kind && wallpaper.kind !== state.kind) return false;
     if (state.playableOnly && wallpaper.blocked) return false;
     if (!query) return true;
@@ -147,7 +154,9 @@ function loadThumbnail(frame: HTMLElement) {
 function renderGrid() {
   const grid = $("grid");
   const list = visibleWallpapers();
-  $("count").textContent = String(state.library?.wallpapers.length ?? "");
+  $("count").textContent = state.library ? String(accountWallpapers().length) : "";
+  // Nothing to choose on a computer with one account.
+  $("accounts").hidden = !state.library?.wallpapers.some((wallpaper) => wallpaper.foreign);
   grid.replaceChildren();
 
   if (!state.library) {
@@ -407,11 +416,17 @@ function renderAll() {
   renderStatus();
 }
 
+// Move the selection to the first wallpaper when the one selected is no longer listed.
+function keepSelection() {
+  const listed = accountWallpapers();
+  if (!listed.some((wallpaper) => wallpaper.dir === state.selected)) state.selected = listed[0]?.dir ?? null;
+}
+
 async function refresh() {
   try {
     state.library = await invoke<Library>("library");
     state.running = state.library.running;
-    if (!byDir(state.selected)) state.selected = state.library.wallpapers[0]?.dir ?? null;
+    keepSelection();
   } catch (error) {
     showError(error);
   }
@@ -464,6 +479,14 @@ function wireToolbar() {
   playable.addEventListener("change", () => {
     state.playableOnly = playable.checked;
     renderGrid();
+  });
+  const accounts = $<HTMLSelectElement>("accounts");
+  accounts.value = state.settings.allAccounts ? "all" : "mine";
+  accounts.addEventListener("change", () => {
+    state.settings.allAccounts = accounts.value === "all";
+    saveSettings();
+    keepSelection();
+    renderAll();
   });
   const sort = $<HTMLSelectElement>("sort");
   sort.addEventListener("change", () => {

@@ -1,6 +1,7 @@
 //! Finding Wallpaper Engine on disk: its install, its stock assets, and every wallpaper it would list.
 
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::UNIX_EPOCH;
 
@@ -43,6 +44,9 @@ pub struct Install {
     /// `None` means the engine falls back to its own stand-ins.
     pub assets: Option<Assets>,
     pub folders: Vec<Folder>,
+    /// The Steam account signed in, or last to be. Steam keeps every account's Workshop items in one folder.
+    #[serde(skip)]
+    pub account: Option<u32>,
     /// Why Steam or WE was not found, for the status bar.
     pub notes: Vec<String>,
 }
@@ -60,6 +64,8 @@ pub struct Wallpaper {
     pub description: Option<String>,
     /// Seconds since the epoch; WE's "date subscribed" ordering is the folder's age.
     pub added: u64,
+    /// Only other Steam accounts on this computer subscribed to it, so WE does not list it for this one.
+    pub foreign: bool,
     /// Why `simulate` cannot play it, or `None` when it can.
     pub blocked: Option<String>,
 }
@@ -74,6 +80,9 @@ struct Manifest {
     preview: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
+    /// `Asset` for a building block of the editor's, which WE does not list; absent for nearly every wallpaper.
+    #[serde(default)]
+    category: Option<String>,
     #[serde(default)]
     contentrating: Option<String>,
     #[serde(default)]
@@ -86,6 +95,9 @@ pub fn detect() -> Install {
     match steamlocate::locate() {
         Ok(steam) => {
             install.steam = Some(steam.path().to_path_buf());
+            install.account = std::fs::read_to_string(steam.path().join("config/loginusers.vdf"))
+                .ok()
+                .and_then(|users| signed_in(&users));
             match steam.find_app(WALLPAPER_ENGINE_APP_ID) {
                 Ok(Some((app, library))) => install.app = Some(library.resolve_app_dir(&app)),
                 Ok(None) => install.notes.push("Wallpaper Engine is not installed in any Steam library".to_string()),
@@ -125,16 +137,102 @@ fn is_asset_tree(path: &Path) -> bool {
     path.join("shaders").is_dir()
 }
 
-pub fn scan(folders: &[Folder]) -> Vec<Wallpaper> {
-    let mut found: Vec<Wallpaper> = folders
-        .iter()
-        .flat_map(|folder| {
-            let entries = std::fs::read_dir(&folder.path).into_iter().flatten().flatten();
-            entries.filter_map(|entry| read_wallpaper(&entry.path(), folder.source))
-        })
-        .collect();
-    found.sort_by_key(|wallpaper| std::cmp::Reverse(wallpaper.added));
+/// Every wallpaper WE would list for some account on this computer, newest first; `Wallpaper::foreign` marks those it
+/// would not list for the one signed in.
+pub fn scan(install: &Install) -> Vec<Wallpaper> {
+    let mut found = Vec::new();
+    for folder in &install.folders {
+        let (mut foreign, mut hidden) = (HashSet::new(), HashSet::new());
+        match (folder.source, install.account) {
+            (Source::Workshop, Some(account)) => foreign = foreign_items(&folder.path, account),
+            (Source::Default, _) => hidden = hidden_defaults(&folder.path),
+            _ => {}
+        }
+        let entries = std::fs::read_dir(&folder.path).into_iter().flatten().flatten();
+        found.extend(entries.filter_map(|entry| read_wallpaper(&entry.path(), folder.source)).filter_map(|wallpaper| {
+            let foreign = foreign.contains(&wallpaper.id);
+            (!hidden.contains(&wallpaper.id)).then_some(Wallpaper { foreign, ..wallpaper })
+        }));
+    }
+    found.sort_by_key(|wallpaper: &Wallpaper| std::cmp::Reverse(wallpaper.added));
     found
+}
+
+/// The items under `workshop` that only another account than `account` subscribed to, from the manifest Steam keeps
+/// two folders up. An item it says nothing about is not among them.
+fn foreign_items(workshop: &Path, account: u32) -> HashSet<String> {
+    let manifest = workshop
+        .ancestors()
+        .nth(2)
+        .and_then(|root| std::fs::read_to_string(root.join(format!("appworkshop_{WALLPAPER_ENGINE_APP_ID}.acf"))).ok())
+        .unwrap_or_default();
+    vdf_values(&manifest)
+        .into_iter()
+        .filter_map(|(path, value)| match path.as_slice() {
+            [_, details, id, key] if details == "WorkshopItemDetails" && key.eq_ignore_ascii_case("subscribedby") => {
+                // One account, or several between commas.
+                let subscribers: Vec<u32> = value.split(',').filter_map(|id| id.trim().parse().ok()).collect();
+                (!subscribers.is_empty() && !subscribers.contains(&account)).then(|| id.clone())
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// The wallpapers shipped with WE that its user has hidden: it notes `"beach": false` in a file beside them.
+fn hidden_defaults(folder: &Path) -> HashSet<String> {
+    let visible: HashMap<String, bool> = std::fs::read(folder.join("visibility.json"))
+        .ok()
+        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        .unwrap_or_default();
+    visible.into_iter().filter(|(_, visible)| !visible).map(|(name, _)| name).collect()
+}
+
+/// The account id of the user `loginusers.vdf` marks as most recent, or failing a mark, of the latest to sign in.
+fn signed_in(loginusers: &str) -> Option<u32> {
+    let mut users: HashMap<u64, (bool, u64)> = HashMap::new();
+    for (path, value) in vdf_values(loginusers) {
+        let [_, id, key] = path.as_slice() else { continue };
+        let Ok(id) = id.parse() else { continue };
+        let user = users.entry(id).or_default();
+        if key.eq_ignore_ascii_case("mostrecent") {
+            user.0 = value == "1";
+        } else if key.eq_ignore_ascii_case("timestamp") {
+            user.1 = value.parse().unwrap_or_default();
+        }
+    }
+    let (id, _) = users.into_iter().max_by_key(|&(_, rank)| rank)?;
+    // The low half of a 64-bit Steam ID is the account; the rest says what kind it is.
+    u32::try_from(id & u64::from(u32::MAX)).ok()
+}
+
+/// Every value of a Steam text file with the keys leading to it, outermost first.
+fn vdf_values(text: &str) -> Vec<(Vec<String>, String)> {
+    let mut values = Vec::new();
+    let mut path: Vec<String> = Vec::new();
+    let mut key: Option<String> = None;
+    let mut chars = text.chars();
+    while let Some(next) = chars.next() {
+        match next {
+            '"' => {
+                let mut token = String::new();
+                while let Some(inner) = chars.next().filter(|&inner| inner != '"') {
+                    token.extend(if inner == '\\' { chars.next() } else { Some(inner) });
+                }
+                if let Some(key) = key.take() {
+                    values.push((path.iter().cloned().chain([key]).collect(), token));
+                } else {
+                    key = Some(token);
+                }
+            }
+            '{' => path.extend(key.take()),
+            '}' => {
+                path.pop();
+            }
+            _ => {}
+        }
+    }
+    values
 }
 
 fn read_wallpaper(dir: &Path, source: Source) -> Option<Wallpaper> {
@@ -156,6 +254,9 @@ fn read_wallpaper(dir: &Path, source: Source) -> Option<Wallpaper> {
         Ok(manifest) => (manifest, None),
         Err(error) => (Manifest::default(), Some(format!("project.json is unreadable: {error}"))),
     };
+    if manifest.category.as_deref().is_some_and(|category| category.eq_ignore_ascii_case("asset")) {
+        return None;
+    }
 
     // `preview` is Workshop content: only a bare file name beside project.json is followed.
     let preview = manifest
@@ -179,6 +280,7 @@ fn read_wallpaper(dir: &Path, source: Source) -> Option<Wallpaper> {
         rating: manifest.contentrating,
         description: manifest.description.filter(|text| !text.trim().is_empty()),
         added,
+        foreign: false,
         blocked,
     })
 }
@@ -239,5 +341,63 @@ mod tests {
         let wallpaper = read_wallpaper(dir.path(), Source::Workshop).expect("a wallpaper");
         assert!(wallpaper.blocked.is_some_and(|reason| reason.contains("unreadable")));
         assert_ne!(wallpaper.title, "");
+    }
+
+    #[test]
+    fn an_editor_asset_is_not_a_wallpaper() {
+        let dir = wallpaper_dir(r#"{"category":"Asset","file":"x.json","title":"x"}"#, &[]);
+        assert!(read_wallpaper(dir.path(), Source::Workshop).is_none());
+    }
+
+    #[test]
+    fn the_signed_in_account_is_the_marked_one_or_else_the_latest() {
+        let user = |id: &str, rest: &str| format!("\"{id}\" {{ \"PersonaName\" \"a \\\" {{ b\" {rest} }}\n");
+        let marked = [
+            user("76561197960265729", r#""MostRecent" "1" "Timestamp" "5""#),
+            user("76561197960265730", r#""MostRecent" "0" "Timestamp" "9""#),
+        ];
+        assert_eq!(signed_in(&format!("\"users\" {{ {} }}", marked.concat())), Some(1));
+        let unmarked = [
+            user("76561197960265729", r#""timestamp" "5""#),
+            user("76561197960265730", r#""timestamp" "9""#),
+        ];
+        assert_eq!(signed_in(&format!("\"users\" {{ {} }}", unmarked.concat())), Some(2));
+        assert_eq!(signed_in(""), None);
+    }
+
+    #[test]
+    fn hidden_defaults_are_left_out_and_other_accounts_items_marked() {
+        let root = tempfile::tempdir().expect("temp dir");
+        let project = |dir: PathBuf| {
+            std::fs::create_dir_all(&dir).expect("create dir");
+            std::fs::write(dir.join("project.json"), r#"{"type":"video"}"#).expect("write manifest");
+        };
+        let (workshop, defaults) = (root.path().join("content/431960"), root.path().join("defaultprojects"));
+        for id in ["10", "11", "12", "14"] {
+            project(workshop.join(id));
+        }
+        for name in ["beach", "retro"] {
+            project(defaults.join(name));
+        }
+        // 12 is not in the manifest, and 13 is not on disk.
+        let manifest = r#""AppWorkshop" { "appid" "431960" "WorkshopItemDetails" {
+            "10" { "manifest" "1" "subscribedby" "1" } "11" { "subscribedby" "2" } "13" { "subscribedby" "2" }
+            "14" { "subscribedby" "2,1" } } }"#;
+        std::fs::write(root.path().join("appworkshop_431960.acf"), manifest).expect("write manifest");
+        std::fs::write(defaults.join("visibility.json"), r#"{"beach": false, "retro": true}"#).expect("write visibility");
+
+        let folders = vec![
+            Folder { path: workshop, source: Source::Workshop },
+            Folder { path: defaults, source: Source::Default },
+        ];
+        let listed = |account: Option<u32>| {
+            let install = Install { folders: folders.clone(), account, ..Install::default() };
+            let mark = |wallpaper: Wallpaper| wallpaper.id + if wallpaper.foreign { "*" } else { "" };
+            let mut ids: Vec<String> = scan(&install).into_iter().map(mark).collect();
+            ids.sort();
+            ids.join(" ")
+        };
+        assert_eq!(listed(Some(1)), "10 11* 12 14 retro");
+        assert_eq!(listed(None), "10 11 12 14 retro", "with nobody known to be signed in, nothing is foreign");
     }
 }

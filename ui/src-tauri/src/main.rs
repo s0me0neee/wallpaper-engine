@@ -26,7 +26,7 @@ struct Library {
 #[tauri::command]
 async fn library(app: tauri::AppHandle, state: State<'_, App>) -> Result<Library, String> {
     let install = library::detect();
-    let wallpapers = library::scan(&install.folders);
+    let wallpapers = library::scan(&install);
     // Previews are read straight from the library folders, and from nowhere else.
     let scope = app.asset_protocol_scope();
     for folder in &install.folders {
