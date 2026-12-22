@@ -129,6 +129,7 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
                  init: typeof init === 'function' ? init : undefined, \
                  update: typeof update === 'function' ? update : undefined, \
                  applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : undefined, \
+                 cursorMove: typeof cursorMove === 'function' ? cursorMove : undefined, \
                  animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined }}; }}, \
                  {properties}, {initial});",
                 path = Value::String(script.path.clone()),
@@ -189,6 +190,12 @@ pub fn unbake_scripted_alpha(scene: &mut Scene) {
 }
 
 impl ScriptHost {
+    /// Tell the scripts where the pointer has moved to, in fractions of the canvas from its top left. Their
+    /// `cursorMove` hears of it at the next step.
+    pub fn point_at(&self, (x, y): (f32, f32)) -> Result<()> {
+        self.eval(&format!("__we.point({x}, {y});")).map_err(|error| anyhow!("moving the scripts' pointer: {error}"))
+    }
+
     /// Give the host `__weSample(track, frame)`, so a keyframed value a script also drives bends along the same
     /// curves as one it does not.
     fn share_tracks(&self, tracks: Vec<Track>) -> rquickjs::Result<()> {
@@ -276,6 +283,7 @@ fn layer_config(object: &Object, sampled: &mut Vec<Track>) -> Value {
         "parallaxDepth": [object.parallax_depth.x, object.parallax_depth.y],
         // Whether `getVideoTexture` answers: only an image layer can hold a video.
         "imageLayer": object.image.is_some(),
+        "particles": object.particle.is_some(),
         "effects": object.effects.iter().map(|effect| json!({
             "name": effect.name,
             "visible": effect.visible,
@@ -341,6 +349,22 @@ mod tests {
             last = time;
         }
         frame.unwrap()
+    }
+
+    #[test]
+    fn a_layer_follows_the_pointer_and_hears_it_move() {
+        // 3448877775: `zzz` sits on the pointer, and is stopped by it moving.
+        let scene = scene(
+            r#"{"general":{"orthogonalprojection":{"width":3840,"height":2160}},
+                "objects":[{"id":1,"particle":"zzz.json","origin":{"value":"1906 1654 0",
+                "script":"export function update(value) { return input.cursorWorldPosition; } export function cursorMove(event) { thisLayer.stop(); }"}}]}"#,
+        );
+        let host = start(&scene, &Map::new(), (3840, 2160), Some(0.0)).unwrap().unwrap();
+        let resting = step(&host, 0.0, 0.0).unwrap();
+        assert_eq!((resting.layers[0].origin, resting.layers[0].visible), ([1920.0, 1080.0, 0.0], true));
+        host.point_at((0.25, 0.1)).unwrap();
+        let moved = step(&host, 0.1, 0.1).unwrap();
+        assert_eq!((moved.layers[0].origin, moved.layers[0].visible), ([960.0, 1944.0, 0.0], false));
     }
 
     #[test]

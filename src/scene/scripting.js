@@ -345,9 +345,11 @@
         getCurrentTime: () => 0, setCurrentTime() {}, duration: 0, rate: 1,
     });
     class Layer {
-        constructor({ imageLayer, effects, clips, animationLayers, tracks, sheet, ...state }) {
+        constructor({ imageLayer, particles, effects, clips, animationLayers, tracks, sheet, ...state }) {
             const hidden = (name, value) => Object.defineProperty(this, name, { value, enumerable: false, writable: true });
             hidden('imageLayer', imageLayer);
+            hidden('_particles', particles);
+            hidden('_stopped', false);
             hidden('_effects', effects.map((effect) => new Effect(this, effect)));
             hidden('_clips', clips);
             hidden('_animationLayers', animationLayers.flatMap((options) => {
@@ -395,11 +397,12 @@
         }
         getEffect(key) { return (typeof key === 'number' ? this._effects[key] : this._effects.find((e) => e.name === key)) || null; }
         getMaterial() { return new Material(this, {}); }
-        // A sound layer's; nothing plays here.
-        play() {}
-        stop() {}
+        // A particle system's or a sound layer's; no sound plays here. A stopped system is not drawn: 3448877775's
+        // `zzz` over the pointer goes while the mouse moves.
+        play() { this._stopped = false; }
+        stop() { this._stopped = true; }
         pause() {}
-        isPlaying() { return false; }
+        isPlaying() { return !!this._particles && !this._stopped; }
         getEffectCount() { return this._effects.length; }
         getParticleSystem() { return null; }
         getVideoTexture() { return this.imageLayer ? videoTexture() : null; }
@@ -539,8 +542,16 @@
         }
     };
 
+    let pointerMoved = false;
     globalThis.__we = {
         modules,
+        // The real pointer, in fractions of the canvas from its top left.
+        point(x, y) {
+            const { x: width, y: height } = engine.canvasSize;
+            input.cursorWorldPosition = new Vec3(x * width, (1 - y) * height, 0);
+            input.cursorScreenPosition = new Vec2(x, y);
+            pointerMoved = true;
+        },
         configure(config) {
             engine.canvasSize = new Vec2(config.canvas[0], config.canvas[1]);
             engine.screenResolution = new Vec2(config.canvas[0], config.canvas[1]);
@@ -606,6 +617,15 @@
                 while (timer.every > 0 && timer.due <= time) timer.due += timer.every;
                 try { as(timer.owner, timer.callback); } catch (error) { note('timer:', error); }
             }
+            if (pointerMoved) {
+                pointerMoved = false;
+                for (const script of scripts) {
+                    const moved = !script.failed && script.module && script.module.cursorMove;
+                    if (typeof moved !== 'function') continue;
+                    const event = { worldPosition: new Vec3(input.cursorWorldPosition), screenPosition: new Vec2(input.cursorScreenPosition) };
+                    try { as(script, () => moved(event)); } catch (error) { note('cursorMove:', error); }
+                }
+            }
             this.cursor = 0;
             this.stage = 'update';
         },
@@ -617,7 +637,7 @@
             return JSON.stringify({
                 layers: layers.map((l) => ({
                     depth: depth(l.parallaxDepth),
-                    visible: !!l.visible, alpha: Number(l.alpha), origin: vector(l.origin), scale: vector(l.scale),
+                    visible: !!l.visible && !(l._particles && l._stopped), alpha: Number(l.alpha), origin: vector(l.origin), scale: vector(l.scale),
                     angles: vector(l.angles), color: vector(l.color), text: typeof l.text === 'string' ? l.text : null,
                     clips: l._animationLayers.map((a) => a._pose()).filter((pose) => pose),
                     tracks: l._tracks.map((t) => t.playback.getFrame()),

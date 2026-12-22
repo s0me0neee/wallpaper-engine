@@ -2527,6 +2527,13 @@ and frame-to-frame history are not implemented: ripples need a moving cursor, wh
 - **A `rope` renderer is one ribbon through the system's particles**, from each to the next (19 presets, mostly mouse
   trails held to control point 0, which `flags` 1 ties to the pointer). At rest it has no length: drawn as sprites,
   3326873240's trail was a blue and white mark mid-picture.
+- **A particle system moves with its layer**: a scripted or keyframed `origin`, `scale` or `angles`, its own or a parent's,
+  places the emitter every frame (five scenes in the library). 3448877775's `zzz` is scripted to sit at the pointer;
+  held at the file's origin it lay over the girl's head. Particles already in flight move along with it, which is wrong
+  for a world-space system (`flags` 1) but those are not told apart yet.
+- **Scripts get the real pointer in `simulate`**: `input.cursorWorldPosition`, and `cursorMove(event)` when it moves.
+  `play()`/`stop()` on a particle layer show and hide the system. Parallax, `g_PointerPosition` and mouse trails still
+  take the resting pointer, or `SIMULATE_CURSOR`.
 - **`g_Screen` is the canvas's (width, height, aspect) and `g_TexelSize` one texel of it**, not of `g_Texture0` as we had
   it. Without the first 3849031099's `light_pillar`, a blue and gold light over the whole picture, came out as nothing;
   with the second wrong its lamp's bloom spread until it vanished. The picture is now within 0.8 of 255 levels of the

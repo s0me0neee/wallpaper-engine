@@ -139,6 +139,9 @@ impl Scripted {
     fn new(host: Option<scripting::ScriptHost>, scene: &Scene) -> Option<Self> {
         let tracked = scene.objects.iter().flat_map(|object| &object.tracks).any(|track| track.path != "alpha");
         let hung = compose::attachments(&scene.objects);
+        if let (Some(host), Some(pinned)) = (&host, compose::pinned_cursor()) {
+            point_scripts(host, pinned);
+        }
         (host.is_some() || tracked || !hung.is_empty()).then(|| Scripted {
             host,
             clock: 0.0,
@@ -152,6 +155,25 @@ impl Scripted {
             stopped: false,
         })
     }
+}
+
+fn point_scripts(host: &scripting::ScriptHost, at: (f32, f32)) {
+    if let Err(error) = host.point_at(at) {
+        eprintln!("  {error:#}");
+    }
+}
+
+/// Where `at`, in window pixels, is over a canvas of `content` shown whole in the window, in fractions of the canvas from
+/// its top left. The bars beside it count as its edge.
+fn over_canvas(at: (f64, f64), content: (u32, u32), window: (i32, i32), fit: pass::Fit) -> (f32, f32) {
+    let (left, bottom, width, height) = pass::fit_rect(content, window, fit);
+    let top = window.1 - bottom - height;
+    let part = |at: f64, from: i32, size: i32| {
+        #[expect(clippy::cast_possible_truncation, reason = "a fraction between 0 and 1")]
+        let part = ((at - f64::from(from)) / f64::from(size.max(1))).clamp(0.0, 1.0) as f32;
+        part
+    };
+    (part(at.0, left, width), part(at.1, top, height))
 }
 
 /// The clips `object` plays at `time`: what its scripts left them at, or as published in a scene without any.
@@ -403,6 +425,16 @@ fn scaled_placement(place: &particle::Placement, scale: f32) -> particle::Placem
     }
 }
 
+impl LiveKind {
+    /// See `LiveLayer::emitter`.
+    fn emitter(&self) -> Option<(glam::Vec2, f32)> {
+        match self {
+            LiveKind::ParticleGpu { placement, .. } | LiveKind::Particle { placement, .. } => Some((placement.origin_px, placement.depth)),
+            _ => None,
+        }
+    }
+}
+
 /// The texture(s) behind a layer: one uploaded once for a static image layer,
 /// or a two-deep ring for a puppet / particle layer whose image is re-uploaded
 /// every frame — alternating targets so a frame's upload never stalls behind
@@ -503,26 +535,22 @@ struct LiveLayer {
     alpha_static: f32,
     /// The scene's camera shake as it moves this layer, when the scene shakes.
     camera: Option<LayerShake>,
+    /// Where a particle layer's emitter was prepared, and how far out of the canvas, in its own placement's pixels: a
+    /// particle field is moved by its emitter, since a system drawn straight onto the frame never reads its rect.
+    emitter: Option<(glam::Vec2, f32)>,
 }
 
-/// Camera shake for one layer: the shake, how much more than the camera this layer moves (its root's
-/// parallax depth, `compose::camera_gains`), and for a particle layer its emitter at rest, in its own
-/// placement's pixels: a particle field is moved by its emitter, since a system drawn straight onto the frame
-/// never reads its rect.
+/// Camera shake for one layer: the shake, and how much more than the camera this layer moves (its root's
+/// parallax depth, `compose::camera_gains`).
 #[derive(Clone, Copy)]
 struct LayerShake {
     shake: compose::Shake,
     gain: (f32, f32),
-    rest: Option<glam::Vec2>,
 }
 
 impl LayerShake {
-    fn of(shake: compose::Shake, gains: &[(f32, f32)], object_index: usize, kind: &LiveKind) -> Self {
-        let rest = match kind {
-            LiveKind::ParticleGpu { placement, .. } | LiveKind::Particle { placement, .. } => Some(placement.origin_px),
-            _ => None,
-        };
-        LayerShake { shake, gain: gains.get(object_index).copied().unwrap_or((1.0, 1.0)), rest }
+    fn of(shake: compose::Shake, gains: &[(f32, f32)], object_index: usize) -> Self {
+        LayerShake { shake, gain: gains.get(object_index).copied().unwrap_or((1.0, 1.0)) }
     }
 
     /// How far the camera moves this layer's content at `time`, in output pixels at `px_per_unit` (y down).
@@ -545,7 +573,7 @@ fn track_alpha(layer: &LiveLayer, time: f32, layers: &[scripting::LayerState]) -
 fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: compose::View) -> Placement {
     let mut place = scripted_placement(layer, time, scripted, view);
     if let Some(camera) = layer.camera
-        && camera.rest.is_none()
+        && layer.emitter.is_none()
     {
         let (x, y) = camera.shift(time, view.px_per_unit);
         #[expect(clippy::cast_possible_truncation, reason = "a shake of a few dozen pixels")]
@@ -1266,8 +1294,9 @@ impl App<'_> {
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &mut kind)?;
             let backdrop = blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?;
-            let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index, &kind));
+            let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index));
             layers.push(LiveLayer {
+                emitter: kind.emitter(),
                 kind,
                 name: model::label(object),
                 object_index,
@@ -2110,10 +2139,16 @@ fn refresh_layers(
 ) -> Result<Vec<Option<particle::DrawList>>> {
     let texts: &[scripting::LayerState] = driven.map_or(&[], |(scripted, _)| scripted.layers.as_slice());
     // Worked out here rather than in the parallel pass below: the script host is not `Sync`.
-    let overrides: Vec<Option<model::InstanceOverride>> = state
+    let driven: Vec<(Option<model::InstanceOverride>, Option<Moved>)> = state
         .layers
         .iter()
-        .map(|layer| driven.and_then(|(scripted, scene)| particle_overrides(scripted, scene, layer.object_index, time)))
+        .map(|layer| match driven.filter(|_| layer.emitter.is_some()) {
+            Some((scripted, scene)) => {
+                let index = layer.object_index;
+                (particle_overrides(scripted, scene, index, time), Moved::of(scripted, scene, index))
+            }
+            None => (None, None),
+        })
         .collect();
     // Per-frame CPU work: re-skin puppets, re-simulate particles, then upload
     // each fresh image into the next texture in its ring.
@@ -2125,14 +2160,14 @@ fn refresh_layers(
     let refreshed = state
         .layers
         .par_iter_mut()
-        .zip(overrides.par_iter())
+        .zip(driven.par_iter())
         .zip(active.par_iter())
-        .map(|((layer, overrides), &active)| {
+        .map(|((layer, (overrides, moved)), &active)| {
             if !active {
                 return (Ok(None), Duration::ZERO);
             }
             let started = Instant::now();
-            let refreshed = refresh_one(layer, overrides.as_ref(), static_scene, texts, time);
+            let refreshed = refresh_one(layer, overrides.as_ref(), *moved, static_scene, texts, time);
             (refreshed, started.elapsed())
         })
         .collect::<Vec<_>>();
@@ -2183,13 +2218,42 @@ fn refresh_layers(
     Ok(shapes)
 }
 
-/// Move a particle system's emitter, and with it every particle, by the shaking camera at `time`.
-fn shake_emitter(placement: &mut particle::Placement, camera: Option<LayerShake>, time: f32) {
-    if let Some(camera) = camera
-        && let Some(rest) = camera.rest
-    {
-        let (x, y) = camera.shift(time, placement.px_per_unit);
-        placement.origin_px = rest + glam::Vec2::new(x, y);
+/// Where scripts and keyframes have taken a particle system since it was prepared.
+#[derive(Clone, Copy)]
+struct Moved {
+    /// In scene units, y up.
+    by: glam::Vec3,
+    turn: particle::Turn,
+}
+
+impl Moved {
+    fn of(scripted: &Scripted, scene: &Scene, object_index: usize) -> Option<Self> {
+        let object = scene.objects.get(object_index)?;
+        let (base, now) = (scripted.base.get(object_index)?, scripted.now.get(object_index)?);
+        let by = glam::Vec3::new(now.origin.x - base.origin.x, now.origin.y - base.origin.y, now.origin.z - base.origin.z);
+        Some(Moved { by, turn: particle::Turn::new(model::Vec3 { z: now.roll, ..object.angles }, now.scale) })
+    }
+}
+
+/// Put a particle system's emitter, and with it every particle, where its scripts and the shaking camera have it at
+/// `time`. 3448877775's `zzz` belongs at the pointer; left where the file has it, it lay over the girl's head.
+fn place_emitter(
+    placement: &mut particle::Placement,
+    (rest, depth): (glam::Vec2, f32),
+    moved: Option<Moved>,
+    camera: Option<LayerShake>,
+    time: f32,
+) {
+    let unit = placement.px_per_unit;
+    placement.origin_px = rest;
+    if let Some(Moved { by, turn }) = moved {
+        placement.origin_px += glam::Vec2::new(by.x, -by.y) * unit;
+        placement.depth = depth + by.z;
+        placement.turn = turn;
+    }
+    if let Some(camera) = camera {
+        let (x, y) = camera.shift(time, unit);
+        placement.origin_px += glam::Vec2::new(x, y);
     }
 }
 
@@ -2197,10 +2261,12 @@ fn shake_emitter(placement: &mut particle::Placement, camera: Option<LayerShake>
 fn refresh_one(
     layer: &mut LiveLayer,
     overrides: Option<&model::InstanceOverride>,
+    moved: Option<Moved>,
     static_scene: &compose::StaticScene<'_>,
     texts: &[scripting::LayerState],
     time: f32,
 ) -> Result<Option<Refreshed>> {
+    let (emitter, camera) = (layer.emitter.unwrap_or_default(), layer.camera);
     match &mut layer.kind {
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
@@ -2251,7 +2317,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
-            shake_emitter(placement, layer.camera, time);
+            place_emitter(placement, emitter, moved, camera, time);
             let list = particle::build_draw_list(presets, table, preset_path, placement, time, Some(cache))
                 .with_context(|| format!("simulating {preset_path}"))?;
             Ok(Some(Refreshed::Shapes(list)))
@@ -2260,7 +2326,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
-            shake_emitter(placement, layer.camera, time);
+            place_emitter(placement, emitter, moved, camera, time);
             let image = particle::render_system_from(presets, preset_path, placement, time, tints)
                 .with_context(|| format!("simulating {preset_path}"))?
                 .image;
@@ -2420,6 +2486,14 @@ impl ApplicationHandler for App<'_> {
                     println!("  {}", if occluded { "hidden — paused" } else { "visible — resumed" });
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if compose::pinned_cursor().is_none() => {
+                if let (Some(state), Some(host)) = (&self.state, self.scripted.as_ref().and_then(|scripted| scripted.host.as_ref())) {
+                    let size = state.window.inner_size();
+                    #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
+                    let window = (size.width as i32, size.height as i32);
+                    point_scripts(host, over_canvas((position.x, position.y), state.content_size, window, state.fit));
+                }
+            }
             WindowEvent::Resized(size) => {
                 if let (Some(width), Some(height), Some(state)) =
                     (NonZeroU32::new(size.width), NonZeroU32::new(size.height), &self.state)
@@ -2478,6 +2552,14 @@ impl ApplicationHandler for App<'_> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_pointer_is_measured_on_the_canvas_not_the_bars_beside_it() {
+        let at = |x, y| super::over_canvas((x, y), (1920, 1080), (1920, 1280), super::pass::Fit::Contain);
+        assert_eq!(at(960.0, 640.0), (0.5, 0.5));
+        assert_eq!(at(480.0, 100.0), (0.25, 0.0));
+        assert_eq!(at(1920.0, 370.0), (1.0, 0.25));
+    }
+
     use super::{Presentation, fit_scale, framing, frame_interval, render_resolution, scaled_resolution, screen_fit};
     use crate::render::pass::Fit;
     use crate::scene::compose::Framing;

@@ -574,7 +574,7 @@ impl Cursor {
 }
 
 /// `SIMULATE_CURSOR`, for as long as the process runs: the parent chain is resolved every frame.
-fn pinned_cursor() -> Option<(f32, f32)> {
+pub fn pinned_cursor() -> Option<(f32, f32)> {
     static PINNED: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
     *PINNED.get_or_init(|| {
         let value = std::env::var("SIMULATE_CURSOR").ok()?;

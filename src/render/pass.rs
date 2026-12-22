@@ -536,7 +536,7 @@ pub enum Fit {
 /// own bottom-left-origin coordinates. Under `Cover` the rectangle is larger
 /// than the window and its offsets go negative, which the viewport takes: GL
 /// clips whatever falls outside.
-fn fit_rect(content: (u32, u32), window: (i32, i32), fit: Fit) -> (i32, i32, i32, i32) {
+pub fn fit_rect(content: (u32, u32), window: (i32, i32), fit: Fit) -> (i32, i32, i32, i32) {
     #[expect(clippy::cast_precision_loss, reason = "wallpaper/window dimensions are nowhere near f32's 2^24 exact range")]
     let (content_w, content_h, window_w, window_h) =
         (content.0 as f32, content.1 as f32, window.0 as f32, window.1 as f32);
