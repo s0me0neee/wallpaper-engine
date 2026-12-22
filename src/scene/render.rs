@@ -909,7 +909,7 @@ fn follow_layer_base(textures: &mut [(String, PassTexture)], base_texture: glow:
 /// A `_rt_*` name is one of Wallpaper Engine's runtime render targets, not a
 /// file in the package — reading it as one is what used to drop a whole
 /// layer's chain.
-fn is_render_target(name: &str) -> bool {
+pub fn is_render_target(name: &str) -> bool {
     name.starts_with("_rt_")
 }
 
@@ -977,7 +977,7 @@ fn upload_file(gl: &glow::Context, (image, repeats): &(RgbaImage, bool), want_su
 }
 
 /// `materials/<name>.tex`, from the package or else WE's assets, decoded, and whether it repeats past its edges.
-fn read_texture(archive: &mut Archive, name: &str) -> Result<(RgbaImage, bool)> {
+pub fn read_texture(archive: &mut Archive, name: &str) -> Result<(RgbaImage, bool)> {
     let texture_path = format!("materials/{name}.tex");
     let bytes = archive.read(&texture_path).with_context(|| format!("reading {texture_path}"))?;
     let tex = crate::tex::parse_bytes(&bytes).with_context(|| format!("parsing {texture_path}"))?;

@@ -130,6 +130,11 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
                  update: typeof update === 'function' ? update : undefined, \
                  applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : undefined, \
                  cursorMove: typeof cursorMove === 'function' ? cursorMove : undefined, \
+                 cursorEnter: typeof cursorEnter === 'function' ? cursorEnter : undefined, \
+                 cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : undefined, \
+                 cursorDown: typeof cursorDown === 'function' ? cursorDown : undefined, \
+                 cursorUp: typeof cursorUp === 'function' ? cursorUp : undefined, \
+                 cursorClick: typeof cursorClick === 'function' ? cursorClick : undefined, \
                  animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined }}; }}, \
                  {properties}, {initial});",
                 path = Value::String(script.path.clone()),
@@ -178,6 +183,13 @@ pub fn floats(value: &Value) -> Option<Vec<f32>> {
     }
 }
 
+/// The objects with a script that hears of the pointer coming, going or pressing there, by index.
+pub fn pressable(scene: &Scene) -> Vec<usize> {
+    const HEARD: [&str; 5] = ["cursorEnter", "cursorLeave", "cursorDown", "cursorUp", "cursorClick"];
+    let hears = |object: &Object| object.scripts.iter().any(|script| HEARD.iter().any(|name| script.script.contains(name)));
+    scene.objects.iter().enumerate().filter(|(_, object)| hears(object)).map(|(index, _)| index).collect()
+}
+
 /// Draw a layer whose alpha a script drives at full alpha, so the compositor can apply what the script
 /// says: baked in, a layer published at 0 and faded in by its script would have nothing to show. Call it
 /// after `start`, which hands the scripts the published alpha.
@@ -194,6 +206,12 @@ impl ScriptHost {
     /// `cursorMove` hears of it at the next step.
     pub fn point_at(&self, (x, y): (f32, f32)) -> Result<()> {
         self.eval(&format!("__we.point({x}, {y});")).map_err(|error| anyhow!("moving the scripts' pointer: {error}"))
+    }
+
+    /// Tell the scripts which layers the pointer is over, by object index, and whether its button was pressed or
+    /// released there since they were last told.
+    pub fn press(&self, over: &[usize], pressed: bool, released: bool) -> Result<()> {
+        self.eval(&format!("__we.press({over:?}, {pressed}, {released});")).map_err(|error| anyhow!("telling the scripts of the pointer: {error}"))
     }
 
     /// Give the host `__weSample(track, frame)`, so a keyframed value a script also drives bends along the same
@@ -332,6 +350,38 @@ fn module_body(source: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    /// 3509243656 opens its menu when its clock is clicked, and glows where the pointer rests.
+    #[test]
+    fn a_layer_hears_what_the_pointer_does_on_it() {
+        let heard = scene(
+            r#"{"objects":[{"id":1,"name":"a","text":{"value":"","script":"let said = ''; const say = (word) => () => { said += word; }; export const cursorEnter = say('enter '); export const cursorLeave = say('leave '); export const cursorDown = say('down '); export const cursorUp = say('up '); export const cursorClick = say('click '); export function update() { return said; }"}}]}"#,
+        );
+        assert_eq!(super::pressable(&heard), [0]);
+        let host = start(&heard, &Map::new(), (1920, 1080), None).unwrap_or_default().expect("a script host");
+        let mut time = 0.0;
+        let mut said = |over: &[usize], pressed: bool, released: bool| {
+            host.press(over, pressed, released).expect("the scripts to hear");
+            time += 0.1;
+            step(&host, time, 0.1).expect("a step").layers[0].text.clone().unwrap_or_default()
+        };
+        assert_eq!(said(&[0], false, false), "enter ");
+        assert_eq!(said(&[0], true, true), "enter down up click ");
+        // Let go of elsewhere, it is not a click.
+        said(&[0], true, false);
+        assert_eq!(said(&[], false, true), "enter down up click down leave up ");
+        assert_eq!(said(&[], true, true), "enter down up click down leave up ");
+    }
+
+    #[test]
+    fn the_pointer_is_in_pixels_of_the_screen() {
+        let seen = scene(r#"{"objects":[{"id":1,"origin":{"value":"0 0 0","script":"export function update(value) { value.x = input.cursorScreenPosition.x / engine.screenResolution.x; value.y = input.cursorScreenPosition.y; return value; }"}}]}"#);
+        let host = start(&seen, &Map::new(), (1920, 1080), None).unwrap_or_default().expect("a script host");
+        let at = |time| step(&host, time, 0.1).expect("a step").layers[0].origin;
+        assert!((at(0.1)[0] - 0.5).abs() < 1e-6);
+        host.point_at((0.25, 0.5)).expect("the pointer to move");
+        assert!((at(0.2)[0] - 0.25).abs() < 1e-6);
+    }
+
     use super::*;
     use crate::scene::model::parse_scene;
 

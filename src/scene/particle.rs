@@ -30,7 +30,7 @@
 use super::model::{self, InstanceOverride, Material};
 use crate::pkg::Archive;
 use anyhow::{Context, Result};
-use glam::{Mat2, Mat3, Vec2, Vec3};
+use glam::{Mat2, Mat3, Mat4, Vec2, Vec3};
 use image::RgbaImage;
 use noise::{NoiseFn, Perlin};
 use rayon::prelude::*;
@@ -676,6 +676,8 @@ pub struct Placement {
     pub eye: f32,
     /// Whether the system placed is drawn in perspective (`Preset::flags`): each preset's own say, not its object's.
     pub perspective: bool,
+    /// The scene itself is seen in perspective, through a camera of its own (`stand`), and so is all that is in it.
+    pub spatial: bool,
     /// Output pixels per scene unit.
     pub px_per_unit: f32,
     pub canvas_px: (u32, u32),
@@ -706,6 +708,24 @@ struct Seen {
 }
 
 impl Placement {
+    /// Stand the system in a scene seen through a perspective camera: `seen` takes the system's space to the camera's,
+    /// and `half_view` is the tangent of half its vertical field of view. The camera is one unit in front of the plane
+    /// on which a unit is `px_per_unit`, which makes this the perspective `see` already has.
+    pub fn stand(&mut self, seen: Mat4, half_view: f32) {
+        #[expect(clippy::cast_precision_loss, reason = "a canvas is a few thousand pixels a side")]
+        let middle = Vec2::new(self.canvas_px.0 as f32, self.canvas_px.1 as f32) / 2.0;
+        let at = seen.w_axis;
+        self.spatial = true;
+        self.eye = 1.0;
+        self.px_per_unit = middle.y / half_view;
+        self.origin_px = middle + Vec2::new(at.x, -at.y) * self.px_per_unit;
+        self.depth = at.z + 1.0;
+        self.turn = Turn {
+            space: Mat3::from_mat4(seen),
+            facing: Mat2::from_diagonal(Vec2::new(seen.x_axis.length(), seen.y_axis.length())),
+        };
+    }
+
     /// A point of the system's space (y up) in output pixels: image rows run down, z runs towards the viewer.
     fn world(&self, local: Vec3) -> Vec3 {
         self.origin_px.extend(self.depth * self.px_per_unit) + self.world_vector(local)
@@ -732,7 +752,8 @@ impl Placement {
         #[expect(clippy::cast_precision_loss, reason = "a canvas is a few thousand pixels a side")]
         let middle = Vec2::new(self.canvas_px.0 as f32, self.canvas_px.1 as f32) / 2.0;
         let off = (world.truncate() - middle) * (eye / left);
-        let fade = (left / (NEAR_FADE * self.px_per_unit)).min(1.0);
+        // A scene laid out in space is a few units across, and `NEAR_FADE` was read off one of a few thousand.
+        let fade = if self.spatial { 1.0 } else { (left / (NEAR_FADE * self.px_per_unit)).min(1.0) };
         Some(Seen { at: middle + off, larger: eye / left, slide: off / left, fade: fade * fade * (3.0 - 2.0 * fade) })
     }
 
@@ -1839,7 +1860,7 @@ fn collect_preset(
         return;
     };
     note_unsupported(preset, emitter, &mut out.unsupported);
-    let place = &Placement { perspective: preset.flags & 4 != 0, ..place.clone() };
+    let place = &Placement { perspective: place.spatial || preset.flags & 4 != 0, ..place.clone() };
 
     let renderer = preset.renderer.first().unwrap_or(&Renderer::Sprite);
     let flow = Perlin::new((salt & 0xFFFF_FFFF) as u32);
@@ -2543,6 +2564,7 @@ mod tests {
             turn: Turn::new(model::Vec3::default(), model::Vec3::splat(1.0)),
             eye: 1000.0,
             perspective: false,
+            spatial: false,
             px_per_unit: 1.0,
             canvas_px: (16, 16),
             tint: Vec3::ONE,

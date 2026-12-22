@@ -30,7 +30,7 @@ keeps `windows.h` out of the ffmpeg bindings (its comment says why). `simulate` 
 its window; a scene `export` does not, since its headless context is EGL, which Windows lacks. The
 two tools for native-WE references are `tools/we_capture_win.py` and `tools/we_compare.py` (both run under msys2's
 `python` with `python-numpy`/`python-pillow`); on Windows each dump flashes `simulate`'s window, since there is no
-Hyprland rule to hide it. Clippy 1.98 there flags `float_cmp` on fourteen float `assert_eq!`s in existing tests.
+Hyprland rule to hide it. Do not run them under msys2's `timeout` from Git Bash: it drops `WE_ASSETS`. Clippy 1.98 there flags `float_cmp` on fourteen float `assert_eq!`s in existing tests.
 
 Rendering is plain GL 3.3 core throughout — no Metal, no compute, nothing above 3.3 (see
 `render/particles.rs` on why `glDrawArraysInstancedBaseInstance` is out) — so the renderer itself is
@@ -120,7 +120,8 @@ It renders the composited frame at a pinned `g_Time` through the *live* pipeline
 exits. Its startup lines also report any layer whose effect chain failed to compile — a chain silently dropping is the failure mode this catches.
 It also reports how many of the scene's scripts failed and why; `SIMULATE_CLOCK=<unix seconds>`
 pins the scripts' wall clock (`Date`, `engine.timeOfDay`) so a clock or time-of-day scene can be
-compared against a capture taken at that moment, and `SIMULATE_TRACE=1` prints every scripted
+compared against a capture taken at that moment (it pins `Math.random` too), `SIMULATE_CLICK=<secs>`
+clicks at `SIMULATE_CURSOR=x,y` (fractions of the canvas), and `SIMULATE_TRACE=1` prints every scripted
 value at the dumped frame.
 
 `export` on a scene writes only `still.png` and honours only the *first* `--frame`; the repeated
@@ -321,6 +322,8 @@ evidence.
 - **A `.tex` without the `ClampUVs` flag (2) repeats**, and a layer whose material names a shader of its own (`flag`,
   `tint`) runs it before its effects.
 - **Parent transforms combine as matrices**: a child turned inside an unevenly scaled parent scales along its own axes.
+- **No `orthogonalprojection` means a 3D scene**, seen through its camera *object*, not `scene.camera`; only opaque
+  models write depth (plan.md §4.40, `compose::Eye`, `scene/mesh.rs`, `render/mesh.rs`). `export` refuses one.
 - **`vortex` is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
   `directions` fills a flat disc (plan.md §4.40).
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not

@@ -278,6 +278,11 @@ fn gather_control_points(node: &mut Value) {
     }
 }
 
+/// The same for a document of its own: a material binds its colours to the wallpaper's settings too.
+pub fn settle(document: &mut Value, properties: &Map<String, Value>) {
+    strip_driven_values(document, properties);
+}
+
 fn strip_driven_values(node: &mut Value, properties: &Map<String, Value>) {
     match node {
         Value::Object(map) => {
@@ -405,8 +410,8 @@ pub struct Camera {
 #[derive(Debug, Default, Deserialize)]
 #[expect(clippy::struct_excessive_bools, reason = "scene.json's own switches, one field each")]
 pub struct General {
-    /// The canvas. Present on every wallpaper-shaped scene; absent means the
-    /// scene uses a perspective camera, which we cannot flatten.
+    /// The canvas. Present on every wallpaper-shaped scene; absent means the scene is seen through a perspective
+    /// camera, and is laid out in space (`compose::Eye`).
     #[serde(rename = "orthogonalprojection")]
     pub orthographic: Option<Orthographic>,
     #[serde(default)]
@@ -421,6 +426,16 @@ pub struct General {
     pub fov: f32,
     #[serde(default)]
     pub perspectiveoverridefov: Option<f32>,
+    /// How near and far that camera sees.
+    #[serde(default = "near_plane")]
+    pub nearz: f32,
+    #[serde(default = "far_plane")]
+    pub farz: f32,
+    /// The light on a model from above, and from below.
+    #[serde(default)]
+    pub ambientcolor: Vec3,
+    #[serde(default)]
+    pub skylightcolor: Vec3,
     /// Scene-wide bloom over the finished frame. On for `scene_example4` and
     /// `scene_example8`, and on the latter it is the whole sunset: without it
     /// the sun is a few lit cloud edges rather than a glow.
@@ -478,6 +493,14 @@ pub struct General {
 
 fn field_of_view() -> f32 {
     50.0
+}
+
+fn near_plane() -> f32 {
+    0.01
+}
+
+fn far_plane() -> f32 {
+    10_000.0
 }
 
 /// The canvas's size in scene units, which shaders know as the screen.
@@ -555,6 +578,18 @@ pub struct Object {
     /// That bone's resting place in the parent, `(x, y, roll)` in its units, once `scene::load` found it.
     #[serde(skip)]
     pub attached: Option<(f32, f32, f32)>,
+    /// Path to a 3D model.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// That model, once `scene::load` read it.
+    #[serde(skip)]
+    pub mesh: Option<std::sync::Arc<super::mesh::Mesh>>,
+    /// The object is the scene's camera, of this name, looking down its own -z.
+    #[serde(default)]
+    pub camera: Option<String>,
+    /// That camera's vertical field of view in degrees.
+    #[serde(default)]
+    pub fov: Option<f32>,
     /// Path to a particle preset.
     #[serde(default)]
     pub particle: Option<String>,
@@ -1079,7 +1114,7 @@ pub struct Model {
 }
 
 /// `materials/*.json`.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Default, Deserialize)]
 pub struct Material {
     #[serde(default)]
     pub passes: Vec<MaterialPass>,

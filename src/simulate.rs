@@ -19,8 +19,9 @@
 use crate::desktop::{self, Presentation};
 use crate::export::Resolution;
 use crate::pkg::Archive;
-use crate::render::{bloom, capture, particles, pass, skin, timer, yuv};
+use crate::render::{bloom, capture, mesh, particles, pass, skin, timer, yuv};
 use crate::scene::compose::{self, StaticItem};
+use crate::scene::mesh::Surface as Painted;
 use crate::scene::model::{self, Blend, Scene};
 use crate::scene::puppet::ClipPose;
 use crate::scene::{particle, scripting, text, video};
@@ -32,6 +33,7 @@ use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext,
 use glutin::display::{GetGlDisplay, GlDisplay};
 use glutin::surface::{GlSurface, Surface, SurfaceAttributesBuilder, SwapInterval, WindowSurface};
 use glutin_winit::{DisplayBuilder, GlWindow};
+use glam::Mat4;
 use image::RgbaImage;
 use raw_window_handle::HasWindowHandle;
 use std::borrow::Cow;
@@ -44,7 +46,7 @@ use std::sync::Arc;
 use rayon::prelude::*;
 use std::time::{Duration, Instant};
 use winit::application::ApplicationHandler;
-use winit::event::WindowEvent;
+use winit::event::{MouseButton, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{Key, NamedKey};
 use winit::monitor::MonitorHandle;
@@ -115,6 +117,13 @@ struct App<'a> {
     scripted: Option<Scripted>,
 }
 
+/// What the pointer's button did since the scripts last heard of it.
+#[derive(Clone, Copy, Default)]
+struct Button {
+    pressed: bool,
+    released: bool,
+}
+
 /// What drives the scene's values frame to frame: its scripts, and what they last left the layers as, and
 /// its keyframe tracks.
 struct Scripted {
@@ -128,8 +137,15 @@ struct Scripted {
     /// Every object's anchor as prepared, and as the scripts have it now.
     base: Vec<compose::Anchor>,
     now: Vec<compose::Anchor>,
+    /// Where every object stands in space now; empty in a scene with nothing in three dimensions.
+    stands: Vec<Mat4>,
     /// `(child, parent)` for each object hung from a puppet's bone, which it follows (`compose::attachments`).
     hung: Vec<(usize, usize)>,
+    /// The objects whose scripts hear of the pointer, where it is in fractions of the canvas from the top left, and what
+    /// its button has done since they last heard.
+    pressable: Vec<usize>,
+    pointer: Option<(f32, f32)>,
+    button: Button,
     reported: bool,
     stopped: bool,
 }
@@ -150,7 +166,11 @@ impl Scripted {
             bloom: None,
             base: compose::resolve_anchors(scene),
             now: compose::resolve_anchors(scene),
+            stands: Vec::new(),
             hung,
+            pressable: scripting::pressable(scene),
+            pointer: compose::pinned_cursor(),
+            button: Button::default(),
             reported: false,
             stopped: false,
         })
@@ -270,6 +290,21 @@ enum LiveKind {
         /// more per frame than simulating the particles that use it.
         tints: particle::TintCache,
     },
+    /// A 3D model, drawn straight into the frame.
+    Model { shape: mesh::Shape, albedo: Option<glow::Texture>, masks: Option<glow::Texture>, surface: Painted },
+}
+
+/// Put a model on the GPU.
+fn live_model(gl: &glow::Context, model: &compose::StaticModel<'_>) -> Result<LiveKind> {
+    let upload = |texture: &Option<(RgbaImage, bool)>| {
+        texture.as_ref().map(|(image, repeats)| mesh::upload_texture(gl, image, *repeats)).transpose()
+    };
+    Ok(LiveKind::Model {
+        shape: mesh::shape_of(gl, &model.mesh)?,
+        albedo: upload(&model.albedo)?,
+        masks: upload(&model.masks)?,
+        surface: model.mesh.surface.clone(),
+    })
 }
 
 /// Parse a particle system once and draw its first frame, leaving behind the
@@ -728,12 +763,13 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
             (child, compose::attachment_place(&scene.objects, child, parent, Some(&clips)))
         })
         .collect();
-    scripted.now = compose::anchors_from(&scene.objects, compose::Parallax::of(scene), |index, object| {
+    let node = |index: usize, object: &model::Object| {
         let mut node = match layers.get(index) {
             Some(state) => compose::Node {
                 origin: vector(state.origin),
                 scale: vector(state.scale),
                 roll: state.angles[2],
+                tilt: (state.angles[0], state.angles[1]),
                 visible: state.visible,
                 bone: None,
                 depth: model::Vec3 { x: state.depth[0], y: state.depth[1], z: 0.0 },
@@ -743,7 +779,16 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
         node.bone = bones.get(&index).copied().flatten();
         apply_tracks(&mut node, object, |track, keys| track_frame(layers, index, track, keys, time));
         node
-    });
+    };
+    let parallax = compose::Parallax::of(scene);
+    let stands = if has_depth(scene) { compose::stands_from(&scene.objects, parallax, node) } else { Vec::new() };
+    scripted.now = compose::anchors_from(&scene.objects, parallax, node);
+    scripted.stands = stands;
+}
+
+/// Whether anything of the scene is drawn in three dimensions: a model, or all of it.
+fn has_depth(scene: &Scene) -> bool {
+    scene.general.orthographic.is_none() || scene.objects.iter().any(|object| object.mesh.is_some())
 }
 
 /// An object's `origin`, `scale` and `angles` keyframes at the `frame` each is on, over whatever its node
@@ -764,8 +809,9 @@ fn apply_tracks(node: &mut compose::Node, object: &model::Object, frame: impl Fn
             "origin" => sample(&mut node.origin, object.origin, index, track),
             "scale" => sample(&mut node.scale, object.scale, index, track),
             "angles" => {
-                let mut angles = model::Vec3 { z: node.roll, ..object.angles };
+                let mut angles = model::Vec3 { x: node.tilt.0, y: node.tilt.1, z: node.roll };
                 sample(&mut angles, object.angles, index, track);
+                node.tilt = (angles.x, angles.y);
                 node.roll = angles.z;
             }
             _ => {}
@@ -849,6 +895,8 @@ struct State {
     /// The camera transform over the finished frame, when it is not the
     /// identity. `None` costs nothing per frame.
     camera: Option<Camera>,
+    /// What draws the scene's models and, where it is laid out in space, its layers.
+    space: Option<mesh::Space>,
     /// The scene's own pixel dimensions — every layer and the composite match
     /// this, so the window letterboxes to it rather than stretching.
     content_size: (u32, u32),
@@ -1103,11 +1151,6 @@ fn open_gl_window(
 
 impl App<'_> {
     fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
-        let ortho = self
-            .scene
-            .general
-            .orthographic
-            .context("scene has no orthographic projection, so it is not a flat wallpaper")?;
         // Wayland has no primary monitor; without one the canvas renders at its full authored size, uncapped.
         let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
         let monitor = self.resolution.map(|resolution| (resolution.width, resolution.height)).or_else(|| {
@@ -1122,10 +1165,19 @@ impl App<'_> {
             Some(gap) => println!("  capped at {:.0} fps", 1.0 / gap.as_secs_f32()),
             None => println!("  uncapped — drawing frames the display may never show"),
         }
-        let resolution = render_resolution((ortho.width, ortho.height), monitor, self.presentation, self.scale);
-        if let Some(resolution) = resolution {
-            println!("  rendering at {resolution} for a {}x{} canvas", ortho.width, ortho.height);
-        }
+        let resolution = if let Some(ortho) = self.scene.general.orthographic {
+            let resolution = render_resolution((ortho.width, ortho.height), monitor, self.presentation, self.scale);
+            if let Some(resolution) = resolution {
+                println!("  rendering at {resolution} for a {}x{} canvas", ortho.width, ortho.height);
+            }
+            resolution
+        } else {
+            // Seen through a camera, the scene fits any screen.
+            let (width, height) = monitor.unwrap_or((1920, 1080));
+            let resolution = render_resolution((width, height), monitor, self.presentation, self.scale).unwrap_or(Resolution { width, height });
+            println!("  rendering a 3D scene at {resolution}");
+            Some(resolution)
+        };
         let static_scene =
             compose::prepare_static(self.archive, self.scene, self.assets.as_deref(), resolution, framing(self.presentation))?;
         // Everything the window and its targets need is read out here, before
@@ -1148,9 +1200,13 @@ impl App<'_> {
             .context("allocating the composite target")?;
         let bloom = compile_bloom(&gl, scene_bloom, width, height, format)?;
         let camera = build_camera(&gl, zoom, width, height, format)?;
+        let space = has_depth(self.scene).then(|| mesh::attach_depth(&gl, &composite).and_then(|()| mesh::compile(&gl))).transpose()?;
 
         let Built { mut layers, omissions, particle_scale } = self.build_layers(&gl)?;
-        let (roots, nesting) = group_layers(&self.scene.objects, &mut layers);
+        let (mut roots, nesting) = group_layers(&self.scene.objects, &mut layers);
+        if self.scene.general.orthographic.is_none() {
+            roots.sort_by_key(|&index| !matches!(&layers[index].kind, LiveKind::Model { surface, .. } if surface.opaque));
+        }
         let groups = (0..nesting)
             .map(|_| pass::Target::with_format(&gl, width, height, format).context("allocating a composition's target"))
             .collect::<Result<Vec<_>>>()?;
@@ -1183,6 +1239,7 @@ impl App<'_> {
             particles,
             bloom,
             camera,
+            space,
             content_size: (width, height),
             fit,
             occluded: false,
@@ -1215,8 +1272,7 @@ impl App<'_> {
         // Start from what the static pass could not settle, then drop every
         // "N effect(s) not applied" note — a chain either runs below or re-adds
         // its own "skipped" note, the same handoff `render_frame` does.
-        let mut omissions: Vec<String> =
-            static_scene.omissions.iter().filter(|note| !note.ends_with("effect(s) not applied")).cloned().collect();
+        let mut omissions: Vec<String> = settled_notes(&static_scene.omissions);
 
         let systems = static_scene.items.iter().filter(|item| matches!(item, StaticItem::Particle(_))).count();
         let sim_scale = particle_sim_scale((static_scene.width, static_scene.height), systems);
@@ -1257,10 +1313,13 @@ impl App<'_> {
                     // A colorBlendMode needs the frame beneath readable and an
                     // alpha track scales the layer as a whole, so both need the
                     // system on a layer of its own before it meets the frame.
-                    let layered =
-                        system.object.color_blend_mode != 0 || plain_tracks(system.object).any(|(_, track)| track.path == "alpha");
+                    let layered = system.object.color_blend_mode != 0 || alpha_track(system.object).is_some();
                     let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered)?;
                     (None, (static_scene.width, static_scene.height), full_rect, system.blend, kind, system.object, (1.0, 1.0))
+                }
+                StaticItem::Model(item) => {
+                    let (blend, kind) = (item.mesh.surface.blend, live_model(gl, item)?);
+                    (None, (static_scene.width, static_scene.height), full_rect, blend, kind, item.object, (1.0, 1.0))
                 }
                 StaticItem::Particle(system) => {
                     let (image, kind) = live_particle(archive, assets, system, sim_scale)?;
@@ -1316,9 +1375,7 @@ impl App<'_> {
                 blend_mode: object.color_blend_mode,
                 backdrop,
                 roll: item_roll(item),
-                alpha_track: plain_tracks(object)
-                    .find(|(_, track)| track.path == "alpha")
-                    .map(|(index, track)| (index, track.track.clone())),
+                alpha_track: alpha_track(object),
                 alpha_static: object.alpha,
                 camera,
             });
@@ -1326,6 +1383,16 @@ impl App<'_> {
 
         Ok(Built { layers, omissions, particle_scale: gpu_scale })
     }
+}
+
+/// `omissions` without the effects the static pass did not apply, which the live layers do.
+fn settled_notes(omissions: &[String]) -> Vec<String> {
+    omissions.iter().filter(|note| !note.ends_with("effect(s) not applied")).cloned().collect()
+}
+
+/// The keyframe track that fades an object, and its place in `Object::tracks`.
+fn alpha_track(object: &model::Object) -> Option<(usize, model::Track)> {
+    plain_tracks(object).find(|(_, track)| track.path == "alpha").map(|(index, track)| (index, track.track.clone()))
 }
 
 /// Say that a layer's puppet was not warped, and why, in place of the static pass's note about it.
@@ -1735,7 +1802,7 @@ fn item_roll(item: &StaticItem) -> f32 {
     match item {
         StaticItem::Image(layer) => layer.roll,
         StaticItem::Puppet(puppet) => puppet.roll,
-        StaticItem::Particle(_) => 0.0,
+        StaticItem::Particle(_) | StaticItem::Model(_) => 0.0,
     }
 }
 
@@ -1818,7 +1885,7 @@ fn layer_output(
         LiveKind::Image | LiveKind::Puppet { .. } => None,
         LiveKind::Composition { region, .. } => Some(region.texture),
         LiveKind::Text { .. } | LiveKind::Sheet { .. } => Some(textures.current()),
-        LiveKind::Video { .. } | LiveKind::Particle { .. } | LiveKind::ParticleGpu { .. } => {
+        LiveKind::Video { .. } | LiveKind::Particle { .. } | LiveKind::ParticleGpu { .. } | LiveKind::Model { .. } => {
             Some(textures.current())
         }
     };
@@ -1874,6 +1941,65 @@ fn sampled_order(layers: &[LiveLayer]) -> Vec<usize> {
         .collect()
 }
 
+/// Tell the scripts which layers the pointer is over, as they were last placed, and what its button did. Hidden layers
+/// count: 3509243656 finds the pointer with transparent squares it never shows.
+fn press_layers(scripted: &mut Scripted, state: &State, static_scene: &compose::StaticScene<'_>, scene: &Scene) {
+    let (Some(host), Some(pointer)) = (&scripted.host, scripted.pointer) else { return };
+    if scripted.pressable.is_empty() || scripted.stopped {
+        return;
+    }
+    let eye = static_scene.spatial.then(|| compose::Eye::of(scene, &scripted.stands).projection(state.content_size));
+    let over: Vec<usize> = state
+        .layers
+        .iter()
+        .filter(|layer| scripted.pressable.contains(&layer.object_index))
+        .filter(|layer| {
+            let quad = match eye.filter(|_| !matches!(layer.kind, LiveKind::Composition { .. })) {
+                Some(eye) => scripted.stands.get(layer.object_index).map(|&stand| eye * stand * flat_place(layer.rect, state.content_size)),
+                None => Some(on_canvas(scripted_placement(layer, 0.0, Some(scripted), static_scene.view), state.content_size)),
+            };
+            quad.is_some_and(|quad| covers(quad, pointer))
+        })
+        .map(|layer| layer.object_index)
+        .collect();
+    if let Err(error) = host.press(&over, scripted.button.pressed, scripted.button.released) {
+        eprintln!("  {error:#}");
+    }
+    scripted.button = Button::default();
+}
+
+/// The unit square about the origin as a rectangle of a scene laid out in space, which was prepared about the middle of
+/// the canvas, y down.
+#[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand units")]
+fn flat_place(rect: (i32, i32, i32, i32), (across, down): (u32, u32)) -> Mat4 {
+    let [left, top, width, height] = [rect.0, rect.1, rect.2, rect.3].map(|side| side as f32);
+    let middle = glam::Vec3::new(left + width / 2.0 - across as f32 / 2.0, down as f32 / 2.0 - top - height / 2.0, 0.0);
+    Mat4::from_translation(middle) * Mat4::from_scale(glam::Vec3::new(width, height, 1.0))
+}
+
+/// The unit square about the origin as a layer lands on a flat canvas, in clip space, y up.
+#[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
+fn on_canvas(place: Placement, content: (u32, u32)) -> Mat4 {
+    let half = glam::Vec3::new(content.0 as f32 / 2.0, content.1 as f32 / 2.0, 1.0);
+    Mat4::from_scale(1.0 / half) * {
+        let (left, top, width, height) = place.rect;
+        let middle = glam::Vec3::new(left as f32 + width as f32 / 2.0 - half.x, half.y - top as f32 - height as f32 / 2.0, 0.0);
+        Mat4::from_translation(middle) * Mat4::from_rotation_z(place.roll) * Mat4::from_scale(glam::Vec3::new(width as f32, height as f32, 1.0))
+    }
+}
+
+/// Whether the unit square about the origin, seen through `seen`, covers a point given in fractions from the top left.
+fn covers(seen: Mat4, (x, y): (f32, f32)) -> bool {
+    let point = glam::Vec2::new(x * 2.0 - 1.0, 1.0 - y * 2.0);
+    let corners = [(-0.5, -0.5), (0.5, -0.5), (0.5, 0.5), (-0.5, 0.5)].map(|(x, y)| seen * glam::Vec4::new(x, y, 0.0, 1.0));
+    if corners.iter().any(|corner| corner.w <= 0.0) {
+        return false;
+    }
+    let corners = corners.map(|corner| corner.truncate().truncate() / corner.w);
+    let sides = [0, 1, 2, 3].map(|side| (corners[(side + 1) % 4] - corners[side]).perp_dot(point - corners[side]));
+    sides.iter().all(|&side| side > 0.0) || sides.iter().all(|&side| side < 0.0)
+}
+
 /// Whether a layer shows this frame: visible, and not faded out entirely. The compositor scales a layer by
 /// its alpha under every blend mode, so one at zero changes nothing.
 fn shows(layer: &LiveLayer, scripted: Option<&Scripted>, time: f32, view: compose::View) -> bool {
@@ -1893,6 +2019,18 @@ struct Stack<'a> {
     only: Option<HashSet<usize>>,
     view: compose::View,
     time: f32,
+    depth: Option<Depth<'a>>,
+}
+
+/// What a frame's drawing in three dimensions needs.
+struct Depth<'a> {
+    space: &'a mesh::Space,
+    /// Where every object stands, and scene space to clip space.
+    stands: Vec<Mat4>,
+    eye: Mat4,
+    /// The whole scene is laid out in space, not just its models.
+    spatial: bool,
+    general: &'a model::General,
 }
 
 impl Stack<'_> {
@@ -1915,6 +2053,15 @@ impl Stack<'_> {
                 continue;
             }
 
+            if let LiveKind::Model { shape, albedo, masks, surface } = &layer.kind {
+                mark(state, || format!("{} model", layer.name));
+                let texture = albedo.or_else(|| layer.references.iter().find_map(|id| finished.get(id).copied()));
+                if let Some(texture) = texture {
+                    self.model(layer, target, (shape, surface), (texture, *masks), place.alpha);
+                }
+                continue;
+            }
+
             self.gather(layer, place, target, depth, finished)?;
             mark(state, || format!("{} chain", layer.name));
             let source = match finished.get(&layer.id) {
@@ -1929,9 +2076,61 @@ impl Stack<'_> {
                 finished.insert(layer.id, source);
             }
             mark(state, || format!("{} composite", layer.name));
-            composite_one(state, target, layer, source, place, matches!(layer.kind, LiveKind::Puppet { .. }));
+            let premultiplied = matches!(layer.kind, LiveKind::Puppet { .. });
+            if !self.rectangle(layer, target, source, place.alpha, premultiplied) {
+                composite_one(state, target, layer, source, place, premultiplied);
+            }
         }
         Ok(())
+    }
+
+    /// Draw a model, painted with `(colour, masks)`.
+    fn model(
+        &self,
+        layer: &LiveLayer,
+        target: &pass::Target,
+        (shape, surface): (&mesh::Shape, &Painted),
+        (texture, masks): (glow::Texture, Option<glow::Texture>),
+        alpha: f32,
+    ) {
+        let Some(depth) = &self.depth else { return };
+        let Some(&world) = depth.stands.get(layer.object_index) else { return };
+        let general = depth.general;
+        let white = model::Vec3::splat(1.0);
+        let paint = mesh::Paint {
+            texture,
+            masks,
+            color: surface.color,
+            alpha: surface.alpha * alpha * layer.alpha_static,
+            brightness: surface.brightness,
+            emissive: surface.emissive,
+            emissive_brightness: surface.emissive_brightness,
+            ambient: if surface.lighting { (general.ambientcolor, general.skylightcolor) } else { (white, white) },
+            hdr: general.hdr,
+            premultiplied: false,
+            opaque: surface.opaque,
+            additive: layer.additive,
+            both_sides: surface.both_sides,
+        };
+        mesh::draw(&self.state.gl, depth.space, target, Some(shape), world, depth.eye, &paint);
+    }
+
+    /// Draw a layer of a scene laid out in space as the rectangle it is there. `false` for one that belongs flat on the
+    /// screen: every layer of a flat scene, and a full-screen layer of any.
+    fn rectangle(&self, layer: &LiveLayer, target: &pass::Target, source: glow::Texture, alpha: f32, premultiplied: bool) -> bool {
+        let Some(depth) = self.depth.as_ref().filter(|depth| depth.spatial) else { return false };
+        if matches!(layer.kind, LiveKind::Composition { .. }) {
+            return false;
+        }
+        let Some(&stand) = depth.stands.get(layer.object_index) else { return true };
+        // A layer without effects is read as its texture is, mipmaps and all; what a chain drew has none.
+        if layer.chain.is_none() {
+            mesh::shrink_smoothly(&self.state.gl, source, matches!(layer.kind, LiveKind::Image) && layer.drawn.replace(true));
+        }
+        let world = stand * flat_place(layer.rect, self.state.content_size);
+        let blend = if layer.additive { Blend::Add } else { Blend::Over };
+        mesh::draw(&self.state.gl, depth.space, target, None, world, depth.eye, &mesh::Paint::flat(source, alpha, blend, premultiplied));
+        true
     }
 
     /// Fill a composition layer's region: the frame beneath it, or nothing when it is isolated, with its own
@@ -2016,6 +2215,13 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         return Ok(false);
     };
     if let Some(scripted) = scripted.as_mut() {
+        // `SIMULATE_CLICK`: a press of the pinned pointer at that moment, so that what it brings up can be dumped.
+        let click = std::env::var("SIMULATE_CLICK").ok().and_then(|value| value.parse::<f32>().ok());
+        if let Some(at) = click.filter(|&at| scripted.clock < at && at <= time) {
+            advance_scripts(scripted, scene, at);
+            scripted.button = Button { pressed: true, released: true };
+        }
+        press_layers(scripted, state, static_scene, scene);
         advance_scripts(scripted, scene, time);
     }
 
@@ -2049,6 +2255,19 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         only: layer_filter(),
         view: static_scene.view,
         time,
+        depth: state.space.as_ref().map(|space| {
+            mesh::clear_depth(&state.gl, &state.composite);
+            let stands = match &scripted {
+                Some(scripted) => scripted.stands.clone(),
+                None => compose::stands_from(&scene.objects, compose::Parallax::of(scene), |_, object| compose::Node::of(object)),
+            };
+            let eye = if static_scene.spatial {
+                compose::Eye::of(scene, &stands).projection(state.content_size)
+            } else {
+                compose::straight_on(static_scene.view, state.content_size)
+            };
+            Depth { space, stands, eye, spatial: static_scene.spatial, general: &scene.general }
+        }),
     };
     stack.draw(&state.roots, &state.composite, 0, &mut finished)?;
 
@@ -2140,13 +2359,14 @@ fn refresh_layers(
 ) -> Result<Vec<Option<particle::DrawList>>> {
     let texts: &[scripting::LayerState] = driven.map_or(&[], |(scripted, _)| scripted.layers.as_slice());
     // Worked out here rather than in the parallel pass below: the script host is not `Sync`.
+    let eye = driven.filter(|_| static_scene.spatial).map(|(scripted, scene)| compose::Eye::of(scene, &scripted.stands));
     let driven: Vec<(Option<model::InstanceOverride>, Option<Moved>)> = state
         .layers
         .iter()
         .map(|layer| match driven.filter(|_| layer.emitter.is_some()) {
             Some((scripted, scene)) => {
                 let index = layer.object_index;
-                (particle_overrides(scripted, scene, index, time), Moved::of(scripted, scene, index))
+                (particle_overrides(scripted, scene, index, time), Moved::of(scripted, scene, index, eye))
             }
             None => (None, None),
         })
@@ -2203,7 +2423,7 @@ fn refresh_layers(
             }
             Some(Refreshed::Frame(frame)) => {
                 if let LiveKind::Video { gpu: Some(gpu), tint: (color, brightness, alpha), .. } = &layer.kind {
-                    let tint = [color.x, color.y, color.z].map(|channel| (channel * brightness).clamp(0.0, 1.0));
+                    let tint = [color.x, color.y, color.z].map(|channel| (channel * brightness).max(0.0));
                     let planes = [0, 1, 2].map(|plane| (frame.data(plane), frame.stride(plane)));
                     yuv::draw(&state.gl, gpu, planes, tint, alpha.clamp(0.0, 1.0));
                 }
@@ -2221,18 +2441,25 @@ fn refresh_layers(
 
 /// Where scripts and keyframes have taken a particle system since it was prepared.
 #[derive(Clone, Copy)]
-struct Moved {
-    /// In scene units, y up.
-    by: glam::Vec3,
-    turn: particle::Turn,
+enum Moved {
+    Flat {
+        /// In scene units, y up.
+        by: glam::Vec3,
+        turn: particle::Turn,
+    },
+    /// In a scene laid out in space: the system's space as the camera sees it, and the tangent of half its view.
+    Seen(Mat4, f32),
 }
 
 impl Moved {
-    fn of(scripted: &Scripted, scene: &Scene, object_index: usize) -> Option<Self> {
+    fn of(scripted: &Scripted, scene: &Scene, object_index: usize, eye: Option<compose::Eye>) -> Option<Self> {
+        if let Some(eye) = eye {
+            return Some(Moved::Seen(eye.view * *scripted.stands.get(object_index)?, eye.half_view));
+        }
         let object = scene.objects.get(object_index)?;
         let (base, now) = (scripted.base.get(object_index)?, scripted.now.get(object_index)?);
         let by = glam::Vec3::new(now.origin.x - base.origin.x, now.origin.y - base.origin.y, now.origin.z - base.origin.z);
-        Some(Moved { by, turn: particle::Turn::new(model::Vec3 { z: now.roll, ..object.angles }, now.scale) })
+        Some(Moved::Flat { by, turn: particle::Turn::new(model::Vec3 { z: now.roll, ..object.angles }, now.scale) })
     }
 }
 
@@ -2247,10 +2474,14 @@ fn place_emitter(
 ) {
     let unit = placement.px_per_unit;
     placement.origin_px = rest;
-    if let Some(Moved { by, turn }) = moved {
-        placement.origin_px += glam::Vec2::new(by.x, -by.y) * unit;
-        placement.depth = depth + by.z;
-        placement.turn = turn;
+    match moved {
+        Some(Moved::Flat { by, turn }) => {
+            placement.origin_px += glam::Vec2::new(by.x, -by.y) * unit;
+            placement.depth = depth + by.z;
+            placement.turn = turn;
+        }
+        Some(Moved::Seen(seen, half_view)) => placement.stand(seen, half_view),
+        None => {}
     }
     if let Some(camera) = camera {
         let (x, y) = camera.shift(time, unit);
@@ -2271,7 +2502,7 @@ fn refresh_one(
     match &mut layer.kind {
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
-        LiveKind::Image | LiveKind::Composition { .. } => Ok(None),
+        LiveKind::Image | LiveKind::Composition { .. } | LiveKind::Model { .. } => Ok(None),
         LiveKind::Sheet { item, shown, size } => {
             let StaticItem::Image(image) = &static_scene.items[*item] else {
                 unreachable!("a Sheet LiveKind always points at an Image item")
@@ -2431,6 +2662,7 @@ fn report_layer_roster(layers: &[LiveLayer]) {
     for (index, layer) in layers.iter().enumerate() {
         let kind = match layer.kind {
             LiveKind::Image => "image",
+            LiveKind::Model { .. } => "model",
             LiveKind::Text { .. } => "text",
             LiveKind::Sheet { .. } => "sheet",
             LiveKind::Video { .. } => "video",
@@ -2492,7 +2724,17 @@ impl ApplicationHandler for App<'_> {
                     let size = state.window.inner_size();
                     #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
                     let window = (size.width as i32, size.height as i32);
-                    point_scripts(host, over_canvas((position.x, position.y), state.content_size, window, state.fit));
+                    let at = over_canvas((position.x, position.y), state.content_size, window, state.fit);
+                    point_scripts(host, at);
+                    if let Some(scripted) = &mut self.scripted {
+                        scripted.pointer = Some(at);
+                    }
+                }
+            }
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                if let Some(scripted) = &mut self.scripted {
+                    scripted.button.pressed |= state.is_pressed();
+                    scripted.button.released |= !state.is_pressed();
                 }
             }
             WindowEvent::Resized(size) => {
@@ -2553,6 +2795,18 @@ impl ApplicationHandler for App<'_> {
 
 #[cfg(test)]
 mod tests {
+    /// A layer half the canvas wide, a quarter turned, about a point right of the middle.
+    #[test]
+    fn a_click_lands_on_the_layer_drawn_there() {
+        let place = super::Placement { rect: (1200, 440, 400, 200), roll: std::f32::consts::FRAC_PI_2, alpha: 1.0 };
+        let on = |x: f32, y: f32| super::covers(super::on_canvas(place, (1920, 1080)), (x / 1920.0, y / 1080.0));
+        assert!(on(1400.0, 540.0) && on(1400.0, 730.0) && on(1310.0, 540.0));
+        assert!(!on(1250.0, 540.0) && !on(1400.0, 750.0));
+        // Behind the camera, nothing is.
+        let behind = super::Mat4::from_cols_array(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., -1.]);
+        assert!(!super::covers(behind, (0.5, 0.5)));
+    }
+
     #[test]
     fn the_pointer_is_measured_on_the_canvas_not_the_bars_beside_it() {
         let at = |x, y| super::over_canvas((x, y), (1920, 1080), (1920, 1280), super::pass::Fit::Contain);

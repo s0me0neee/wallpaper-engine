@@ -16,7 +16,7 @@ use super::puppet::ClipPose;
 use super::{particle, puppet, text, video};
 use crate::{export::Resolution, pkg::Archive, render::bloom, tex};
 use anyhow::{Context, Result, bail};
-use glam::{Vec2, Vec3 as GVec3};
+use glam::{Mat4, Vec2, Vec3 as GVec3};
 use rayon::prelude::*;
 use image::{Rgba, RgbaImage, imageops};
 use std::collections::{HashMap, HashSet};
@@ -109,6 +109,9 @@ pub struct StaticScene<'a> {
     /// composited only when a script makes them visible.
     pub sources: HashSet<i64>,
     /// Scene units to output pixels, for moving a layer a script moves.
+    /// The scene is laid out in space: every layer but the full-screen ones is a rectangle about the middle of the canvas,
+    /// in its own units, that stands wherever its object does.
+    pub spatial: bool,
     pub view: View,
 }
 
@@ -146,6 +149,15 @@ pub enum StaticItem<'a> {
     Image(StaticImage<'a>),
     Puppet(StaticPuppet<'a>),
     Particle(StaticParticle<'a>),
+    /// A 3D model, drawn as it is.
+    Model(StaticModel<'a>),
+}
+
+pub struct StaticModel<'a> {
+    pub object: &'a Object,
+    pub mesh: Arc<super::mesh::Mesh>,
+    pub albedo: Option<(RgbaImage, bool)>,
+    pub masks: Option<(RgbaImage, bool)>,
 }
 
 /// A plain image layer: texture already scaled to its on-canvas pixel extent
@@ -394,16 +406,14 @@ fn layer_texture(archive: &mut Archive, object: &Object) -> Result<Option<LayerT
     Ok(Some(LayerTexture { image: decoded, puppet: model.puppet, blend: base_blend(&material), video: None }))
 }
 
-/// Scale a channel by a `0.0..=1.0` factor and round back to a byte.
+/// Scale a channel by a factor and round back to a byte.
 ///
-/// The factor is always clamped before this is called, so the product stays
-/// within `0.0..=255.0` and the cast neither truncates nor loses a sign —
-/// clippy cannot see that bound, hence the scoped allow.
+/// The factor is never negative, and a cast stops at white, hence the scoped allow.
 fn scale_channel(value: u8, factor: f32) -> u8 {
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "factor is clamped to 0.0..=1.0, so the product fits in 0..=255"
+        reason = "a product past 255 saturates, which is what is wanted of it"
     )]
     let scaled = (f32::from(value) * factor).round() as u8;
     scaled
@@ -423,9 +433,8 @@ pub fn apply_tint(layer: &mut RgbaImage, color: Vec3, brightness: f32, alpha: f3
         return;
     }
 
-    let red = (color.x * brightness).clamp(0.0, 1.0);
-    let green = (color.y * brightness).clamp(0.0, 1.0);
-    let blue = (color.z * brightness).clamp(0.0, 1.0);
+    // Past white it brightens what is not white yet.
+    let [red, green, blue] = [color.x, color.y, color.z].map(|channel| (channel * brightness).max(0.0));
     let alpha = alpha.clamp(0.0, 1.0);
 
     for pixel in layer.pixels_mut() {
@@ -500,6 +509,8 @@ pub struct Node {
     pub origin: Vec3,
     pub scale: Vec3,
     pub roll: f32,
+    /// Its angles about x and y, which only a scene laid out in space and its models are turned by.
+    pub tilt: (f32, f32),
     pub visible: bool,
     /// The parent bone this node hangs from (`Object::attached`), applied before its own origin.
     pub bone: Option<(f32, f32, f32)>,
@@ -509,7 +520,7 @@ pub struct Node {
 
 impl Node {
     pub fn of(object: &Object) -> Self {
-        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, visible: object.visible, bone: object.attached, depth: object.parallax_depth }
+        Node { origin: object.origin, scale: object.scale, roll: object.angles.z, tilt: (object.angles.x, object.angles.y), visible: object.visible, bone: object.attached, depth: object.parallax_depth }
     }
 }
 
@@ -695,12 +706,31 @@ pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
 /// Indices rather than ids because `id` is `#[serde(default)]` and a scene that
 /// omits it would collide every such object onto id 0.
 pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Anchor> {
+    let chains = chains(objects, parallax, node);
+    chains.iter().map(|chain| anchor_of(chain)).collect()
+}
+
+/// Every object's own place in space, in scene units: `anchors_from` with what that leaves out.
+pub fn stands_from(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Mat4> {
+    chains(objects, parallax, node).iter().map(|chain| chain.iter().rev().fold(Mat4::IDENTITY, |above, node| above * stand(node))).collect()
+}
+
+/// One object's place in its parent's space.
+fn stand(node: &Node) -> Mat4 {
+    let bone = node.bone.map_or(Mat4::IDENTITY, |(x, y, roll)| Mat4::from_translation(GVec3::new(x, y, 0.0)) * Mat4::from_rotation_z(roll));
+    let turned = Mat4::from_rotation_z(node.roll) * Mat4::from_rotation_y(node.tilt.1) * Mat4::from_rotation_x(node.tilt.0);
+    let vector = |v: Vec3| GVec3::new(v.x, v.y, v.z);
+    bone * Mat4::from_translation(vector(node.origin)) * turned * Mat4::from_scale(vector(node.scale))
+}
+
+/// Every object's node and those above it, nearest first.
+fn chains(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Vec<Node>> {
     let mut index_of: HashMap<i64, usize> = HashMap::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
         index_of.entry(object.id).or_insert(index);
     }
 
-    let mut anchors = Vec::with_capacity(objects.len());
+    let mut chains = Vec::with_capacity(objects.len());
     for (index, object) in objects.iter().enumerate() {
         // Walk to the root, then fold back down. A malformed scene could name
         // itself an ancestor, so stop the walk at the first repeat.
@@ -718,37 +748,40 @@ pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl F
         if let (Some(parallax), Some(top)) = (parallax, chain.last_mut()) {
             parallax.push(top);
         }
+        chains.push(chain);
+    }
+    chains
+}
 
-        let mut anchor = Anchor::default();
-        let mut linear = Linear::default();
-        for node in chain.iter().rev() {
-            // The bone point sits in the parent's frame, so it turns with the parent like any offset.
-            if let Some((x, y, roll)) = node.bone {
-                let (dx, dy) = linear.apply(x, y);
-                anchor.origin.x += dx;
-                anchor.origin.y += dy;
-                linear = linear.then(roll, (1.0, 1.0));
-                anchor.roll += roll;
-            }
-            // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
-            // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
-            let (dx, dy) = linear.apply(node.origin.x, node.origin.y);
+fn anchor_of(chain: &[Node]) -> Anchor {
+    let mut anchor = Anchor::default();
+    let mut linear = Linear::default();
+    for node in chain.iter().rev() {
+        // The bone point sits in the parent's frame, so it turns with the parent like any offset.
+        if let Some((x, y, roll)) = node.bone {
+            let (dx, dy) = linear.apply(x, y);
             anchor.origin.x += dx;
             anchor.origin.y += dy;
-            anchor.origin.z += anchor.scale.z * node.origin.z;
-            linear = linear.then(node.roll, (node.scale.x, node.scale.y));
-            anchor.scale = Vec3 {
-                x: anchor.scale.x * node.scale.x,
-                y: anchor.scale.y * node.scale.y,
-                z: anchor.scale.z * node.scale.z,
-            };
-            anchor.roll += node.roll;
-            anchor.visible &= node.visible;
+            linear = linear.then(roll, (1.0, 1.0));
+            anchor.roll += roll;
         }
-        linear.settle(&mut anchor);
-        anchors.push(anchor);
+        // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
+        // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
+        let (dx, dy) = linear.apply(node.origin.x, node.origin.y);
+        anchor.origin.x += dx;
+        anchor.origin.y += dy;
+        anchor.origin.z += anchor.scale.z * node.origin.z;
+        linear = linear.then(node.roll, (node.scale.x, node.scale.y));
+        anchor.scale = Vec3 {
+            x: anchor.scale.x * node.scale.x,
+            y: anchor.scale.y * node.scale.y,
+            z: anchor.scale.z * node.scale.z,
+        };
+        anchor.roll += node.roll;
+        anchor.visible &= node.visible;
     }
-    anchors
+    linear.settle(&mut anchor);
+    anchor
 }
 
 /// Intersect a placed rectangle with the canvas, as `(left, top, width,
@@ -1271,6 +1304,30 @@ pub fn resolve_moving_parts(archive: &mut Archive, scene: &mut Scene) {
     }
 }
 
+/// Read the scene's 3D models (`Object::mesh`). One that will not parse is left out, and `prepare_static` says so.
+pub fn resolve_meshes(archive: &mut Archive, scene: &mut Scene, properties: &serde_json::Map<String, serde_json::Value>) {
+    for object in &mut scene.objects {
+        object.mesh = object.model.as_deref().and_then(|path| match super::mesh::load(archive, path, properties) {
+            Ok(mesh) => Some(Arc::new(mesh)),
+            Err(error) => {
+                eprintln!("  {error:#}");
+                None
+            }
+        });
+    }
+}
+
+/// A model with its textures decoded. One it takes from another layer is found when it is drawn (`layer_references`).
+fn static_model<'a>(archive: &mut Archive, object: &'a Object) -> Result<StaticModel<'a>> {
+    let mesh = object.mesh.clone().context("it could not be read")?;
+    let mut texture = |name: &Option<String>| match name {
+        Some(name) if !super::render::is_render_target(name) => super::render::read_texture(archive, name).map(Some),
+        _ => Ok(None),
+    };
+    let (albedo, masks) = (texture(&mesh.surface.albedo)?, texture(&mesh.surface.masks)?);
+    Ok(StaticModel { object, mesh, albedo, masks })
+}
+
 /// Every `(child, parent)` pair, by index, where the child hangs from a bone of the parent.
 pub fn attachments(objects: &[Object]) -> Vec<(usize, usize)> {
     let index_of: HashMap<i64, usize> = objects.iter().enumerate().map(|(index, object)| (object.id, index)).collect();
@@ -1397,7 +1454,7 @@ pub struct WarpMesh {
     pub positions: Vec<f32>,
     /// Each vertex's opacity, when a clip playing fades some bone (`puppet::vertex_alphas`).
     pub alphas: Option<Vec<f32>>,
-    /// `apply_tint`'s factors: RGB multiplier and alpha, both clamped.
+    /// `apply_tint`'s factors: RGB multiplier and alpha.
     pub tint: [f32; 3],
     pub alpha: f32,
 }
@@ -1419,7 +1476,7 @@ pub fn warp_mesh(item: &StaticPuppet, clips: &[ClipPose]) -> WarpMesh {
         positions.push(if flip.1 { out_h - py } else { py });
     }
     let object = item.object;
-    let tint = [object.color.x, object.color.y, object.color.z].map(|channel| (channel * object.brightness).clamp(0.0, 1.0));
+    let tint = [object.color.x, object.color.y, object.color.z].map(|channel| (channel * object.brightness).max(0.0));
     WarpMesh {
         positions,
         alphas: puppet::vertex_alphas(&item.puppet, clips),
@@ -1444,8 +1501,58 @@ pub fn prepare<'a>(
     framing: Framing,
     time: f32,
 ) -> Result<Layered<'a>> {
+    if scene.general.orthographic.is_none() {
+        bail!("the scene is laid out in 3D, which only `simulate` draws");
+    }
     let static_scene = prepare_static(archive, scene, assets, resolution, framing)?;
     Ok(animate(archive, &static_scene, time))
+}
+
+/// The camera of a scene laid out in space rather than on a canvas (`General::orthographic` left out).
+#[derive(Clone, Copy)]
+pub struct Eye {
+    /// Scene space to the camera's, which looks down its own -z.
+    pub view: Mat4,
+    /// The tangent of half the vertical field of view.
+    pub half_view: f32,
+    planes: (f32, f32),
+}
+
+impl Eye {
+    /// The scene's first camera object where it stands now, or without one the camera `scene.json` was saved with. That
+    /// one is the editor's: 3509243656's is off to the left of its suns, and WE plays it from its camera object, straight
+    /// ahead of them.
+    pub fn of(scene: &Scene, stands: &[Mat4]) -> Self {
+        let general = &scene.general;
+        let vector = |v: Vec3| GVec3::new(v.x, v.y, v.z);
+        let camera = scene.objects.iter().position(|object| object.camera.is_some() && object.visible);
+        let placed = camera.and_then(|index| Some((stands.get(index)?, scene.objects[index].fov)));
+        let (view, fov) = if let Some((stand, fov)) = placed {
+            let (_, turned, at) = stand.to_scale_rotation_translation();
+            (Mat4::from_rotation_translation(turned, at).inverse(), fov.unwrap_or(general.fov))
+        } else {
+            let (from, to) = (vector(scene.camera.eye), vector(scene.camera.center));
+            let up = if scene.camera.up == Vec3::default() { GVec3::Y } else { vector(scene.camera.up) };
+            (glam::camera::rh::view::look_at_mat4(from, if from == to { to - GVec3::Z } else { to }, up), general.fov)
+        };
+        Eye { view, half_view: (fov.clamp(1.0, 179.0).to_radians() / 2.0).tan(), planes: (general.nearz.max(1e-4), general.farz) }
+    }
+
+    /// Scene space to clip space, on a screen of this shape.
+    pub fn projection(self, (width, height): (u32, u32)) -> Mat4 {
+        #[expect(clippy::cast_precision_loss, reason = "screen dimensions, nowhere near 2^24")]
+        let aspect = width as f32 / height.max(1) as f32;
+        let (near, far) = self.planes;
+        glam::camera::rh::proj::opengl::perspective(self.half_view.atan() * 2.0, aspect, near, far.max(near * 2.0)) * self.view
+    }
+}
+
+/// Scene space to clip space for the models on a flat scene's canvas, which are seen straight on.
+pub fn straight_on(view: View, (width, height): (u32, u32)) -> Mat4 {
+    #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
+    let (width, height) = (width as f32, height as f32);
+    let (left, bottom) = (-view.origin_px.0 / view.px_per_unit, (view.origin_px.1 - height) / view.px_per_unit);
+    glam::camera::rh::proj::opengl::orthographic(left, left + width / view.px_per_unit, bottom, bottom + height / view.px_per_unit, -1e5, 1e5)
 }
 
 /// The time-independent half of `prepare`: decode every layer's texture, parse
@@ -1458,18 +1565,23 @@ pub fn prepare_static<'a>(
     resolution: Option<Resolution>,
     framing: Framing,
 ) -> Result<StaticScene<'a>> {
-    let ortho = scene
-        .general
-        .orthographic
-        .context("scene has no orthographic projection, so it is not a flat wallpaper")?;
-    let canvas = canvas_for(ortho, resolution, framing)?;
+    // A scene laid out in space has the screen for its canvas: each layer is prepared at its own size, at the middle, and
+    // stands where it belongs only when it is drawn (`StaticScene::spatial`).
+    let spatial = scene.general.orthographic.is_none();
+    let screen = || resolution.map_or(Orthographic { width: 1920, height: 1080 }, |screen| Orthographic { width: screen.width, height: screen.height });
+    let canvas = canvas_for(scene.general.orthographic.unwrap_or_else(screen), resolution, framing)?;
+    let stands = stands_from(&scene.objects, None, |_, object| Node::of(object));
+    let eye = Eye::of(scene, &stands);
 
     let mut items = Vec::new();
     let mut omissions = Vec::new();
     let anchors = resolve_anchors(scene);
     let sources = hidden_sources(scene, &anchors);
+    #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
+    let middle = Vec3 { x: canvas.ortho.width as f32 / 2.0, y: canvas.ortho.height as f32 / 2.0, z: 0.0 };
 
-    for (object, anchor) in scene.objects.iter().zip(&anchors) {
+    for (index, (object, resting)) in scene.objects.iter().zip(&anchors).enumerate() {
+        let anchor = &if spatial { Anchor { origin: middle, visible: resting.visible, ..Anchor::default() } } else { *resting };
         if !(anchor.visible || sources.contains(&object.id)) || is_sound(object) {
             continue;
         }
@@ -1509,11 +1621,21 @@ pub fn prepare_static<'a>(
                 continue;
             }
         }
+        if object.model.is_some() {
+            match static_model(archive, object) {
+                Ok(item) => items.push(StaticItem::Model(item)),
+                Err(error) => omissions.push(format!("{}: model skipped ({error:#})", model::label(object))),
+            }
+            continue;
+        }
         omissions.extend(omissions_for(object));
 
         if is_particle(object) {
             match static_particle(archive, assets, &canvas, &scene.general, object, anchor) {
-                Ok((item, unsupported)) => {
+                Ok((mut item, unsupported)) => {
+                    if spatial {
+                        item.place.stand(eye.view * stands[index], eye.half_view);
+                    }
                     reconcile_particle_note(&mut omissions, object, Ok(&unsupported));
                     items.push(StaticItem::Particle(item));
                 }
@@ -1549,14 +1671,17 @@ pub fn prepare_static<'a>(
         assets: assets.map(Path::to_path_buf),
         sources,
         view: View::of(&canvas),
+        spatial,
     })
 }
 
 /// The other layers an object's chain samples, by id.
 pub fn layer_references(object: &Object) -> impl Iterator<Item = i64> + '_ {
+    let painted = object.mesh.iter().filter_map(|mesh| mesh.surface.albedo.as_ref());
     model::visible_effects(object)
         .flat_map(|effect| &effect.passes)
         .flat_map(|pass| pass.textures.iter().flatten())
+        .chain(painted)
         .filter_map(|name| crate::scene::render::layer_composite_id(name))
         .filter(move |&id| id != object.id)
 }
@@ -1664,6 +1789,11 @@ pub fn animate<'a>(archive: &mut Archive, static_scene: &StaticScene<'a>, time: 
                         .map(|(image, texel_scale)| Box::new(Unwarped { image, texel_scale, warp: Warp::of(puppet, time) })),
                 }
             }
+            // `export` flattens on the CPU, and says what it leaves out.
+            StaticItem::Model(model) => {
+                omissions.push(format!("{}: 3D model not drawn", model::label(model.object)));
+                continue;
+            }
             StaticItem::Particle(particle) => {
                 let assets = static_scene.assets.as_deref();
                 match particle::render_system(archive, assets, &particle.preset_path, &particle.place, time) {
@@ -1730,6 +1860,7 @@ fn static_particle<'a>(
         turn: particle::Turn::new(Vec3 { z: anchor.roll, ..object.angles }, anchor.scale),
         eye: model::screen_of(canvas.ortho).1 / 2.0 / (fov.to_radians() / 2.0).tan(),
         perspective: false,
+        spatial: false,
         px_per_unit: canvas.scale,
         canvas_px: (canvas.width, canvas.height),
         tint: GVec3::new(

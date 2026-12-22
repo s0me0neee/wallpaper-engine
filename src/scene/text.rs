@@ -88,7 +88,7 @@ const EM_PER_POINT: f32 = 300.0 / 72.0;
 /// script has never run. Drawing those literally is worse than drawing nothing.
 fn is_placeholder(text: &str) -> bool {
     let trimmed = text.trim();
-    trimmed.is_empty() || (trimmed.starts_with('<') && trimmed.ends_with('>'))
+    trimmed.starts_with('<') && trimmed.ends_with('>')
 }
 
 /// What this layer's own script says the text is right now, if it has one and
@@ -131,11 +131,12 @@ pub fn render(archive: &mut Archive, assets: Option<&Path>, object: &Object, fra
     let stored = object.text.as_deref().unwrap_or_default();
     let live = live_text(object, stored);
     let text = live.as_deref().unwrap_or(stored);
-    if is_placeholder(text) {
-        return Err(match live {
-            Some(_) => "the layer's script produced no text".into(),
-            None => "text is a script we could not run, and its stored value is a placeholder".into(),
-        });
+    // Nothing to say yet, but its own script may have something later: 3509243656 leaves seven such texts empty. In
+    // angle brackets it is the editor's stand-in for the script's, or what a script-less layer really says.
+    let scripted = object.text_script.is_some();
+    let text = if scripted && is_placeholder(text) { "" } else { text };
+    if text.trim().is_empty() && !scripted {
+        return Err("it has no text".into());
     }
     Ok(draw(&style(archive, assets, object)?, text, frame))
 }
@@ -530,7 +531,6 @@ mod tests {
         // puts the literal text "<Date>" on the wallpaper.
         assert!(is_placeholder("<Date>"));
         assert!(is_placeholder("<Time and Date>"));
-        assert!(is_placeholder("   "));
         // A real stored value is drawn, angle brackets and all if it has them.
         assert!(!is_placeholder("PM O8:24\nApr. 14 2025"));
         assert!(!is_placeholder("MADE BY HISTA"));

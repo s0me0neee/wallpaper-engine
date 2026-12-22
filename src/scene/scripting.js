@@ -149,7 +149,7 @@
         isRunningInEditor: () => false, isPortrait: () => false, isLandscape: () => true,
         openUserShortcut: () => {},
     };
-    const input = { cursorWorldPosition: new Vec3(960, 540, 0), cursorScreenPosition: new Vec2(0.5, 0.5), cursorLeftDown: false };
+    const input = { cursorWorldPosition: new Vec3(960, 540, 0), cursorScreenPosition: new Vec2(960, 540), cursorLeftDown: false };
     const messages = [];
     const note = (...args) => { if (messages.length < 50) messages.push(args.map(String).join(' ')); };
     const storage = new Map();
@@ -543,22 +543,59 @@
     };
 
     let pointerMoved = false;
+    // The layers the pointer is over, and those its button went down on.
+    let under = new Set();
+    let held = new Set();
+    const pointerEvent = () => ({ worldPosition: new Vec3(input.cursorWorldPosition), screenPosition: new Vec2(input.cursorScreenPosition) });
+    // Tell the scripts of layer `at` of something the pointer did there.
+    const tell = (at, name) => {
+        for (const script of scripts) {
+            if (script.layer !== layers[at] || script.failed || !script.module || typeof script.module[name] !== 'function') continue;
+            try { as(script, () => script.module[name](pointerEvent())); } catch (error) { note(`${name}:`, error); }
+        }
+    };
     globalThis.__we = {
         modules,
         // The real pointer, in fractions of the canvas from its top left.
         point(x, y) {
             const { x: width, y: height } = engine.canvasSize;
             input.cursorWorldPosition = new Vec3(x * width, (1 - y) * height, 0);
-            input.cursorScreenPosition = new Vec2(x, y);
+            // In pixels of `engine.screenResolution`: 3509243656 halves that to find the middle.
+            input.cursorScreenPosition = new Vec2(x * engine.screenResolution.x, y * engine.screenResolution.y);
             pointerMoved = true;
+        },
+        // The layers the pointer is over now, by index, and what its button did since the last step.
+        press(over, pressed, released) {
+            const now = new Set(over);
+            for (const at of now) if (!under.has(at)) tell(at, 'cursorEnter');
+            for (const at of under) if (!now.has(at)) tell(at, 'cursorLeave');
+            under = now;
+            if (pressed) {
+                input.cursorLeftDown = true;
+                held = new Set(now);
+                for (const at of now) tell(at, 'cursorDown');
+            }
+            if (released) {
+                input.cursorLeftDown = false;
+                // Whatever was pressed hears of the release, wherever the pointer went meanwhile.
+                for (const at of new Set([...held, ...now])) tell(at, 'cursorUp');
+                for (const at of now) if (held.has(at)) tell(at, 'cursorClick');
+                held = new Set();
+            }
         },
         configure(config) {
             engine.canvasSize = new Vec2(config.canvas[0], config.canvas[1]);
             engine.screenResolution = new Vec2(config.canvas[0], config.canvas[1]);
             input.cursorWorldPosition = new Vec3(config.canvas[0] / 2, config.canvas[1] / 2, 0);
+            input.cursorScreenPosition = new Vec2(config.canvas[0] / 2, config.canvas[1] / 2);
             engine.userProperties = config.userProperties;
             for (const name of config.colors) engine.userProperties[name] = new Vec3(engine.userProperties[name]);
             epoch = config.epoch;
+            // With the clock pinned, chance is too: 3509243656 throws its suns somewhere new every time.
+            if (epoch !== null) {
+                let roll = 1;
+                Math.random = () => { roll = (roll * 48271) % 2147483647; return roll / 2147483647; };
+            }
             [thisScene.bloom, thisScene.bloomstrength, thisScene.bloomthreshold] = publishedBloom = config.bloom;
             for (const state of config.layers) {
                 const layer = new Layer(state);
@@ -622,8 +659,7 @@
                 for (const script of scripts) {
                     const moved = !script.failed && script.module && script.module.cursorMove;
                     if (typeof moved !== 'function') continue;
-                    const event = { worldPosition: new Vec3(input.cursorWorldPosition), screenPosition: new Vec2(input.cursorScreenPosition) };
-                    try { as(script, () => moved(event)); } catch (error) { note('cursorMove:', error); }
+                    try { as(script, () => moved(pointerEvent())); } catch (error) { note('cursorMove:', error); }
                 }
             }
             this.cursor = 0;

@@ -449,8 +449,9 @@ fn run_info(args: &InfoArgs) -> Result<()> {
         scene_runs_effects =
             images == 1 && model::visible_effects(visible_images[0]).next().is_some();
 
-        if let Some(ortho) = scene.general.orthographic {
-            println!("  canvas     {}x{}", ortho.width, ortho.height);
+        match scene.general.orthographic {
+            Some(ortho) => println!("  canvas     {}x{}", ortho.width, ortho.height),
+            None => println!("  canvas     none: laid out in 3D, seen through a camera"),
         }
         println!("  layers     {images} image, {particles} particle, {effects} effect(s)");
         report_scripts(&scene, &project.properties);

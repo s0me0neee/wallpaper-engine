@@ -1836,7 +1836,7 @@ four causes:
 | a **video texture**: `.tex` flag 32, whose payload is an mp4 | 3 | played |
 | an image layer's load error aborting the whole scene | (all of the above) | layer skipped instead |
 | `null` where a number is expected in scene JSON | 1 | open |
-| a perspective (3D) scene | 1 | out of scope |
+| a perspective (3D) scene | 1 | drawn by `simulate` (§4.40) |
 
 **Video textures** (`scene/video.rs`) are read from memory through libav
 (`StreamIo`, no temp file), converted by a `scale,format=rgba` filter graph at
@@ -2573,10 +2573,25 @@ start almost empty and fill over about 30 s where ours start full.
 **Sharpness.** A chain runs at the layer's *authored* size, up or down, and its output is shrunk once, through mipmaps.
 Running it at the size on screen blurred 3354366708.
 
+**A scene in 3D** (3509243656, `orthogonalprojection` absent; `simulate` only, `export` refuses it). It is seen from the
+scene's camera *object*, not from `scene.camera`, which is the editor's: down −z, `fov` vertical. Parents combine as
+`translate · Rz · Ry · Rx · scale`. Opaque models come first and alone write depth; the rest follow in scene order, as
+its sky is listed after its suns' glow. `scene/mesh.rs` reads `.mdl` models and `render/mesh.rs` paints `generic4`
+without lamps: ambient light by the normal's height, plus the emissive colour. There are no lamps, normal maps,
+antialiasing or `thisScene.createLayer`. Models draw in flat scenes too: 3354366708's halo rings.
+
+**Pointer.** `input.cursorScreenPosition` is in pixels, and layers hear `cursorEnter/Leave/Down/Up/Click`, hidden ones
+too: 3509243656's menu opens by a click on its clock. `SIMULATE_CLICK=<secs>` clicks at `SIMULATE_CURSOR`.
+
 **HDR bloom** follows `hdr_downsample.frag`: a soft threshold, and levels that add `bloomhdrscatter` times over. Two
 things are assumed, not read: the knee is `threshold × feather`, and the strength is divided by the mean weight of a
 level when that is above 1. Undivided, 23 % of 2927802976's frame is white against 0.8 % in its preview; divided, 1.5 %.
 Previews are weak references, and 2967697841 stays far darker than its own either way. A WE capture should settle it.
+
+**Measuring on Windows.** msys2's `timeout` run from Git Bash drops exported variables, `WE_ASSETS` and
+`SIMULATE_CLOCK` among them. The scene then draws without stock assets and two builds can compare as identical.
+Open: 3448877775's `zzz` lands in one of a few places from run to run, in every build, even with `SIMULATE_CLOCK` pinning
+the clock and `Math.random`; compare a build with itself before blaming a change.
 
 ## 5. The `common.h` problem
 
