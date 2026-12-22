@@ -2408,7 +2408,7 @@ a sweep of every captured scene against the previous build moved 23 frame pairs 
 
 | fix | evidence |
 |---|---|
-| `g_TexelSize` bound (one texel of `g_Texture0`) | `bokeh_blur` divided by it: 3498185307 16.4 → 26.9, 3358871872 11.5 → 22.9, 3375392695 20.3 → 32.5 |
+| `g_TexelSize` bound (one texel of `g_Texture0`; the canvas's since §4.39) | `bokeh_blur` divided by it: 3498185307 16.4 → 26.9, 3358871872 11.5 → 22.9, 3375392695 20.3 → 32.5 |
 | puppets skin against the stored bind matrices, with euler X/Y as axis flips | 3340796436's girl, cut into pieces and moved after binding, 21.9 → 24.3; 3490034653's halo (bound turned π about X) stays put |
 | `attachment` hangs a child from an `MDAT0001` point | 3492627662's hair and hand, 13.4 → 16.9 |
 | a rolled composition layer copies its rolled rect | 3308867900's `飘动` layers drew rotated slabs of the frame, 15.9 → 20.1 |
@@ -2513,6 +2513,10 @@ and frame-to-frame history are not implemented: ripples need a moving cursor, wh
 
 - `starttime` is how long a system has *already* run, not a delay (519 systems set it, 90 of them to 15 s).
 - `alphafade`'s times are fractions of a life: in until the first, out *from* the second. None of 457 exceeds 1.
+- **`g_Screen` is the canvas's (width, height, aspect) and `g_TexelSize` one texel of it**, not of `g_Texture0` as we had
+  it. Without the first 3849031099's `light_pillar`, a blue and gold light over the whole picture, came out as nothing;
+  with the second wrong its lamp's bloom spread until it vanished. The picture is now within 0.8 of 255 levels of the
+  author's preview on average, by 60-pixel tiles.
 - `turbulentvelocityrandom` launches in a cone about up (`scale` 1 = ±90°), turned by `offset` radians, at
   `speedmin`–`speedmax`; `turbulence` pushes along a flow field scrolled by `timescale`. Launch speeds of 100–250 when
   unnamed fit 3778592720's embers in height and count, which closes §15.3. The rest of the unnamed values (fades 0.5,

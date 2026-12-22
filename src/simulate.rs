@@ -1257,7 +1257,7 @@ impl App<'_> {
                 )
             });
             if let Some(chain) = &mut chain {
-                chain.cursor = compose::Cursor::of(scene);
+                chain.show_in(scene);
             }
 
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);

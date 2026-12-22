@@ -184,7 +184,7 @@ pub fn render_frame(
         for index in compose::source_order(&ids, &references) {
             if effected.contains(&index) {
                 let name = model::label(layered.layers[index].object);
-                match run_layer_chain(&gpu, archive, &layered.layers[index], &headers, &finished, time) {
+                match run_layer_chain(&gpu, archive, &layered.layers[index], model::screen(scene), &headers, &finished, time) {
                     Ok((processed, skipped)) => {
                         layered.layers[index].image = processed;
                         layered.omissions.extend(skipped.into_iter().map(|note| format!("{name}: {note}")));
@@ -207,6 +207,7 @@ fn run_layer_chain(
     gpu: &Gpu,
     archive: &mut Archive,
     layer: &compose::PreparedLayer,
+    screen: (f32, f32),
     headers: &HashMap<String, String>,
     finished: &HashMap<i64, glow::Texture>,
     time: f32,
@@ -214,8 +215,9 @@ fn run_layer_chain(
     let effects: Vec<(usize, &Effect)> = layer.object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
     let (image, texel_scale) = layer.warp.as_ref().map_or((&layer.image, layer.texel_scale), |flat| (&flat.image, flat.texel_scale));
     let base = ChainBase { image, texel_scale, object: layer.object, room: false };
-    let chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
+    let mut chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
         .context("preparing the effect chain")?;
+    chain.screen = screen;
     let target = chain.render_with(&gpu.gl, None, finished, &[], time).context("running the effect chain")?;
     let image = capture::read_rgba(&gpu.gl, target.framebuffer, target.width, target.height)?;
     Ok((layer.warp.as_ref().map_or_else(|| image.clone(), |flat| flat.warp.raster(&image)), chain.skipped))
@@ -394,6 +396,11 @@ pub struct EffectChain {
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
     pub cursor: crate::scene::compose::Cursor,
+    /// The canvas's size: `g_Screen`, and its texel `g_TexelSize`, whatever the size of the buffer a pass reads or draws.
+    /// `light_pillar` divides by the one, and without it 3849031099 lost the blue and gold light over its whole picture;
+    /// `bokeh_blur` divides by the other, and went flat. WE's `downsample_eighth_blur_v` steps eight of those texels
+    /// between an eighth-size buffer's, and `bokeh_blur` gets a buffer's own shape from `g_TexelSize * g_Texture0Resolution`.
+    pub screen: (f32, f32),
 }
 
 impl EffectChain {
@@ -408,6 +415,12 @@ impl EffectChain {
                 compiled.materials.iter().filter(|(material, _)| material == key).map(move |(_, uniform)| (index, uniform.clone()))
             })
             .collect()
+    }
+
+    /// Give the shaders `scene`'s canvas and pointer.
+    pub fn show_in(&mut self, scene: &Scene) {
+        self.cursor = compose::Cursor::of(scene);
+        self.screen = model::screen(scene);
     }
 
     /// Whether any pass reads `g_Time`: of what `render_with` feeds a pass, the only input that moves on
@@ -466,6 +479,9 @@ impl EffectChain {
             floats.push(("g_PointerPositionLast".to_string(), self.cursor.pointer.to_vec()));
             // Camera parallax's focus point (`depthparallax` reads it).
             floats.push(("g_ParallaxPosition".to_string(), self.cursor.focus.to_vec()));
+            let (width, height) = self.screen;
+            floats.push(("g_Screen".to_string(), vec![width, height, width / height]));
+            floats.push(("g_TexelSize".to_string(), vec![1.0 / width, 1.0 / height]));
             // A script's or keyframe track's value replaces the preset.
             for (_, name, value) in uniforms.iter().filter(|(index, _, _)| *index == pass_index) {
                 match floats.iter_mut().rfind(|(uniform, _)| uniform == name) {
@@ -649,7 +665,6 @@ pub fn prepare_effect_chain(
                 floats.extend(uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues));
                 floats.extend(uniform_floats(&fragment_declarations, &effect_pass.constantshadervalues));
 
-                floats.push(("g_TexelSize".to_string(), texel_size(&resolutions, (target_width, target_height), base.texel_scale)));
                 floats.extend(resolutions);
 
                 let ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues)
@@ -682,18 +697,8 @@ pub fn prepare_effect_chain(
         bail!("{}", skipped.join("; "));
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor: crate::scene::compose::Cursor::default() })
-}
-
-/// `g_TexelSize`: one texel of `g_Texture0`, the pass's source — WE's `downsample_quarter_linear` steps
-/// `g_TexelSize * 2` and `downsample_eighth_blur_v` `* 8`, which only box-filter at the source's scale. A
-/// pass with no `g_Texture0` gets its target's. Left unset it is zero, and `bokeh_blur` divides by it: every
-/// sample went NaN and the layer flat.
-fn texel_size(resolutions: &[(String, Vec<f32>)], (width, height): (u32, u32), (scale_x, scale_y): (f32, f32)) -> Vec<f32> {
-    #[expect(clippy::cast_precision_loss, reason = "target dimensions, nowhere near f32's 2^24 exact range")]
-    let target = [width as f32 * scale_x, height as f32 * scale_y];
-    let source = resolutions.iter().find(|(name, _)| name == "g_Texture0Resolution").map_or(&target[..], |(_, size)| &size[..2]);
-    source.iter().map(|&size| 1.0 / size.max(1.0)).collect()
+    let cursor = compose::Cursor::default();
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor, screen: (1920.0, 1080.0) })
 }
 
 /// The pixel size a pass renders at: its `fbos` entry's scale divides the

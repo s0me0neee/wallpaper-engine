@@ -467,6 +467,16 @@ pub struct General {
     pub camerashakeroughness: f32,
 }
 
+/// The canvas's size in scene units, which shaders know as the screen.
+pub fn screen(scene: &Scene) -> (f32, f32) {
+    scene.general.orthographic.map_or((1920.0, 1080.0), screen_of)
+}
+
+#[expect(clippy::cast_precision_loss, reason = "a canvas is a few thousand units a side")]
+pub fn screen_of(canvas: Orthographic) -> (f32, f32) {
+    (canvas.width as f32, canvas.height.max(1) as f32)
+}
+
 /// `downsample_quarter_bloom.frag`'s own annotation defaults.
 fn bloom_strength() -> f32 {
     2.0

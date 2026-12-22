@@ -289,8 +289,9 @@ evidence.
 - **A user-bound value comes from `project.json`** (`general.properties`), coerced to the shape of the
   published value; a hidden parent hides its children; a particle's object scale stretches its
   sprites per axis.
-- **`g_TexelSize` is one texel of `g_Texture0`**, in WE's texels like `g_TextureNResolution`. Unset it is
-  zero, and `bokeh_blur` divides by it: every sample went NaN and the layer flat (3498185307, 3358871872).
+- **`g_TexelSize` is one texel of the canvas**, whatever buffer a pass reads, and `g_Screen` is the canvas's
+  `(width, height, aspect)`. Unset they are zero, and shaders divide by them: `bokeh_blur` went NaN and the layer flat
+  (3498185307, 3358871872), `light_pillar` drew nothing (3849031099).
 - **Puppets skin against the skeleton's own bind matrices**, which are parent-relative; clip frame 0
   usually repeats them, but a piece moved after binding does not (3340796436's girl). Frames carry euler
   X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
