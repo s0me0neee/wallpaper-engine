@@ -7,18 +7,39 @@
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 
+///
+/// A `null` member is an absent one: WE's `ember_beams.json` writes `"minlength": null`, which failed the whole system
+/// (3689822347). `null` *items* stay, since a pass's `textures` counts slots with them.
 pub fn from_slice<T: DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     let mut deserializer = serde_json_lenient::Deserializer::from_slice(bytes);
     deserializer.set_ignore_trailing_commas(true);
     // Through a `Value`: the lenient parser forgets the option while skipping a field the target lacks.
-    let value = serde_json::Value::deserialize(&mut deserializer)?;
+    let mut value = serde_json::Value::deserialize(&mut deserializer)?;
+    drop_null_members(&mut value);
     deserializer.end()?;
     Ok(serde_json::from_value(value)?)
+}
+
+fn drop_null_members(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::Object(members) => {
+            members.retain(|_, member| !member.is_null());
+            members.values_mut().for_each(drop_null_members);
+        }
+        serde_json::Value::Array(items) => items.iter_mut().for_each(drop_null_members),
+        _ => {}
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_null_member_is_absent_but_a_null_item_holds_its_slot() {
+        let value: serde_json::Value = from_slice(b"{\"textures\": [null, \"a\"], \"trail\": {\"minlength\": null}}").unwrap();
+        assert_eq!(value, serde_json::json!({ "textures": [null, "a"], "trail": {} }));
+    }
 
     #[test]
     fn a_trailing_comma_parses() {
