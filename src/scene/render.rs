@@ -392,6 +392,8 @@ pub struct EffectChain {
     drawn: Cell<bool>,
     /// The output covers this many times the layer's rectangle on each axis, about its centre.
     pub spread: f32,
+    /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
+    pub cursor: crate::scene::compose::Cursor,
 }
 
 impl EffectChain {
@@ -457,13 +459,13 @@ impl EffectChain {
             // binds it and GL leaves it at (0, 0) — the corner — which throws
             // anything positioned by it a full screen out.
             // `scene_example8`'s `lens_flare_sun` puts its sun there.
-            // We do not track a real pointer yet (plan.md §14); the centre is
-            // the neutral stand-in, and is where a flare belongs by default.
-            floats.push(("g_PointerPosition".to_string(), vec![0.5, 0.5]));
+            // We do not track a real pointer yet (plan.md §14); unless one is
+            // pinned it is the centre, where a flare belongs by default.
+            floats.push(("g_PointerPosition".to_string(), self.cursor.pointer.to_vec()));
             // It is not moving: unset, `cursorripple` saw a stroke from the corner every frame.
-            floats.push(("g_PointerPositionLast".to_string(), vec![0.5, 0.5]));
-            // Camera parallax's smoothed cursor, at rest in the centre (`depthparallax` reads it).
-            floats.push(("g_ParallaxPosition".to_string(), vec![0.5, 0.5]));
+            floats.push(("g_PointerPositionLast".to_string(), self.cursor.pointer.to_vec()));
+            // Camera parallax's focus point (`depthparallax` reads it).
+            floats.push(("g_ParallaxPosition".to_string(), self.cursor.focus.to_vec()));
             // A script's or keyframe track's value replaces the preset.
             for (_, name, value) in uniforms.iter().filter(|(index, _, _)| *index == pass_index) {
                 match floats.iter_mut().rfind(|(uniform, _)| uniform == name) {
@@ -680,7 +682,7 @@ pub fn prepare_effect_chain(
         bail!("{}", skipped.join("; "));
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread })
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor: crate::scene::compose::Cursor::default() })
 }
 
 /// `g_TexelSize`: one texel of `g_Texture0`, the pass's source — WE's `downsample_quarter_linear` steps

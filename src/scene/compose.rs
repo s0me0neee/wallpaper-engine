@@ -517,6 +517,7 @@ impl Node {
 /// children follow their root, and their own depth is ignored.
 ///
 /// `simulate` has no cursor here yet, so the focus is the centre: what WE draws with the cursor parked there.
+/// `SIMULATE_CURSOR=x,y`, in fractions of the canvas from its top left, parks it elsewhere, to match a capture.
 #[derive(Debug, Clone, Copy)]
 pub struct Parallax {
     amount: f32,
@@ -528,9 +529,12 @@ impl Parallax {
         let general = &scene.general;
         let ortho = general.orthographic?;
         #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
-        let centre = (ortho.width as f32 / 2.0, ortho.height as f32 / 2.0);
-        (general.cameraparallax && general.cameraparallaxamount != 0.0)
-            .then_some(Parallax { amount: general.cameraparallaxamount, focus: centre })
+        let size = (ortho.width as f32, ortho.height as f32);
+        let [x, y] = Cursor::of(scene).focus;
+        (general.cameraparallax && general.cameraparallaxamount != 0.0).then_some(Parallax {
+            amount: general.cameraparallaxamount,
+            focus: (size.0 * x, size.1 * y),
+        })
     }
 
     fn push(self, node: &mut Node) {
@@ -538,6 +542,45 @@ impl Parallax {
         node.origin.x += self.amount * depth.x * (node.origin.x - self.focus.0);
         node.origin.y += self.amount * depth.y * (node.origin.y - self.focus.1);
     }
+}
+
+/// The cursor as shaders see it, in fractions of the canvas, y up.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Cursor {
+    /// `g_PointerPosition`.
+    pub pointer: [f32; 2],
+    /// `g_ParallaxPosition`: the point camera parallax pushes away from, over the canvas. 3438699689's ground and moon
+    /// (`depthparallax`), captured with the cursor off centre, match WE at this position alone: 32.4 dB, against 26.3
+    /// with the centre and 20.4 with the cursor itself.
+    pub focus: [f32; 2],
+}
+
+impl Default for Cursor {
+    fn default() -> Self {
+        Cursor { pointer: [0.5; 2], focus: [0.5; 2] }
+    }
+}
+
+impl Cursor {
+    pub fn of(scene: &Scene) -> Self {
+        let Some((x, y)) = pinned_cursor() else { return Cursor::default() };
+        Cursor::at(&scene.general, [x, 1.0 - y])
+    }
+
+    fn at(general: &model::General, pointer: [f32; 2]) -> Self {
+        let influence = if general.cameraparallax { general.cameraparallaxmouseinfluence } else { 0.0 };
+        Cursor { pointer, focus: pointer.map(|axis| 0.5 + influence * (axis - 0.5)) }
+    }
+}
+
+/// `SIMULATE_CURSOR`, for as long as the process runs: the parent chain is resolved every frame.
+fn pinned_cursor() -> Option<(f32, f32)> {
+    static PINNED: std::sync::OnceLock<Option<(f32, f32)>> = std::sync::OnceLock::new();
+    *PINNED.get_or_init(|| {
+        let value = std::env::var("SIMULATE_CURSOR").ok()?;
+        let (x, y) = value.split_once(',')?;
+        Some((x.trim().parse().ok()?, y.trim().parse().ok()?))
+    })
 }
 
 /// Camera shake: the camera wanders on two sine waves, and the frame moves the other way.
@@ -1910,6 +1953,17 @@ mod tests {
         )
         .unwrap();
         assert!((resolve_anchors(&off)[0].origin.x - 217.0).abs() < 1e-6, "parallax off moves nothing");
+    }
+
+    #[test]
+    fn the_parallax_focus_follows_the_cursor_by_its_influence() {
+        let scene: Scene = serde_json::from_str(
+            r#"{"general":{"orthogonalprojection":{"width":2560,"height":1440},"cameraparallax":true,
+                           "cameraparallaxamount":0.04,"cameraparallaxmouseinfluence":0.25},"objects":[]}"#,
+        )
+        .unwrap();
+        let cursor = Cursor::at(&scene.general, [0.3, 0.7]);
+        assert!((cursor.focus[0] - 0.45).abs() < 1e-6 && (cursor.focus[1] - 0.55).abs() < 1e-6, "got {:?}", cursor.focus);
     }
 
     #[test]

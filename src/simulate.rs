@@ -1229,7 +1229,7 @@ impl App<'_> {
             let room = matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Video { .. }) && !static_scene.sources.contains(&object.id);
             let flat = if let StaticItem::Puppet(puppet) = item { compose::chain_base(puppet) } else { None };
             let base = flat.as_ref().map(|(image, scale)| (image, *scale)).or(image.as_ref().map(|image| (image, texel_scale)));
-            let chain = base.and_then(|(image, texel_scale)| {
+            let mut chain = base.and_then(|(image, texel_scale)| {
                 compile_chain(
                     gl,
                     archive,
@@ -1240,6 +1240,9 @@ impl App<'_> {
                     &mut omissions,
                 )
             });
+            if let Some(chain) = &mut chain {
+                chain.cursor = compose::Cursor::of(scene);
+            }
 
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);
 
