@@ -2588,6 +2588,10 @@ things are assumed, not read: the knee is `threshold × feather`, and the streng
 level when that is above 1. Undivided, 23 % of 2927802976's frame is white against 0.8 % in its preview; divided, 1.5 %.
 Previews are weak references, and 2967697841 stays far darker than its own either way. A WE capture should settle it.
 
+**Rain past the camera.** 3749558337's `Rope Based Rain` flashed white: its depth is scaled by 25, so ribbons pass close
+to the camera and cover the screen. WE fades a particle near the camera over a range its shaders do not name; ours was a
+guess of 100 units and is now 500, fitted to the captures of 3749558337 and 3448877775.
+
 **Measuring on Windows.** msys2's `timeout` run from Git Bash drops exported variables, `WE_ASSETS` and
 `SIMULATE_CLOCK` among them. The scene then draws without stock assets and two builds can compare as identical.
 Open: 3448877775's `zzz` lands in one of a few places from run to run, in every build, even with `SIMULATE_CLOCK` pinning

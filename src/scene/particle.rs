@@ -806,9 +806,11 @@ impl Placement {
 const NEAREST: f32 = 0.01;
 
 /// How many units from the camera a particle starts to fade. WE's `genericparticle` does fade them by a smoothstep of
-/// that distance (`g_ParticleNearFadePlane`), but over a range the program sets: this one is a guess that leaves
-/// 3448877775's flakes at full strength up to the 50 pixels across they reach there.
-const NEAR_FADE: f32 = 100.0;
+/// that distance (`g_ParticleNearFadePlane`), but over a range the program sets: this one is fitted to its captures.
+/// 3749558337's rain, stretched 25 times in depth, falls past the camera, and at 100 its nearest ribbons washed the sky
+/// out in flashes: a level of 178 swinging by 37, where 500 gives 128 and 4.5 and WE 126 and 5.1. 3448877775's snow is
+/// the same at either.
+const NEAR_FADE: f32 = 500.0;
 
 // ---------------------------------------------------------------------------
 // Per-particle roll: birth state drawn from the seeded PCG stream
@@ -2339,7 +2341,7 @@ mod tests {
         // A streak that runs past the camera stops in front of it, and still starts where it did.
         let (far, close) = place.see_ends(Vec3::new(8.0, 0.0, 900.0), Vec3::new(0.0, 0.0, -400.0));
         assert!(near(far, Vec2::new(8.0, 8.0 - 8.0 / 0.5)) && close.is_finite(), "{far} {close}");
-        assert!(place.see(Vec3::new(0.0, 0.0, 950.0)).is_some_and(|seen| (seen.fade - 0.5).abs() < 1e-3));
+        assert!(place.see(Vec3::new(0.0, 0.0, 1000.0 - NEAR_FADE / 2.0)).is_some_and(|seen| (seen.fade - 0.5).abs() < 1e-3));
         let behind = Live { pos: Vec3::new(0.0, 0.0, 1001.0), ..at_rest(4.0 * SIZE_DIVISOR) };
         assert!(shapes(&Renderer::Sprite, &behind, &place).is_empty(), "what has passed the camera is not seen");
     }
