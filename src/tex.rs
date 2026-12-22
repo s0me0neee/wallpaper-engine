@@ -192,6 +192,12 @@ impl Tex {
         free_image_ext(self.free_image_format)
     }
 
+    /// Whether sampling past an edge wraps round to the other. Of the library's 1800 textures 90 do, all made to tile
+    /// (`waterripplenormal`, `waterflowphase`, the stock flag's folds); every picture and mask clamps.
+    pub fn repeats(&self) -> bool {
+        self.flags & 2 == 0
+    }
+
     fn flag_names(&self) -> String {
         let mut names = Vec::new();
         if self.flags & 1 != 0 {

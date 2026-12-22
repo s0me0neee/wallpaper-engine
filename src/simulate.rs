@@ -1404,7 +1404,7 @@ fn compile_chain(
     omissions: &mut Vec<String>,
 ) -> Option<EffectChain> {
     let effects: Vec<_> = object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
-    if effects.is_empty() {
+    if effects.is_empty() && render::own_material(archive, object).is_none() {
         return None;
     }
     match render::prepare_effect_chain(gl, archive, &effects, base, headers, format) {

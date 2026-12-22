@@ -150,7 +150,10 @@ pub fn render_frame(
         .layers
         .iter()
         .enumerate()
-        .filter(|(_, layer)| !layer.composition && model::visible_effects(layer.object).next().is_some())
+        .filter(|(_, layer)| {
+            !layer.composition
+                && (model::visible_effects(layer.object).next().is_some() || own_material(archive, layer.object).is_some())
+        })
         .map(|(index, _)| index)
         .collect();
 
@@ -457,6 +460,8 @@ impl EffectChain {
             // We do not track a real pointer yet (plan.md §14); the centre is
             // the neutral stand-in, and is where a flare belongs by default.
             floats.push(("g_PointerPosition".to_string(), vec![0.5, 0.5]));
+            // It is not moving: unset, `cursorripple` saw a stroke from the corner every frame.
+            floats.push(("g_PointerPositionLast".to_string(), vec![0.5, 0.5]));
             // Camera parallax's smoothed cursor, at rest in the centre (`depthparallax` reads it).
             floats.push(("g_ParallaxPosition".to_string(), vec![0.5, 0.5]));
             // A script's or keyframe track's value replaces the preset.
@@ -543,6 +548,8 @@ fn engine_floats(object: &Object) -> Vec<(String, Vec<f32>)> {
 
 /// Compile every visible effect's every pass over `base`, in order, without
 /// drawing a frame yet.
+///
+/// An image layer whose own material names a shader of its own starts with that (`own_material`).
 pub fn prepare_effect_chain(
     gl: &glow::Context,
     archive: &mut Archive,
@@ -561,9 +568,16 @@ pub fn prepare_effect_chain(
     let mut passes = Vec::new();
     let mut skipped = Vec::new();
 
-    for &(effect_index, effect) in effects {
-        let definition: EffectDefinition = crate::json::from_slice(&archive.read(&effect.file)?)
-            .with_context(|| format!("parsing {}", effect.file))?;
+    let own = own_material(archive, base.object);
+    let own = own.iter().map(|(definition, effect)| (usize::MAX, effect, Some(definition)));
+    for (effect_index, effect, ready) in own.chain(effects.iter().map(|&(index, effect)| (index, effect, None))) {
+        let read: EffectDefinition;
+        let definition = if let Some(definition) = ready {
+            definition
+        } else {
+            read = crate::json::from_slice(&archive.read(&effect.file)?).with_context(|| format!("parsing {}", effect.file))?;
+            &read
+        };
 
         // A definition pass with no material is a render-target command, and
         // the targets it moves between are frame history this renderer does not
@@ -578,14 +592,14 @@ pub fn prepare_effect_chain(
         // is where the running chain stands before its first pass — not the
         // pass that ran just before, which is what slot 0 falls back to.
         let effect_input = (current, current_size);
-        let mut named: HashMap<String, (glow::Texture, (u32, u32))> = HashMap::new();
+        let mut named = blank_targets(gl, definition, (width, height))?;
 
         for (pass_index, (definition_pass, effect_pass)) in definition.passes.iter().zip(&effect.passes).enumerate() {
             let Some(material_path) = definition_pass.material.as_deref() else {
                 continue;
             };
             let (target_width, target_height) =
-                target_size(&definition, definition_pass.target.as_deref(), width, height);
+                target_size(definition, definition_pass.target.as_deref(), width, height);
             let material: Material = crate::json::from_slice(&archive.read(material_path)?)
                 .with_context(|| format!("parsing {material_path}"))?;
 
@@ -599,24 +613,7 @@ pub fn prepare_effect_chain(
                 let vertex_declarations = annotations::parse(&shim::with_includes(&vertex_source, headers));
                 let fragment_declarations = annotations::parse(&shim::with_includes(&fragment_source, headers));
 
-                // A combo's `[COMBO]` default is usually declared in one stage
-                // (typically the fragment) but governs both. `godrays_downsample2`
-                // keeps `v_NoiseTexCoord` under `#if NOISE == 1` in the vertex
-                // shader too, yet only its fragment carries the `NOISE default:1`
-                // line — so without merging the pair's defaults the vertex stage
-                // defaults NOISE to 0, never writes the varying, and the program
-                // fails to link. Feed the union of both stages' defaults to each.
-                let mut combos = annotations::combo_defaults(&vertex_declarations);
-                combos.extend(annotations::combo_defaults(&fragment_declarations));
-                combos.extend(bind::texture_combos(&fragment_declarations, &effect_pass.textures));
-                combos.extend(bind::texture_combos(&vertex_declarations, &effect_pass.textures));
-                // The wallpaper's own choices win over both.
-                combos.extend(
-                    effect_pass
-                        .combos
-                        .iter()
-                        .filter_map(|(name, value)| Some((name.clone(), value.as_i64()?))),
-                );
+                let combos = chosen_combos(&vertex_declarations, &fragment_declarations, effect_pass);
 
                 let vertex_glsl = preprocess::build(&vertex_source, preprocess::Stage::Vertex, headers, &combos)
                     .with_context(|| format!("preprocessing {stem}.vert"))?;
@@ -714,6 +711,77 @@ fn target_size(definition: &EffectDefinition, target: Option<&str>, width: u32, 
     )]
     let divide = |size: u32| ((size as f32 / scale).round() as u32).max(1);
     (divide(width), divide(height))
+}
+
+/// The pass an image layer's own material asks for, as an effect to run before the layer's others, when it is more than
+/// drawing the image: 2886448075 waves its picture with the stock `flag` shader and has four workshop kin tinting theirs
+/// (2258972713, 2549887469, 2951644984, 3302432630). Everything else in the library is a `genericimage`.
+pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(EffectDefinition, Effect)> {
+    let path = object.image.as_deref().filter(|path| archive.contains(path))?;
+    let model: model::Model = crate::json::from_slice(&archive.read(path).ok()?).ok()?;
+    if model.puppet.is_some() || model.solidlayer || !archive.contains(&model.material) {
+        return None;
+    }
+    let material: Material = crate::json::from_slice(&archive.read(&model.material).ok()?).ok()?;
+    let pass = material.passes.into_iter().next().filter(|pass| has_own_shader(&pass.shader))?;
+    let mut textures = pass.textures;
+    // Slot 0 is the image, which the chain feeds in.
+    if let Some(image) = textures.first_mut() {
+        *image = None;
+    }
+    // A value the user or a script can change is written with what it is now under `value`.
+    let constantshadervalues = pass
+        .constantshadervalues
+        .into_iter()
+        .map(|(key, value)| (key, value.get("value").cloned().unwrap_or(value)))
+        .collect();
+    let definition = EffectDefinition {
+        passes: vec![model::EffectDefinitionPass { material: Some(model.material), target: None, bind: Vec::new() }],
+        fbos: Vec::new(),
+    };
+    let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures }];
+    Some((definition, Effect { name: String::new(), file: String::new(), visible: true, passes }))
+}
+
+/// The combo values one pass compiles with, the same for both of its stages.
+///
+/// A combo's `[COMBO]` default is usually declared in one stage (typically the fragment) but governs both.
+/// `godrays_downsample2` keeps `v_NoiseTexCoord` under `#if NOISE == 1` in the vertex shader too, yet only its fragment
+/// carries the `NOISE default:1` line — so without merging the pair's defaults the vertex stage defaults NOISE to 0,
+/// never writes the varying, and the program fails to link. Hence the union of both stages' defaults.
+fn chosen_combos(vertex: &Declarations, fragment: &Declarations, pass: &model::EffectPass) -> BTreeMap<String, i64> {
+    let mut combos = annotations::combo_defaults(vertex);
+    combos.extend(annotations::combo_defaults(fragment));
+    combos.extend(bind::texture_combos(fragment, &pass.textures));
+    combos.extend(bind::texture_combos(vertex, &pass.textures));
+    // The wallpaper's own choices win over both.
+    combos.extend(pass.combos.iter().filter_map(|(name, value)| Some((name.clone(), value.as_i64()?))));
+    combos
+}
+
+fn has_own_shader(shader: &str) -> bool {
+    !shader.is_empty() && !shader.starts_with("genericimage") && !shader.starts_with("solid")
+}
+
+/// A texture and its size.
+type SizedTexture = (glow::Texture, (u32, u32));
+
+/// An effect's own render targets as they stand before any pass has written them: empty.
+///
+/// `cursorripple` opens by reading the buffer its second pass writes, last frame's ripples. With no such binding the
+/// slot fell back to the chain's image, and 2886448075's flag was bent by its own picture. Frames are not carried over
+/// here, so a feedback effect always starts from rest.
+fn blank_targets(
+    gl: &glow::Context,
+    definition: &EffectDefinition,
+    (width, height): (u32, u32),
+) -> Result<HashMap<String, SizedTexture>> {
+    if definition.fbos.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let blank = pass::upload_texture(gl, &RgbaImage::new(1, 1))?;
+    let size = |name: &str| target_size(definition, Some(name), width, height);
+    Ok(definition.fbos.iter().map(|fbo| (fbo.name.clone(), (blank, size(&fbo.name)))).collect())
 }
 
 /// Resolve a pass's `bind` list into sampler slots. `previous` is the image the
@@ -851,6 +919,9 @@ pub fn layer_composite_id(name: &str) -> Option<i64> {
     name.strip_prefix("_rt_imageLayerComposite_")?.split('_').next()?.parse().ok()
 }
 
+/// One slot's texture, its size, and where its red channel is non-zero when asked for.
+type SlotTexture = (glow::Texture, (u32, u32), Option<Support>);
+
 /// Load and upload one texture slot: the scene's own mask/map texture when
 /// the pass names one, or a synthesized stand-in for the shader's default.
 fn resolve_slot_texture(
@@ -859,7 +930,7 @@ fn resolve_slot_texture(
     name: Option<&str>,
     default: Option<&Value>,
     want_support: bool,
-) -> Result<(glow::Texture, (u32, u32), Option<Support>)> {
+) -> Result<SlotTexture> {
     if let Some(name) = name {
         // A pass may positionally name an engine builtin (`util/white`,
         // `util/noflow`, `util/noise`, ...); those ship with Wallpaper Engine,
@@ -873,10 +944,7 @@ fn resolve_slot_texture(
             return Ok((pass::upload_repeating_texture(gl, &noise)?, size, None));
         }
 
-        let decoded = read_texture(archive, name)?;
-        let size = (decoded.width(), decoded.height());
-        let support = want_support.then(|| red_support(&decoded));
-        return Ok((pass::upload_texture(gl, &decoded)?, size, support));
+        return upload_file(gl, &read_texture(archive, name)?, want_support);
     }
 
     let default_name = default.and_then(Value::as_str);
@@ -887,22 +955,28 @@ fn resolve_slot_texture(
     // A stock default such as `lightshafts`' `gradient/gradient_iridescent` is a real file in WE's assets; as a
     // black stand-in it coloured every ray black, which drew the shafts as a dark veil (3409595232).
     if let Some(decoded) = default_name.filter(|name| builtin_solid(name).is_none()).and_then(|name| read_texture(archive, name).ok()) {
-        let size = (decoded.width(), decoded.height());
-        let support = want_support.then(|| red_support(&decoded));
-        return Ok((pass::upload_texture(gl, &decoded)?, size, support));
+        return upload_file(gl, &decoded, want_support);
     }
     let builtin = default_name.and_then(builtin_solid).unwrap_or([0, 0, 0, 255]);
     let support = (builtin[0] > 0).then_some([0.0, 0.0, 1.0, 1.0]);
     Ok((pass::solid_texture(gl, builtin)?, (1, 1), Some(support)))
 }
 
-/// `materials/<name>.tex`, from the package or else WE's assets, decoded.
-fn read_texture(archive: &mut Archive, name: &str) -> Result<RgbaImage> {
+/// A texture file on the GPU, wrapping or clamping as it asks: 2886448075's flag scrolls a fold map for ever, and
+/// clamped, the folds slid off and left it flat.
+fn upload_file(gl: &glow::Context, (image, repeats): &(RgbaImage, bool), want_support: bool) -> Result<SlotTexture> {
+    let texture = if *repeats { pass::upload_repeating_texture(gl, image)? } else { pass::upload_texture(gl, image)? };
+    Ok((texture, image.dimensions(), want_support.then(|| red_support(image))))
+}
+
+/// `materials/<name>.tex`, from the package or else WE's assets, decoded, and whether it repeats past its edges.
+fn read_texture(archive: &mut Archive, name: &str) -> Result<(RgbaImage, bool)> {
     let texture_path = format!("materials/{name}.tex");
     let bytes = archive.read(&texture_path).with_context(|| format!("reading {texture_path}"))?;
     let tex = crate::tex::parse_bytes(&bytes).with_context(|| format!("parsing {texture_path}"))?;
     let mipmap = crate::tex::largest_mipmap(&tex)?;
-    crate::tex::decode_rgba(&tex, mipmap).with_context(|| format!("decoding {texture_path}"))
+    let image = crate::tex::decode_rgba(&tex, mipmap).with_context(|| format!("decoding {texture_path}"))?;
+    Ok((image, tex.repeats()))
 }
 
 /// Every non-sampler uniform's value, ready for `pass::DrawCall.floats`.
@@ -950,6 +1024,14 @@ fn uniform_ints(declarations: &Declarations, material: &serde_json::Map<String, 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The stock image shaders draw the texture as it is, which the layer's upload already does; anything else is a
+    /// pass of its own.
+    #[test]
+    fn only_a_shader_of_its_own_makes_a_layer_run_one() {
+        assert!(["flag", "tint", "workshop/123/ribbon"].into_iter().all(has_own_shader));
+        assert!(!["", "genericimage", "genericimage4", "solidlayer", "solid"].into_iter().any(has_own_shader));
+    }
 
     /// A mask's support widens by a texel for bilinear reach and lands in target pixels a pixel wider still;
     /// an all-black mask is nowhere, which makes its pass a pure copy.
