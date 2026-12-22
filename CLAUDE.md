@@ -326,6 +326,8 @@ evidence.
   models write depth (plan.md §4.40, `compose::Eye`, `scene/mesh.rs`, `render/mesh.rs`). `export` refuses one.
 - **`vortex` is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
   `directions` fills a flat disc (plan.md §4.40).
+- **A particle preset's `flags & 1` means world space**: the object's scale and turn apply to where and how fast a
+  particle is born, not to its size (plan.md §4.40). A sphere emitter's `directions` do not shape its launch speed.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.
 

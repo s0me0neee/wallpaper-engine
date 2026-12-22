@@ -2592,6 +2592,15 @@ Previews are weak references, and 2967697841 stays far darker than its own eithe
 to the camera and cover the screen. WE fades a particle near the camera over a range its shaders do not name; ours was a
 guess of 100 units and is now 500, fitted to the captures of 3749558337 and 3448877775.
 
+**World space, launch speed and tilt.** A preset with `flags` bit 0 is simulated in the world: the object's scale and turn
+decide where and how fast a particle is born, and not its size or its gravity. 3749558337 squashes its splashes' box to a
+twenty-fifth to lay them along a ledge, and its rings and drops keep their shape there. That a birth velocity follows the
+object is read off the meteors whose authors aim them by mirroring the layer (3448877775, 3450697231). In a 3D scene the
+flag is not followed yet. A `sphererandom` launches at `speedmin`–`speedmax` in any direction its `sign` allows; its
+`directions` shape the sphere only. `rotationrandom` and `angularvelocityrandom` turn about x and y as well as z. Each
+layer has a seed of its own (its object id), since two layers of one preset were each other's copy. 3307673833's haze
+varies by seed between 62.7 and 65.9 in blue, against WE's 62.8: compare several before calling it a regression.
+
 **Measuring on Windows.** msys2's `timeout` run from Git Bash drops exported variables, `WE_ASSETS` and
 `SIMULATE_CLOCK` among them. The scene then draws without stock assets and two builds can compare as identical.
 Open: 3448877775's `zzz` lands in one of a few places from run to run, in every build, even with `SIMULATE_CLOCK` pinning

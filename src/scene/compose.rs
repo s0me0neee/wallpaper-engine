@@ -1870,6 +1870,7 @@ fn static_particle<'a>(
         ),
         alpha: object.alpha,
         overrides: object.instanceoverride.unwrap_or_default(),
+        seed: object.id.unsigned_abs(),
         max_sim_steps: particle::EXACT_SIM_STEPS,
     };
 

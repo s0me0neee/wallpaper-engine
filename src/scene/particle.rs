@@ -233,6 +233,12 @@ enum Emitter {
         /// Per axis, which side of the origin to stay on: `0 0 1` puts the snow between the canvas and the viewer.
         #[serde(default)]
         sign: model::Vec3,
+        /// How fast a particle leaves the middle, any way as likely as any other: `directions` shapes the sphere and not
+        /// this. 3749558337's drops, from one of `0.2 1 0`, fan out to either side.
+        #[serde(default)]
+        speedmin: f32,
+        #[serde(default)]
+        speedmax: f32,
         #[serde(default = "emitter_rate")]
         rate: f32,
         #[serde(default)]
@@ -372,19 +378,20 @@ const FULL_TURN: (f32, f32) = (0.0, TAU);
 /// A bare `angularvelocityrandom` spans ±1 rad/s.
 const DEFAULT_SPIN: (f32, f32) = (-1.0, 1.0);
 
-/// An angular initializer's bounds, read off the z component.
+/// An angular initializer's draw about each axis, z first.
 ///
-/// Both bounds absent means `default` — the one place the neutral-value rule
+/// Both bounds absent means `default` about z — the one place the neutral-value rule
 /// does not hold, because Wallpaper Engine's own element previews write these
 /// two initializers bare and a preview cannot be a no-op. A named `min` alone
 /// still pins both ends, and a named `max` alone still starts from zero.
-fn spin_bounds(min: Option<model::Vec3>, max: Option<model::Vec3>, default: (f32, f32)) -> (f32, f32) {
-    match (min, max) {
-        (Some(min), Some(max)) => (min.z, max.z),
-        (Some(min), None) => (min.z, min.z),
-        (None, Some(max)) => (0.0, max.z),
-        (None, None) => default,
-    }
+fn angles_between(rng: &mut Pcg64Mcg, min: Option<model::Vec3>, max: Option<model::Vec3>, default: (f32, f32)) -> Vec3 {
+    let (low, high) = match (min, max) {
+        (None, None) => (Vec3::Z * default.0, Vec3::Z * default.1),
+        (min, max) => (min.map_or(Vec3::ZERO, xyz), max.or(min).map_or(Vec3::ZERO, xyz)),
+    };
+    let z = rrange(rng, low.z, high.z);
+    let mut tilt = |low: f32, high: f32| if low == 0.0 && high == 0.0 { 0.0 } else { rrange(rng, low, high) };
+    Vec3::new(tilt(low.x, high.x), tilt(low.y, high.y), z)
 }
 
 #[derive(Debug, Deserialize)]
@@ -686,6 +693,8 @@ pub struct Placement {
     /// The object's `alpha`.
     pub alpha: f32,
     pub overrides: InstanceOverride,
+    /// The object's own, so that two layers of one preset differ: 3749558337 lays its splashes twice.
+    pub seed: u64,
     /// Per-particle integration-step ceiling. `MAX_STEPS` for an exact still;
     /// the live simulator sets it lower to bound the per-frame cost.
     pub max_sim_steps: u32,
@@ -837,8 +846,8 @@ struct Rolled {
     osc_size_freq: f32,
     osc_size_phase: f32,
     osc_pos_mask: Vec3,
-    rotation: f32,
-    spin: f32,
+    rotation: Vec3,
+    spin: Vec3,
 }
 
 fn frand(rng: &mut Pcg64Mcg) -> f32 {
@@ -860,33 +869,36 @@ fn rand_unit(rng: &mut Pcg64Mcg, flat: bool) -> Vec3 {
     (Vec2::from_angle(frand(rng) * TAU) * (1.0 - away * away).sqrt()).extend(away)
 }
 
-fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> Vec3 {
+/// Where a particle starts, and how fast its emitter launches it.
+fn emitter_sample(emitter: &Emitter, rng: &mut Pcg64Mcg) -> (Vec3, Vec3) {
     match emitter {
-        Emitter::SphereRandom { origin, distancemin, distancemax, directions, sign, .. } => {
+        Emitter::SphereRandom { origin, distancemin, distancemax, directions, sign, speedmin, speedmax, .. } => {
             // Spread over the area, not evenly by distance: above the balcony of 3448877775 WE's flakes are 1.6 times as
             // thick in the middle as to the sides, where this gives 1.8 and an even distance 2.5.
             let radius = rpow(rng, distancemin.x, distancemax.x, 0.5);
-            let off = rand_unit(rng, directions.z == 0.0) * radius * xyz(*directions);
+            let way = rand_unit(rng, directions.z == 0.0);
             let sided = |off: f32, sign: f32| if sign == 0.0 { off } else { off.abs().copysign(sign) };
-            xyz(*origin) + Vec3::new(sided(off.x, sign.x), sided(off.y, sign.y), sided(off.z, sign.z))
+            let way = Vec3::new(sided(way.x, sign.x), sided(way.y, sign.y), sided(way.z, sign.z));
+            let launch = if *speedmin == 0.0 && *speedmax == 0.0 { 0.0 } else { rrange(rng, *speedmin, *speedmax) };
+            (xyz(*origin) + way * xyz(*directions) * radius, way * launch)
         }
         Emitter::BoxRandom { origin, distancemax, directions, .. } => {
             let extent = xyz(*distancemax) * xyz(*directions);
             let mut side = |extent: f32| rrange(rng, -extent, extent);
-            xyz(*origin) + Vec3::new(side(extent.x), side(extent.y), side(extent.z))
+            (xyz(*origin) + Vec3::new(side(extent.x), side(extent.y), side(extent.z)), Vec3::ZERO)
         }
-        Emitter::Unknown => Vec3::ZERO,
+        Emitter::Unknown => (Vec3::ZERO, Vec3::ZERO),
     }
 }
 
 /// Roll a particle's birth state. The draw order is fixed given the preset, so
 /// a given global index `n` always yields the same particle.
 fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
-    let start = emitter_sample(emitter, &mut rng);
+    let (start, velocity) = emitter_sample(emitter, &mut rng);
 
     let mut r = Rolled {
         start,
-        velocity: Vec3::ZERO,
+        velocity,
         lifetime: 3.0,
         size: 32.0,
         alpha: 1.0,
@@ -902,8 +914,8 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
         osc_size_freq: 0.0,
         osc_size_phase: 0.0,
         osc_pos_mask: Vec3::ONE,
-        rotation: 0.0,
-        spin: 0.0,
+        rotation: Vec3::ZERO,
+        spin: Vec3::ZERO,
     };
 
     for init in &preset.initializer {
@@ -942,12 +954,10 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg) -> Rolled {
                 r.velocity += Mat3::from_rotation_z(*offset) * launch;
             }
             Initializer::RotationRandom { min, max } => {
-                let (low, high) = spin_bounds(*min, *max, FULL_TURN);
-                r.rotation = rrange(&mut rng, low, high);
+                r.rotation = angles_between(&mut rng, *min, *max, FULL_TURN);
             }
             Initializer::AngularVelocityRandom { min, max } => {
-                let (low, high) = spin_bounds(*min, *max, DEFAULT_SPIN);
-                r.spin = rrange(&mut rng, low, high);
+                r.spin = angles_between(&mut rng, *min, *max, DEFAULT_SPIN);
             }
             Initializer::TurbulentVelocityRandom { .. } | Initializer::Unknown => {}
         }
@@ -999,8 +1009,8 @@ struct Live {
     alpha: f32,
     color: Vec3,
     velocity: Vec3,
-    /// Roll about the sprite's own centre, in radians.
-    rotation: f32,
+    /// Turn about the sprite's own centre, in radians: the roll is z, and x and y tilt it out of the screen.
+    rotation: Vec3,
     /// Where the particle was over the last `TRAIL_HISTORY` seconds, newest
     /// last — what `ropetrail` draws through. Empty unless a rope renderer
     /// asked for it, since keeping it costs an allocation per particle.
@@ -1011,7 +1021,7 @@ struct Live {
 struct Integrated {
     pos: Vec3,
     vel: Vec3,
-    rotation: f32,
+    rotation: Vec3,
     trail: Vec<Vec3>,
 }
 
@@ -1180,8 +1190,8 @@ struct Resume {
 struct Motion {
     pos: Vec3,
     vel: Vec3,
-    rotation: f32,
-    spin: f32,
+    rotation: Vec3,
+    spin: Vec3,
     age: f32,
 }
 
@@ -1228,7 +1238,7 @@ fn advance(preset: &Preset, r: &Rolled, flow: &Perlin, points: &ControlPoints, s
                 }
             }
             Operator::AngularMovement { force, drag } => {
-                spin += force.z * dt;
+                spin += xyz(*force) * dt;
                 spin *= (-drag * dt).exp();
             }
             _ => {}
@@ -1731,6 +1741,15 @@ fn push_rope(out: &mut DrawList, sprite: usize, place: &Placement, particles: &[
     }
 }
 
+/// A turned sprite's right and up as the screen sees them, rolled first and tilted after (`ComputeParticleTangents`):
+/// 3749558337's splash rings, tilted 60° about x, lie flat on the ledge whichever way they are rolled.
+fn faced(angles: Vec3) -> (Vec2, Vec2) {
+    let ((sin_x, cos_x), (sin_y, cos_y), (sin_z, cos_z)) = (angles.x.sin_cos(), angles.y.sin_cos(), angles.z.sin_cos());
+    let right = Vec2::new(cos_z * cos_y - sin_z * sin_x * sin_y, -sin_z * cos_x);
+    let up = Vec2::new(sin_z * cos_y + cos_z * sin_x * sin_y, cos_z * cos_x);
+    (right, up)
+}
+
 /// Turn one live particle into the shapes that draw it: a sprite, or a rope's segments.
 fn push_particle(
     out: &mut DrawList,
@@ -1777,8 +1796,8 @@ fn push_particle(
             }
         }
         _ => {
-            let (sin, cos) = live.rotation.sin_cos();
-            push(quad(place.face_vector(seen, Vec2::new(cos, -sin) * half), place.face_vector(seen, Vec2::new(sin, cos) * -half)));
+            let (right, up) = faced(live.rotation);
+            push(quad(place.face_vector(seen, right * half), place.face_vector(seen, up * -half)));
         }
     }
 }
@@ -1862,7 +1881,11 @@ fn collect_preset(
         return;
     };
     note_unsupported(preset, emitter, &mut out.unsupported);
-    let place = &Placement { perspective: place.spatial || preset.flags & 4 != 0, ..place.clone() };
+    // A world-space system's particles are born by the object's scale and turn, and are then their own: 3749558337 squashes
+    // its splashes' box to a twenty-fifth, a line along the ledge, and WE's rings and drops there keep their shape.
+    let birth = (preset.flags & 1 != 0 && !place.spatial).then_some(place.turn.space);
+    let turn = if birth.is_some() { Turn::new(model::Vec3::default(), vec3_one()) } else { place.turn };
+    let place = &Placement { perspective: place.spatial || preset.flags & 4 != 0, turn, ..place.clone() };
 
     let renderer = preset.renderer.first().unwrap_or(&Renderer::Sprite);
     let flow = Perlin::new((salt & 0xFFFF_FFFF) as u32);
@@ -1890,11 +1913,11 @@ fn collect_preset(
     // particles age — so integrate every alive slot in parallel, then emit the
     // shapes and hang `eventfollow` children serially, which is what fixes
     // their draw order.
-    let points = control_points(preset, place);
+    let points = control_points(preset, place).map(|point| point.map(|at| birth.map_or(at, |birth| birth * at)));
     let known = cache.as_deref();
     let longest = longest_lifetime(preset, &place.overrides);
     let life = |n| lifetime(preset, &place.overrides, salt, n);
-    let rolled = |born: &Born| Rolled { lifetime: born.lifetime, birth: born.birth, ..roll(preset, emitter, seed(salt, born.n)) };
+    let rolled = |born: &Born| roll_born(preset, emitter, salt, born, birth);
     let mut alive: Vec<Alive> = emitted(&em, time, 0.0, longest, life)
         .into_par_iter()
         .map(|born| {
@@ -1972,6 +1995,13 @@ fn collect_preset(
     }
 }
 
+/// The roll of the particle `born`, by `birth` if it is born into the world.
+fn roll_born(preset: &Preset, emitter: &Emitter, salt: u64, born: &Born, birth: Option<Mat3>) -> Rolled {
+    let own = roll(preset, emitter, seed(salt, born.n));
+    let (start, velocity) = birth.map_or((own.start, own.velocity), |birth| (birth * own.start, birth * own.velocity));
+    Rolled { lifetime: born.lifetime, birth: born.birth, start, velocity, ..own }
+}
+
 /// A child system's own random stream, apart from its parent's and from a twin's beside it.
 fn child_salt(salt: u64, at: usize, child: &Child) -> u64 {
     salt ^ fnv1a(&child.name).rotate_left(at as u32 + 1)
@@ -2037,7 +2067,7 @@ pub fn build_draw_list(
 ) -> Result<DrawList> {
     let start = presets.get(preset_path).context("particle preset had no body")?.starttime;
     let mut list = DrawList { canvas_px: place.canvas_px, items: Vec::new(), unsupported: Vec::new() };
-    let salt = 0x5EED_u64.wrapping_add(fnv1a(preset_path));
+    let salt = 0x5EED_u64.wrapping_add(fnv1a(preset_path)) ^ place.seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     if let Some(cache) = cache.as_deref_mut() {
         cache.frame += 1;
     }
@@ -2242,7 +2272,12 @@ mod tests {
         let Initializer::RotationRandom { min, max } = &p.initializer[0] else {
             panic!("expected a rotationrandom initializer");
         };
-        assert_eq!(spin_bounds(*min, *max, FULL_TURN), (0.0, TAU));
+        let rolls = (0..64).map(|n| angles_between(&mut seed(3, n), *min, *max, FULL_TURN));
+        let (low, high) = rolls.fold((TAU, 0.0_f32), |(low, high), roll| {
+            assert!(roll.truncate() == Vec2::ZERO && (0.0..TAU).contains(&roll.z), "{roll}");
+            (low.min(roll.z), high.max(roll.z))
+        });
+        assert!(high - low > 0.8 * TAU, "{low} to {high}");
     }
 
     #[test]
@@ -2256,7 +2291,7 @@ mod tests {
         let Initializer::RotationRandom { min, max } = &p.initializer[0] else {
             panic!("expected a rotationrandom initializer");
         };
-        assert_eq!(spin_bounds(*min, *max, FULL_TURN), (HALF_TURN, HALF_TURN));
+        assert_eq!(angles_between(&mut seed(3, 1), *min, *max, FULL_TURN), Vec3::Z * HALF_TURN);
     }
 
     fn shapes(renderer: &Renderer, live: &Live, place: &Placement) -> Vec<Shape> {
@@ -2266,7 +2301,7 @@ mod tests {
     }
 
     fn at_rest(size: f32) -> Live {
-        Live { pos: Vec3::ZERO, size, alpha: 1.0, color: Vec3::ONE, velocity: Vec3::ZERO, rotation: 0.0, trail: Vec::new() }
+        Live { pos: Vec3::ZERO, size, alpha: 1.0, color: Vec3::ONE, velocity: Vec3::ZERO, rotation: Vec3::ZERO, trail: Vec::new() }
     }
 
     fn near(a: Vec2, b: Vec2) -> bool {
@@ -2330,6 +2365,44 @@ mod tests {
     }
 
     #[test]
+    fn a_tilted_sprite_lies_flat_whichever_way_it_is_rolled() {
+        for roll in [0.0, 0.7, 2.0] {
+            let (right, up) = faced(Vec3::new(TAU / 6.0, 0.0, roll));
+            let (highest, widest) = (right.y.hypot(up.y), right.x.hypot(up.x));
+            assert!((highest - 0.5).abs() < 1e-5 && (widest - 1.0).abs() < 1e-5, "{roll}: {right} {up}");
+        }
+    }
+
+    #[test]
+    fn an_emitter_launches_its_particles_to_the_side_it_keeps_to() {
+        let p = preset(
+            r#"{"emitter":[{"name":"sphererandom","directions":"0.2 1 0","sign":"0 1 0","speedmin":40,"speedmax":120}]}"#,
+        );
+        let rolls: Vec<Rolled> = (0..64).map(|n| roll(&p, &p.emitter[0], seed(7, n))).collect();
+        assert!(rolls.iter().all(|r| r.velocity.y >= 0.0 && (39.9..120.1).contains(&r.velocity.length())));
+        assert!(rolls.iter().any(|r| r.velocity.x > 40.0) && rolls.iter().any(|r| r.velocity.x < -40.0));
+    }
+
+    #[test]
+    fn a_world_space_sprite_keeps_its_shape_in_a_squashed_layer() {
+        let shape = |flags: u32| {
+            let json = format!(
+                r#"{{"flags":{flags},"emitter":[{{"name":"boxrandom","distancemax":"0 100 0"}}],
+                "initializer":[{{"name":"sizerandom","min":8,"max":8}}],"renderer":[{{"name":"sprite"}}],"maxcount":4}}"#
+            );
+            let p = sheeted(&json, 1, 0.0);
+            let squashed = Turn::new(model::Vec3::default(), model::Vec3 { x: 1.0, y: 0.1, z: 1.0 });
+            let presets = HashMap::from([("root".to_string(), p)]);
+            let place = Placement { turn: squashed, ..test_placement() };
+            let list = build_draw_list(&presets, &sprite_table(&presets), "root", &place, 0.5, None).unwrap();
+            assert!(!list.items.is_empty() && list.items.iter().all(|item| item.shape.center.y.abs() <= 10.1), "the box is squashed either way");
+            list.items[0].shape
+        };
+        assert!((shape(1).down.length() / shape(1).right.length() - 1.0).abs() < 1e-4);
+        assert!((shape(0).down.length() / shape(0).right.length() - 0.1).abs() < 1e-4);
+    }
+
+    #[test]
     fn a_perspective_system_grows_and_spreads_what_is_near() {
         // Halfway to a camera 1000 units off, over a 16 × 16 canvas whose corner is the system's origin.
         let near_one = Live { pos: Vec3::new(16.0, 0.0, 500.0), ..at_rest(4.0 * SIZE_DIVISOR) };
@@ -2376,7 +2449,7 @@ mod tests {
     fn an_emitters_sign_keeps_to_one_side() {
         let p = preset(r#"{"emitter":[{"name":"sphererandom","distancemax":100,"directions":"1 1 1","sign":"0 0 1"}]}"#);
         let mut rng = seed(1, 7);
-        let at: Vec<Vec3> = (0..64).map(|_| emitter_sample(&p.emitter[0], &mut rng)).collect();
+        let at: Vec<Vec3> = (0..64).map(|_| emitter_sample(&p.emitter[0], &mut rng).0).collect();
         assert!(at.iter().all(|at| at.z >= 0.0) && at.iter().any(|at| at.x < 0.0));
     }
 
@@ -2388,7 +2461,7 @@ mod tests {
         let mut widest: f32 = 0.0;
         let mut tallest: f32 = 0.0;
         for _ in 0..256 {
-            let at = emitter_sample(&p.emitter[0], &mut rng);
+            let at = emitter_sample(&p.emitter[0], &mut rng).0;
             widest = widest.max(at.x.abs());
             tallest = tallest.max(at.y.abs());
         }
@@ -2572,6 +2645,7 @@ mod tests {
             tint: Vec3::ONE,
             alpha: 1.0,
             overrides: InstanceOverride::default(),
+            seed: 0,
             max_sim_steps: MAX_STEPS,
         }
     }
