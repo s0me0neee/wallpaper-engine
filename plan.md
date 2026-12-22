@@ -1143,7 +1143,7 @@ sampling one cell would make the real-texture path draw a single puff, which is
 structurally our stand-in — so it would give back most of the +1.13 dB unless
 the size question below is settled first.
 
-**Settled: `size` needed a divisor, and it is 3.22** (`SIZE_DIVISOR`).
+**Settled: `size` needed a divisor, and it is 3.22** (`SIZE_DIVISOR`). *Superseded: it is 2, see §4.38.*
 
 The wrong answer first, because it is instructive. "An object's `scale` should
 stretch the system's space but not its sprites" improves *every* corpus capture
@@ -1454,7 +1454,7 @@ the latter.
   `rg alignment src` finds the word only in `text.rs` and an unrelated comment
   in `still.rs`, so the image path never reads it. Every object in all seven
   scenes is `"center"`, which is the branch that does nothing, so this is a gap
-  in coverage and not a defect anywhere we can measure.
+  in coverage and not a defect anywhere we can measure. *Implemented since: the wider library uses it (§4.38).*
 - **Padded textures.** `uploadGeometryBuffers` corrects the UVs whenever
   `textureWidth != realWidth` — a `.tex` may store a power-of-two padded image.
   Ours never sees the padding: every ex3 layer is an *embedded* png or jpg whose
@@ -1621,8 +1621,8 @@ The origin is off-canvas *on purpose*: the flock is supposed to be dragged
 across the frame, and attracting to the origin instead holds it where it
 spawned — which is why `SIMULATE_LAYERS=3` on ex3 and `SIMULATE_LAYERS=8` on ex4
 both dump a frame with exactly one distinct pixel value. Two other empty
-particle layers checked at the same time are *correct*: ex3's `Snow storm` has
-`starttime: 15` and ex4's `Plane` is one particle that has not flown in yet at
+particle layers checked at the same time were thought *correct*: ex3's `Snow storm` has
+`starttime: 15` (wrongly: §4.39 shows it is a head start, not a delay) and ex4's `Plane` is one particle that has not flown in yet at
 `t=10.026`.
 
 So the order is: control points first, birds second, sheet animation third —
@@ -2435,6 +2435,108 @@ quarter turn with one axis scaled 1.545, and 2160 × 1.545 is its 3324-wide canv
 - 3516294127: shafts a little stronger and more iridescent than WE's (−0.5 dB against no shafts at all).
 - Attachments are placed at the bone's rest pose; they do not yet follow the bone through its clip.
 
+### 4.38 Scripted animation, compositions, puppets and rain (2026-12-21)
+
+The round §15 planned, worked on the Windows box against its eight native captures (`papers/_we_captures/windows_1080p`)
+and a dump of all 110 library scenes, each build against the one before. Script failures went from 42 of 1877 to 14,
+dropped effect chains from about 55 to 3 (two `audio_responsive_oscilloscope`, over the varying limit, and one
+`effects/motionblur`, which needs render-target commands).
+
+| finding | evidence |
+|---|---|
+| **A composition layer owns its children.** They are drawn into it, over a copy of the frame, or over nothing with `copybackground: false`, and its effects reach them | 3497488774's layer 3324 samples composition 1828, which has only children; 3438699689's HUD is hidden by fading the composition holding it |
+| **A puppet's effects run on its flat texture, and the mesh draws the result.** Ours ran them on the warped raster, whose 30 % margin a side laid every mask 1.6× too large | 3448877775's character 25.2 → 31.3 dB; warping first with no margin gives 25.5. 2939378650's ghost outlines went |
+| **A skinned mesh's colour is premultiplied**, having been blended onto transparent black. Composited as straight alpha it was darkened twice | dark outlines round every puppet; the same character 31.3 → 32.3 dB |
+| **`REFRACT` particles show the frame behind them** through their colour, bent by the normal map in slot 1 (x in alpha, y in green, mask in red) by `refract_amount`. A plain multiply left white sprites invisible | §15.4's four rain systems are exactly the scene's `REFRACT` ones; 3689822347 26.37 → 26.97 |
+| **`SIZE_DIVISOR` is 2, not 3.22** (§4.20): a quad is half its `size` across | below |
+| **An object's `rate` override stops at its root system**; children keep theirs | 3749558337's drops: 3.2 % of the picture changed against WE's 3.1 %, 1.7 % when inherited |
+| `g_Alpha`, `g_Color4`, `g_Frametime` are engine uniforms with no annotation | `texture_override` multiplies by `g_Alpha`: 3497488774 lost its fence, ground and dress |
+| `overbright` scales a particle's colour | `genericparticle.frag`; the rope rain sets 0.25 |
+| **`alignment` places image layers too**: the named edge or corner sits at `origin`, and scale and roll are about it. §4.24 and §4.26 took it for a no-op, which was true only of those scenes | about 60 layers in 17 scenes; 3483152492's whole picture is one `topleft` layer |
+| Text hangs from its origin by its alignment, unpadded, and wraps at `maxwidth` when `limitwidth` is set | 3749558337's day starts at x 1120.7 (its origin says 1120) and its clock ends at 1395.7 (1395) |
+| MDLA track word 1 means the clip does not key that bone; a block after the tracks can hold per-bone opacity | 13098 of 13100 such tracks never move |
+| A `TEXS` frame's first word is its image index | 3448877775: 151 cells over 7 images |
+| Published `scriptProperties` must exist while the module loads, colours as `Vec3` | scripts read them at top level |
+| NVIDIA's compiler refuses implicit int → float in builtins | most of the dropped chains |
+
+**The size divisor.** 3689822347's bokeh is authored 512–1025 over a disc filling 62 % of its sprite. At 1080p that is
+80–160 px for a divisor of 2 and at most 99 px for 3.22; WE's discs run from about 90 to 140, the clearest being about
+128. 3749558337's rain agrees (at 2.5 it changes 2.1 % of the picture), linux-wallpaperengine divides by 2 (§4.24), and
+3307673833's magic circle, hidden behind the head at 3.22, rings it at 2 as in its preview. The 3.22 rested on no
+showcase overflowing its own frame, which a fog bank may. PSNR cannot see any of this: drops land at random in both
+renderers, so a scene with the right rain can score lower than one with none (3749558337 25.62 → 25.34).
+
+**Still open**
+
+- 3749558337's rope rain draws as faint dots where WE has long diagonal streaks: `Shape::Trail` pins the sprite to the
+  head, where WE stretches it along the trail. It also lacks the mirrored line of text WE shows.
+- 3483456356's halo is tilted in WE (`angles.x`/`y`), flat in ours; its petals are sparser than WE's.
+- 3492627662 has a grey panel over the hair at the right, and 2886448075's emblem is shattered; both predate this round.
+- 3497488774 opens on its first-run notice, which only a click dismisses and `localStorage` remembers. The host has
+  neither, and `desktop` is click-through, so it needs a decision.
+- Additive clips are taken as movement since their own frame 0; 3490034653 and 3450697231 use them and have no capture.
+- `export`'s particles are still drawn without refraction, and its puppet path was only compiled and unit-tested here,
+  since Windows has no headless context.
+
+### 4.39 Native captures at several timestamps (2026-12-21)
+
+Windows captures of a dozen scenes, scored at t = 2/8/15/24. The 30 s clips were made with the cursor at 524,296 of a
+1920-wide output, so parallax scenes need `SIMULATE_CURSOR=x,y` (fractions of the canvas); the 12 s clips had it centred.
+
+**Text.** Advances drop their fraction of a layer unit, at em = pointsize × 300/72. The layer's texture is the measured
+text plus `padding` on each side. Centred text puts its baseline half the ascent below the origin (every one of eight
+captures gained, 0.2 to 2.6 dB). Glyphs a font lacks come from a system face. The raster is straight alpha: weighting
+its colour by coverage darkened 0.8 text twice.
+
+**Parallax.** `parallaxDepth` left out is 1; the editor writes zeros out (3689822347's bars sat 120 px off). Scripts
+rewrite it (3497488774), as they do `thisScene.bloom*` and other layers' `.text`.
+
+**Vertex effects.** Shaders that move the quad (`transform`, `skew`, `perspective`, `foliagesway`) want it in the
+layer's own units about its centre, y up, with room to draw past the layer. A `"shape": "quad"` is a square as tall as
+the canvas, and its points may lie outside it.
+
+**Compositing.** Alpha keeps the larger of the two, which shows inside an isolated group (3497488774's notice).
+
+`g_ParallaxPosition` is `0.5 + cameraparallaxmouseinfluence × (cursor − 0.5)` (3438699689: 32.4 dB, against 26.3 for
+the centre and 20.4 for the bare cursor).
+
+**Parents.** A chain combines as matrices, not as a sum of rolls and a product of scales: a child turned inside an
+unevenly scaled parent scales along its own axes (3438699689's bracket arms were 13 times too long; 5 more scenes).
+
+**A layer's own shader.** A material naming anything but `genericimage*` or `solid*` is the layer's first pass
+(2886448075's `flag`, `tint` in four others). A `.tex` without the `ClampUVs` flag repeats: the flag's folds slid off
+their clamped map, and wrapping took it from 16.4 to 34.9 dB. An effect's own targets start empty, and
+`g_PointerPositionLast` equals the pointer, or `cursorripple` sees a stroke from the corner every frame. Its `fit` size
+and frame-to-frame history are not implemented: ripples need a moving cursor, which we do not have.
+
+**Particle time.** Three misreadings hid most of the library's embers, snow, dust and light shafts:
+
+- `starttime` is how long a system has *already* run, not a delay (519 systems set it, 90 of them to 15 s).
+- `alphafade`'s times are fractions of a life: in until the first, out *from* the second. None of 457 exceeds 1.
+- `turbulentvelocityrandom` launches in a cone about up (`scale` 1 = ±90°), turned by `offset` radians, at
+  `speedmin`–`speedmax`; `turbulence` pushes along a flow field scrolled by `timescale`. Launch speeds of 100–250 when
+  unnamed fit 3778592720's embers in height and count, which closes §15.3. The rest of the unnamed values (fades 0.5,
+  flow 500–1000 at scale 0.01, timescale 20) are assumed.
+
+An emitter naming no `rate` runs at 10 or more a second (3438699689's dust). A full system fills at once and each slot
+waits for its own particle to die. `lifetime` overrides scale lives. `audioprocessingmode` ≠ 0 means nothing happens in
+silence (3450697231's red stars). A child system has its own `origin`, `scale`, `angles` and `probability`, and
+`eventspawn`/`eventdeath` start it where a particle is born or dies; drawn at full size on top of its twin,
+3307673833's 0.55 swirl doubled the circle's haze. PSNR cannot judge particles, which are random: compare the light
+they add (our frame without them subtracted from both).
+
+**Particles.** A quad is `size` wide and `size` × texture ratio high. `spritetrail` is one quad stretched along the
+velocity by speed × `length`, clamped (the 0.05/10/0 defaults are assumed); `ropetrail` is a ribbon through the path.
+`colorn` tints both the birth colour and a colour ramp.
+
+**Puppets.** The mesh is drawn without a clip too, additive clips are measured from the bind pose, and `MDLE` is
+editor-only. **Other.** `null` members of package JSON mean absent; `smoothstep(A, A - w, x)` with w = 0 needs a floor.
+
+Open: 3497488774's remaining text error; 3307673833's thin blue arcs outside its circle, which WE draws and we do not;
+3490034653's last rows; 3450697231's card count and sword glow; 3438699689's smoke is thinner than WE's;
+3293156956's blue blobs are far brighter than its preview's (no capture). An `eventfollow` child moves with its parent
+where a world-space one (`flags` bit 0) should leave its trail behind, and it vanishes with its parent. Roboto Mono and 3483456356's date do not fit the centring rule (weak matches).
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
@@ -3220,7 +3322,7 @@ build before it — §4.37's sweep is the baseline (132 frame pairs, 66 scenes).
 Run them one at a time: each one adds Hyprland window rules and ends with `hyprctl reload`, so two at once
 can strip the other's hiding rule and put a `simulate` window on the user's screen.
 
-### 15.2 Script-controlled animation
+### 15.2 Script-controlled animation — done (§4.38)
 
 **What scripts reach for.** 19 library scenes call the animation API; 76 values in 18 scenes carry *both* a
 script and a keyframe track. Three different things sit behind it:
@@ -3269,7 +3371,7 @@ fall out of it. Its tracks are `mode: single`, `startpaused: true` — they hold
 runs; every scene among the 19 that use the API is no worse in the sweep; and a scene whose tracks are
 `startpaused` with no script still holds still.
 
-### 15.3 ATRI's missing particles (3778592720)
+### 15.3 ATRI's missing particles (3778592720) — done: the launch, the fades and `starttime` (§4.39)
 
 Reported: at least one particle effect missing. The capture agrees in the one place it disagrees with us at
 all: §4.37's motion map has tiles that move in WE and not in ours along the bottom edge, bottom-left and
@@ -3284,7 +3386,9 @@ seconds; count live particles (add a `SIMULATE_TRACE` line per system: alive, sp
 emitter's placement below the canvas (sign of y, the negative x scale), and whether particles are culled as
 they start off-canvas; then `turbulentvelocityrandom`'s direction and magnitude.
 
-### 15.4 Rain that draws nothing (3749558337)
+### 15.4 Rain that draws nothing (3749558337) — done but for the rope streaks (§4.38)
+
+The shared thing was the `REFRACT` combo, not the emitters or `flags`.
 
 Four rain systems render nothing on their own (`SIMULATE_LAYERS` per layer gave the clear colour), while the
 same scene's splashes and fog do: `Rain downpour` (`sprite`, `sphererandom` at 25000, `oscillateposition`,
@@ -3294,7 +3398,7 @@ simulated"), `Rope Based Rain` (`ropetrail`). Two plain sprite systems failing p
 the material's texture, the emitter's placement, or `flags` — rather than the trail renderers. Same tracing
 as §15.3; then compare against a scene whose rain works.
 
-### 15.5 The overlay WE hides (3438699689)
+### 15.5 The overlay WE hides (3438699689) — done, the hypothesis held (§4.38)
 
 Its HUD (play/pause/stop, frame lines, a compass) draws in ours and not in WE. The play/pause group hangs
 under `可调整组合层` (650, `composelayer.json`) whose `opacity` pass is scripted to 0 while `shared.g == 0`.
@@ -3308,8 +3412,8 @@ Separately, the compass (`XX`/`YY`, alpha `shared.g == 0 ? 0 : 1`) shows in ours
 
 - **3340796436**: the girl assembles but sits right of and larger than WE's; check `cropoffset`
   (−750.5, 7.5 on that model, which nothing reads) and the layer's parallax depth (0.6).
-- **3492627662**: the long hair strands at the left are missing (the `右马尾`/`左马尾` subtree, with a
-  workshop `auto_sway` effect), and a speckled block of glyphs sits above the fan.
+- **3492627662**: ~~the long hair strands at the left are missing~~ (done: a shader with a `main` per `#if` arm
+  only got its writable inputs in the first); a speckled block of glyphs sits above the fan.
 - **3498185307**: our bokeh blurs harder than WE's (its moon blurs, WE's does not), and the date text is
   smaller.
 - **3516294127**: light shafts a little stronger and more iridescent than WE's (−0.5 dB): check which row of

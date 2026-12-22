@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ```bash
 cargo build --release          # always: one scene_example2 frame is 1.5s release vs 19.6s debug
-cargo test                     # ~230 tests, all unit tests inside src/
+cargo test                     # ~270 tests, all unit tests inside src/
 cargo test <substring>         # single test, e.g. cargo test blend_mode_comes_from_the_first_pass
 cargo clippy --all-targets     # must be clean: clippy::pedantic is deny, as are unwrap_used/panic/todo/exit
 ```
@@ -281,7 +281,10 @@ evidence.
 - **`angles.z` turns counter-clockwise on screen** (scene space is y-up), and a parent's roll turns its
   children's offsets as well as their quads. Both were wrong until a −15° text group in 3470764447 leaned
   the other way from WE's (plan.md §4.34).
-- **Text is sized from `pointsize`**, em = 4.17 × pt in layer units, and is neither fitted to nor clipped by
+- **`parallaxDepth` left out is 1, not 0**; WE writes zeros out. Centred text sits with its baseline half the ascent
+  below its origin, advances are whole layer units, and its texture includes `padding` (plan.md §4.39).
+- **An effect that moves the quad's corners works in layer units about the centre, y up**, not clip space (§4.39).
+- **Text is sized from `pointsize`**, em = 300/72 × pt in layer units, and is neither fitted to nor clipped by
   its box (plan.md §4.34).
 - **A user-bound value comes from `project.json`** (`general.properties`), coerced to the shape of the
   published value; a hidden parent hides its children; a particle's object scale stretches its
@@ -293,10 +296,25 @@ evidence.
   X/Y too, which a flat mesh shows as an axis flip — 3490034653's halo is bound turned half way about X.
 - **`attachment` names an `MDAT0001` point, not a bone** — bones are unnamed throughout the library. The
   point is a bone plus an offset; a child hangs from it (3492627662's hair and hand).
-- **A `"shape": "quad"` object is a canvas-sized transparent layer**, composited additively: WE's light
+- **A `"shape": "quad"` object is a transparent square as tall as the canvas**, composited additively: WE's light
   shafts, whose `DIRECTDRAW` pass draws the rays itself.
 - **A sampler's annotation default can be a real file** in WE's assets (`gradient/gradient_iridescent`);
   as a black stand-in it coloured `lightshafts`' rays black.
+- **A composition layer owns its children**: they are drawn into it, over a copy of the frame (over nothing with
+  `copybackground: false`), and its effects reach them (3438699689 hides its HUD that way).
+- **A puppet's effects run on its flat texture**, and the mesh then draws the result: masks are painted over the layer's
+  rectangle, not the deformed raster with its margin. What the mesh draws is premultiplied (plan.md §4.38).
+- **`alignment` places image layers as well as text**: the named edge or corner sits at `origin`, and scale and roll
+  are about that point.
+- **A `REFRACT` particle shows the frame behind it**, bent by the normal map in slot 1; a white sprite is otherwise
+  invisible. Particle quads are half their `size` across, and an object's `rate` override does not reach child systems.
+- **A particle system's `starttime` is a head start, not a delay**, and `alphafade`'s times are fractions of a life:
+  in until `fadeintime`, out *from* `fadeouttime` (plan.md §4.39).
+- **A child particle system has its own `origin`/`scale`/`angles`/`probability`**, and `eventspawn`/`eventdeath` start
+  it where a parent's particle is born or dies. An element with `audioprocessingmode` does nothing in silence.
+- **A `.tex` without the `ClampUVs` flag (2) repeats**, and a layer whose material names a shader of its own (`flag`,
+  `tint`) runs it before its effects.
+- **Parent transforms combine as matrices**: a child turned inside an unevenly scaled parent scales along its own axes.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.
 
