@@ -50,6 +50,7 @@ import subprocess
 import sys
 import time
 import winreg
+from concurrent.futures import ThreadPoolExecutor
 from ctypes import wintypes
 from pathlib import Path
 
@@ -336,9 +337,21 @@ def capture(wallpaper, args):
     alive = bool(user32.IsWindow(hwnd)) and bool(we_running())
     raw_end = raw.stat().st_mtime if raw.exists() else None  # the wall clock at the raw recording's last frame
 
+    ff_log.close()
     if not raw.exists():
         print(f"{ident}: nothing recorded (see {ident}.ffmpeg.log)", flush=True)
         return
+    notes = [f"window came up {got[0]}x{got[1]}" if got != size else "",
+             "WE died while recording" if not alive else "",
+             f"cursor moved {moves}x while parked" if moves else ""]
+    args.trims.append(args.trimmer.submit(trim, ident, raw, raw_end, size, notes, args))
+
+
+def trim(ident, raw, raw_end, size, notes, args):
+    """Cut the raw recording to the wallpaper's first frame and encode it, while the next wallpaper loads and records.
+
+    On four threads, so that the capture it runs beside keeps its frame rate.
+    """
     stats = frame_stats(args.ffmpeg, raw, args.lead + args.load + 1)
     cut, blacks = first_frame(stats, args.lead) if stats else (None, [])
     if cut is None:
@@ -354,10 +367,9 @@ def capture(wallpaper, args):
     subprocess.run(
         [args.ffmpeg, "-y", "-hide_banner", "-v", "error", "-ss", f"{max(start - 0.001, 0):.4f}", "-i", str(raw),
          "-t", str(cut - start + args.seconds), "-c:v", "libx264rgb", "-crf", str(args.crf), "-preset", "veryfast",
-         str(clip)],
-        stdout=ff_log, stderr=ff_log,
+         "-threads", "4", str(clip)],
+        check=True,
     )
-    ff_log.close()
     # we_compare.py pins the scripts' clock (`SIMULATE_CLOCK`) as mtime - last frame + first frame, taking the
     # mtime as the wall clock at the clip's last frame: true of a clip written as it records, not of a trimmed one.
     ffprobe = str(Path(args.ffmpeg).with_name("ffprobe" + Path(args.ffmpeg).suffix))
@@ -366,11 +378,9 @@ def capture(wallpaper, args):
     os.utime(clip, (last_wall, last_wall))
     if not args.keep_raw:
         raw.unlink()
-    notes = [f"window came up {got[0]}x{got[1]}" if got != size else "",
-             "WE died while recording" if not alive else "",
+    notes = [*notes,
              "no black between lead-in and wallpaper: first frame is the largest change" if black_from is None else "",
-             f"only {cut - start:.2f} s before the first frame" if cut - start < args.pre - 0.05 else "",
-             f"cursor moved {moves}x while parked" if moves else ""]
+             f"only {cut - start:.2f} s before the first frame" if cut - start < args.pre - 0.05 else ""]
     note = "; ".join(n for n in notes if n)
     print(f"{ident}: {size[0]}x{size[1]}, WE's first frame {cut - args.lead:.2f} s after the switch -> {clip}"
           + (f"  ({note})" if note else ""), flush=True)
@@ -419,11 +429,15 @@ def main():
 
     config = args.we / "config.json"
     original = config.read_bytes()
+    args.trims = []
     try:
         if not set_playback_run(config, not args.audio):
             print("config.json: no paused playback rule to lift", flush=True)
-        for wallpaper in args.wallpapers:
-            capture(wallpaper, args)
+        with ThreadPoolExecutor(1) as args.trimmer:
+            for wallpaper in args.wallpapers:
+                capture(wallpaper, args)
+        for trimmed in args.trims:
+            trimmed.result()  # raises what went wrong in it, once every clip is written
     finally:
         stop_we()
         config.write_bytes(original)
