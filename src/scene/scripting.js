@@ -337,19 +337,28 @@
 
     const layers = [];
     const byId = new Map();
-    // An image layer's video texture. Ours plays regardless, so play and pause are no-ops, but a script that
-    // switches between video layers must get one: 3326873240's day/night script calls
-    // `getVideoTexture().pause()` on every layer it hides, and with null it threw before showing any.
-    const videoTexture = () => ({
-        play() {}, pause() {}, stop() {}, isPlaying: () => true,
-        getCurrentTime: () => 0, setCurrentTime() {}, duration: 0, rate: 1,
-    });
+    // An image layer's video texture, whether or not it holds a video: 3326873240's day/night script calls
+    // `getVideoTexture().pause()` on every layer it hides, and with null it threw before showing any. Where it has got
+    // to is what plays: 3448877775's curtain flutters at a `rate` of 2.
+    class VideoTexture {
+        #playing = true;
+        #seconds;
+        constructor() { this.#seconds = runtime; this.rate = 1; this.duration = 0; }
+        play() { this.#playing = true; }
+        pause() { this.#playing = false; }
+        stop() { this.#playing = false; this.#seconds = 0; }
+        isPlaying() { return this.#playing; }
+        getCurrentTime() { return this.#seconds; }
+        setCurrentTime(seconds) { this.#seconds = Math.max(0, Number(seconds) || 0); }
+        _advance(dt) { if (this.#playing) this.#seconds += dt * (Number(this.rate) || 0); }
+    }
     class Layer {
         constructor({ imageLayer, particles, effects, clips, animationLayers, tracks, sheet, ...state }) {
             const hidden = (name, value) => Object.defineProperty(this, name, { value, enumerable: false, writable: true });
             hidden('imageLayer', imageLayer);
             hidden('_particles', particles);
             hidden('_stopped', false);
+            hidden('_video', null);
             hidden('_effects', effects.map((effect) => new Effect(this, effect)));
             hidden('_clips', clips);
             hidden('_animationLayers', animationLayers.flatMap((options) => {
@@ -405,7 +414,7 @@
         isPlaying() { return !!this._particles && !this._stopped; }
         getEffectCount() { return this._effects.length; }
         getParticleSystem() { return null; }
-        getVideoTexture() { return this.imageLayer ? videoTexture() : null; }
+        getVideoTexture() { return this.imageLayer ? (this._video ??= new VideoTexture()) : null; }
         emitParticles() {}
         getTransformMatrix() { return { m: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }; }
     }
@@ -527,6 +536,7 @@
     const advanceAnimations = (dt) => {
         for (const layer of layers) {
             const passed = [];
+            if (layer._video) layer._video._advance(dt);
             for (const playback of [...new Set(layer._tracks.map((t) => t.playback)), ...layer._animationLayers, ...(layer._sheet ? [layer._sheet] : [])]) {
                 passed.push(...playback._advance(dt).events);
             }
@@ -554,6 +564,15 @@
             try { as(script, () => script.module[name](pointerEvent())); } catch (error) { note(`${name}:`, error); }
         }
     };
+    // `RegExp.$1` to `$9`, the groups of whichever match came last: every browser engine keeps them and QuickJS does not.
+    // The `Date.prototype.format` that 2932157836's clocks bring along reads them.
+    const exec = RegExp.prototype.exec;
+    RegExp.prototype.exec = function (text) {
+        const found = exec.call(this, text);
+        if (found) for (let n = 1; n < 10; n += 1) RegExp['$' + n] = found[n] ?? '';
+        return found;
+    };
+
     globalThis.__we = {
         modules,
         // The real pointer, in fractions of the canvas from its top left.
@@ -678,6 +697,7 @@
                     clips: l._animationLayers.map((a) => a._pose()).filter((pose) => pose),
                     tracks: l._tracks.map((t) => t.playback.getFrame()),
                     sheet: l._sheet ? l._sheet.getFrame() : null,
+                    video: l._video ? l._video.getCurrentTime() : null,
                 })),
                 values: scripts.map((s) => (s.field ? null : s.holder[s.key] ?? null)),
                 failures: scripts.map((s) => s.failed),

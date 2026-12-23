@@ -49,6 +49,8 @@ pub struct LayerState {
     pub tracks: Vec<f32>,
     /// The frame its animated texture is on, if it has one.
     pub sheet: Option<usize>,
+    /// How many seconds its video has played, once a script has taken hold of it.
+    pub video: Option<f32>,
 }
 
 /// The scene's bloom as the scripts left it.
@@ -372,6 +374,15 @@ mod tests {
         assert_eq!(said(&[], true, true), "enter down up click down leave up ");
     }
 
+    /// 3448877775 plays its curtain at twice its speed, and 3326873240 pauses the videos it hides.
+    #[test]
+    fn a_script_sets_the_pace_of_a_video() {
+        let film = |script: &str| run(&format!(r#"{{"objects":[{{"id":1,"image":"a.json","visible":{{"value":true,"script":"{script}"}}}}]}}"#), &[0.5, 1.5]).layers[0].video;
+        assert_eq!(film("export function update() {}"), None);
+        assert_eq!(film("export function init() { thisLayer.getVideoTexture().rate = 2; }"), Some(3.0));
+        assert_eq!(film("export function update() { if (engine.runtime > 1) return; thisLayer.getVideoTexture().pause(); }"), Some(0.5));
+    }
+
     #[test]
     fn the_pointer_is_in_pixels_of_the_screen() {
         let seen = scene(r#"{"objects":[{"id":1,"origin":{"value":"0 0 0","script":"export function update(value) { value.x = input.cursorScreenPosition.x / engine.screenResolution.x; value.y = input.cursorScreenPosition.y; return value; }"}}]}"#);
@@ -487,6 +498,16 @@ mod tests {
         );
         assert!(!frame.layers[0].visible, "the timer fired at 0.5 s");
         assert_eq!(frame.layers[1].origin, [50.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn the_last_matchs_groups_are_kept() {
+        // 2932157836's clocks fill in their format this way, from a timer, where nothing told that they failed.
+        let frame = run(
+            r#"{"objects":[{"id":1,"image":"models/a.json","text":{"script":"export function update() { let f = 'HH:mm'; for (const k of ['H+', 'm+']) if (new RegExp('(' + k + ')').test(f)) f = f.replace(RegExp.$1, RegExp.$1.length + k); return f; }","value":"-"}}]}"#,
+            &[0.1],
+        );
+        assert_eq!(frame.layers[0].text.as_deref(), Some("2H+:2m+"));
     }
 
     #[test]

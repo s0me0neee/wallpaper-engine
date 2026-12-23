@@ -858,10 +858,12 @@ fn step_scripts(scripted: &mut Scripted, host: &scripting::ScriptHost, scene: &S
                     for ((index, path), value) in host.bindings.iter().zip(&frame.values) {
                         let layer = &frame.layers[*index];
                         eprintln!(
-                            "    script {} {path} at {next:.2}: value {value} visible {} alpha {:.3}",
+                            "    script {} {path} at {next:.2}: value {value} visible {} alpha {:.3} origin {:?} text {:?}",
                             model::label(&scene.objects[*index]),
                             layer.visible,
-                            layer.alpha
+                            layer.alpha,
+                            layer.origin,
+                            layer.text
                         );
                     }
                 }
@@ -2512,6 +2514,7 @@ fn refresh_one(
     time: f32,
 ) -> Result<Option<Refreshed>> {
     let (emitter, camera) = (layer.emitter.unwrap_or_default(), layer.camera);
+    let played = texts.get(layer.object_index).and_then(|state| state.video).unwrap_or(time);
     match &mut layer.kind {
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
@@ -2544,11 +2547,11 @@ fn refresh_one(
             Ok(Some(Refreshed::Image(image, rect)))
         }
         LiveKind::Video { video, gpu: Some(_), .. } => {
-            let frame = video::next_frame(video, time).with_context(|| format!("playing {}'s video", layer.name))?;
+            let frame = video::next_frame(video, played).with_context(|| format!("playing {}'s video", layer.name))?;
             Ok(frame.map(Refreshed::Frame))
         }
         LiveKind::Video { video, tint: (color, brightness, alpha), gpu: None } => {
-            let frame = video::frame_at(video, time).with_context(|| format!("playing {}'s video", layer.name))?;
+            let frame = video::frame_at(video, played).with_context(|| format!("playing {}'s video", layer.name))?;
             Ok(frame.map(|mut image| {
                 compose::apply_tint(&mut image, *color, *brightness, *alpha);
                 Refreshed::Image(image, layer.rect)
