@@ -24,7 +24,7 @@ use crate::scene::compose::{self, StaticItem};
 use crate::scene::mesh::Surface as Painted;
 use crate::scene::model::{self, Blend, Scene};
 use crate::scene::puppet::ClipPose;
-use crate::scene::{particle, scripting, text, video};
+use crate::scene::{light, particle, scripting, text, video};
 use crate::scene::render::{self, EffectChain};
 use crate::shader::shim;
 use anyhow::{Context, Result, anyhow};
@@ -664,8 +664,8 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
 }
 
 /// The scripted `constantshadervalues` of object `object_index` that `chain` compiled a pass for.
-fn uniform_scripts(chain: &EffectChain, bindings: &scripting::Bindings, object_index: usize) -> Vec<(usize, usize, String)> {
-    bindings
+fn uniform_scripts(chain: &EffectChain, bindings: &scripting::Bindings, object_index: usize, lit: Option<&light::Lit>) -> Vec<(usize, usize, String)> {
+    let own = bindings
         .iter()
         .enumerate()
         .filter(|(_, (index, _))| *index == object_index)
@@ -675,8 +675,13 @@ fn uniform_scripts(chain: &EffectChain, bindings: &scripting::Bindings, object_i
             let targets = chain.uniform_targets(effect.parse().ok()?, pass.parse().ok()?, key);
             Some(targets.into_iter().map(move |(compiled, uniform)| (binding, compiled, uniform)))
         })
-        .flatten()
-        .collect()
+        .flatten();
+    // A lit layer is lit by its chain's first pass, as brightly as the lamps' own scripts say.
+    let lamps = bindings.iter().enumerate().filter(|(_, (_, path))| path == "intensity").filter_map(|(binding, (index, _))| {
+        let number = lit?.lights.iter().position(|light| light == index)?;
+        Some((binding, 0, light::power(number)))
+    });
+    own.chain(lamps).collect()
 }
 
 /// A particle object's `instanceoverride` this frame, from its tracks and scripts over the published one.
@@ -1365,7 +1370,7 @@ impl App<'_> {
                 object_index,
                 uniform_scripts: chain.as_ref().zip(scripted.as_ref().and_then(|s| s.host.as_ref())).map_or_else(
                     Vec::new,
-                    |(chain, host)| uniform_scripts(chain, &host.bindings, object_index),
+                    |(chain, host)| uniform_scripts(chain, &host.bindings, object_index, object.lit.as_deref()),
                 ),
                 uniform_tracks: chain.as_ref().map_or_else(Vec::new, |chain| uniform_tracks(chain, object)),
                 id: object.id,

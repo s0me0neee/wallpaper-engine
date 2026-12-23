@@ -4,6 +4,7 @@
 //! the filesystem beyond opening that archive.
 
 pub mod compose;
+pub mod light;
 pub mod mesh;
 pub mod model;
 pub mod particle;
@@ -27,5 +28,6 @@ pub fn load(archive: &mut crate::pkg::Archive, properties: &serde_json::Map<Stri
     let mut scene = model::parse_scene(&bytes, properties).context("parsing scene.json")?;
     compose::resolve_moving_parts(archive, &mut scene);
     compose::resolve_meshes(archive, &mut scene, properties);
+    light::resolve(archive, &mut scene);
     Ok(scene)
 }

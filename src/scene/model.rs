@@ -705,6 +705,20 @@ pub struct Object {
     /// The layer's texture when that is an animated one, filled in by `scene::load` too.
     #[serde(skip)]
     pub sheet: Option<Arc<crate::tex::Sheet>>,
+    /// What shines on the layer, for one whose material asks for light; `scene::load` fills it in as well.
+    #[serde(skip)]
+    pub lit: Option<Arc<crate::scene::light::Lit>>,
+    /// For a light: its kind (`lspot`, `lpoint`), how strong it is, and the half angles of its cone in degrees.
+    #[serde(default)]
+    pub light: Option<String>,
+    #[serde(default = "one")]
+    pub intensity: f32,
+    #[serde(default)]
+    pub radius: f32,
+    #[serde(default)]
+    pub innercone: f32,
+    #[serde(default)]
+    pub outercone: f32,
 }
 
 /// One scripted value (`hoist_property_scripts`): where it sits in the object, its source, the

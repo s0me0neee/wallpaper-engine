@@ -569,13 +569,15 @@ impl ChainBase<'_> {
 /// another, multiplies its output by `g_Alpha`, so with it at zero 3497488774 lost its fence, ground and dress.
 fn engine_floats(object: &Object) -> Vec<(String, Vec<f32>)> {
     let [r, g, b] = [object.color.x, object.color.y, object.color.z].map(|channel| channel * object.brightness);
-    vec![
+    let mut floats = vec![
         ("g_Alpha".to_string(), vec![object.alpha]),
         ("g_Color4".to_string(), vec![r, g, b, object.alpha]),
         ("g_Frametime".to_string(), vec![1.0 / 60.0]),
         // 1 at full texture quality; `skew` scales by it, and did nothing without.
         ("g_TextureReductionScale".to_string(), vec![1.0]),
-    ]
+    ];
+    floats.extend(object.lit.iter().flat_map(|lit| lit.uniforms.iter().cloned()));
+    floats
 }
 
 /// Compile every visible effect's every pass over `base`, in order, without
@@ -642,7 +644,7 @@ pub fn prepare_effect_chain(
                 .with_context(|| format!("parsing {material_path}"))?;
 
             for material_pass in &material.passes {
-                let stem = format!("shaders/{}", material_pass.shader);
+                let stem = shader_stem(&material_pass.shader, base.object);
                 let vertex_source = shader_source(archive, &format!("{stem}.vert"))?;
                 let fragment_source = shader_source(archive, &format!("{stem}.frag"))?;
 
@@ -716,7 +718,22 @@ pub fn prepare_effect_chain(
     Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
 }
 
+/// Where a pass's two stages are, without their extensions. The one that lights a picture is ours (`scene::light`).
+fn shader_stem(shader: &str, object: &Object) -> String {
+    if object.lit.is_some() && shader.starts_with("genericimage") {
+        return LIT.to_string();
+    }
+    format!("shaders/{shader}")
+}
+
+const LIT: &str = "lit";
+
 fn shader_source(archive: &mut Archive, path: &str) -> Result<String> {
+    match path.strip_prefix(LIT) {
+        Some(".vert") => return Ok(include_str!("../shader/glsl/lit.vert.glsl").to_string()),
+        Some(".frag") => return Ok(include_str!("../shader/glsl/lit.frag.glsl").to_string()),
+        _ => {}
+    }
     String::from_utf8(archive.read(path)?).with_context(|| format!("{path} is not valid UTF-8"))
 }
 
@@ -749,7 +766,7 @@ pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(Ef
         return None;
     }
     let material: Material = crate::json::from_slice(&archive.read(&model.material).ok()?).ok()?;
-    let pass = material.passes.into_iter().next().filter(|pass| has_own_shader(&pass.shader))?;
+    let pass = material.passes.into_iter().next().filter(|pass| object.lit.is_some() || has_own_shader(&pass.shader))?;
     let mut textures = pass.textures;
     // Slot 0 is the image, which the chain feeds in.
     if let Some(image) = textures.first_mut() {
