@@ -352,9 +352,9 @@ parsed; only the last is a missing feature rather than a missing field.
   parse, and with it every particle system in both scenes.
 - **Effect passes that are commands.** `motionblur`'s middle pass is
   `{"command":"copy"}` between two persistent `_rt_FullCompoBuffer` targets, and
-  carries no `material`. The buffers it ping-pongs are *frame history*, which
-  no chain here keeps, so that effect is skipped with a note instead of being
-  run half-wired — the rest of the layer's chain still runs.
+  carries no `material`. The buffers it ping-pongs are *frame history*, kept
+  since §4.43. An effect with any other command (`swap`) is still skipped with a
+  note instead of being run half-wired — the rest of the layer's chain runs.
 
 The feature gap underneath: **composition and post-processing layers**. WE's
 "Composition Layer" and "Post-Processing Layer" are image layers whose model is
@@ -2590,7 +2590,7 @@ level when that is above 1. Undivided, 23 % of 2927802976's frame is white again
 Previews are weak references, and 2967697841 stays far darker than its own either way. A WE capture should settle it.
 
 **Rain past the camera.** 3749558337's `Rope Based Rain` flashed white: its depth is scaled by 25, so ribbons pass close
-to the camera and cover the screen. WE fades a particle near the camera over a range its shaders do not name; ours was a
+to the camera and cover the screen. (Superseded: there is no fade, §4.42.) WE fades a particle near the camera over a range its shaders do not name; ours was a
 guess of 100 units and is now 500, fitted to the captures of 3749558337 and 3448877775.
 
 **World space, launch speed and tilt.** A preset with `flags` bit 0 is simulated in the world: the object's scale and turn
@@ -2628,13 +2628,112 @@ A second round (3669681034, 3450697231, 2994243715, 2911866381):
 |---|---|
 | **A mirrored layer is turned after its effects**, not before | 3450697231's two rings of cards: `spin`'s centre is the picture's own, and so mapped both lie on one point behind the angel, where WE's cards circle; ours circled out to the sides |
 | **A box emitter naming no `distancemax` reaches 256 a side** | inferred: no preset writes 256 out, and 3497595750's shooting stars then cross its sky as in its preview. At the 1 we had, 2911866381's all fell down one line |
-| **An emitter's `sign` means a side only at 1 or -1** | 2994243715's rain writes `10 10 10`. Lit by more than 4, 10 and 15 levels, its preview has 3.1, 1.1 and 0.6 % of the picture, ours 3.1, 1.2 and 0.6 %, and kept to one side 7.7, 3.3 and 1.8 %. 3749558337's recording agrees by region |
+| ~~An emitter's `sign` means a side only at 1 or -1~~: any size does (§4.42) | 2994243715's rain writes `10 10 10`. Lit by more than 4, 10 and 15 levels, its preview has 3.1, 1.1 and 0.6 % of the picture, ours 3.1, 1.2 and 0.6 %, and kept to one side 7.7, 3.3 and 1.8 %. 3749558337's recording agrees by region |
 | A preset's `flags & 2` cuts between a sheet's frames instead of fading | not checked against a recording |
 | Refraction maps are mipmapped like the sprites they go with | WE's textures carry them; a slight change |
 
 3669681034's shafts were found as bright as WE's: `lightshafts`' arithmetic fits its preview best at a strength of exactly 1.
 They drift over many minutes, so two runs begun at different times differ. `oscillateposition`'s `mask` stays a plain
 multiplier: read as at most 1, too little of 3749558337's rain reaches the upper sky.
+
+### 4.42 Measuring WE with scenes of our own (2026-12-22)
+
+Comparing whole wallpapers says that something differs, not what. So these rules come from tiny scenes with known values
+(plain squares, one setting each), played in native WE, recorded losslessly and read back as numbers. They need a package
+and a `project.json` and nothing else; `we_capture_win.py <dir> --crf 0` records one in about fifteen seconds. A very dark one
+is reported as having no first frame, though its `.raw.mkv` is good.
+
+**Particles.** What a preset leaves out:
+
+| setting | WE's default |
+|---|---|
+| `sizerandom`, `alpharandom`, `colorrandom` | 5 to 50, .05 to 1, 0 to 255, each bound on its own; with no `sizerandom` a speck |
+| `velocityrandom` | -32 to 32 across and up |
+| `hsvcolorrandom` | 6 hue steps round the circle, saturation and value .5 to 1 |
+| emitter | `distancemax` 256; a sphere fills evenly, its hole round, a box's hole square |
+| `controlpointattract` | `threshold` 512, its force `scale (1 - distance / threshold)` |
+| `ropetrail` | 4 segments, 1 point between two (we had 16) |
+
+- A `sign` of any size names a side.
+- `oscillateposition` sways from the birth point, `A (sin(wt + p) - sin p)`. `turbulentvelocityrandom` launches at
+  `offset + scale * pi * noise((t + phase) * timescale)`, simplex noise in one dimension.
+- **`colorn` moves colours, it does not multiply them.** The preset's own colour is the mean of its last random colour at birth,
+  else its first `colorchange`'s start. The difference from that to `colorn` in hue, saturation and value is added to every colour
+  the preset names, ends held at 0 and 1; a grey (saturation up to about .01) takes the tint's hue. With no colour of its own the
+  particle is simply `colorn`. Scenes of a version before 5 also multiply by it. 72 recorded squares agree to .004.
+  3450697231's flames, yellow to red under a red tint, are red to magenta.
+- `size` is worn again by each `sizechange`; `brightness` in an `instanceoverride` does nothing.
+- **A trail keeps `segments` points, one every `length / segments` seconds**, so its far end stands still, then jumps.
+- **A perspective particle is drawn in full until 5 units from the camera**, then not at all. The fade we had was a guess.
+  Ribbons are cut there, and are true perspective quads: taken at their middle, 3749558337 fell from 27 to 17 dB.
+- **Sprites shrink through the smaller copies stored in the `.tex`**, trilinear; one stored at a single size is sampled as it is
+  and aliases. RG88 is grey and alpha, R8 white by alpha, and any other keeps its own colours, opaque ones too. 2994243715's
+  drops were 2 to 3 times too bright.
+
+**Text**, from boxes filled with `opaquebackground`:
+
+- WE shapes with HarfBuzz: `GPOS` kerning (26 of the library's 57 packaged fonts) and accents placed on their letters. We use
+  `rustybuzz`, which reads fonts with the parser `ab_glyph` already does.
+- A line is measured from the pen at its first glyph with ink to its last glyph's ink. 3497595750's weekday, between
+  full-width brackets, is therefore off centre: 26.4 dB became 35.0.
+- A space after a glyph from a fallback face is that face's.
+- Ascent is rounded up to a unit, line spacing to the nearest. Centred, a line's baseline is half the ascent below the origin;
+  at the bottom, the text ends one unit above it.
+- Text with effects is drawn at the layer's own size, run through them, and then shrunk.
+
+Library scenes that these changed were compared with their recordings. Those of 2026-12-21 had the pointer at about
+(.27, .28) of the window; without `SIMULATE_CURSOR` a scene with parallax scores up to 11 dB too low.
+
+Not measured: two `colorn`-tinted colour lists, `turbulence`'s noise, bare `oscillateposition`. Not done: a text's filled
+background, which one visible layer of the library has (3438699689); scripts that set a text's `font`.
+
+### 4.43 Every installed scene against its recording (2026-12-22)
+
+There are now 111 recordings of native WE (`papers/_we_captures/windows_1080p`), and 109 were put beside ours: WE, ours,
+the difference, and the difference of their movement (3497488774's could not be read, 3689822347 has no package here). The
+mean went from 33.8 to 34.6 dB, 20 scenes up by more than .3 and 6 down; the three largest drops are random particles falling elsewhere. What that turned up, with the PSNR before and after:
+
+| rule | evidence |
+|---|---|
+| A preset without a `renderer` draws plain sprites; an *empty* list draws nothing, though its children run | light shafts of 3028090166, 1842862286; 2582765611, 3219908811 |
+| `g_PointerPosition` is y **down** (`xray`, `cursorripple` turn it over); `g_ParallaxPosition` stays y up | 3640882040 17.1 to 25.7, 2939378650 22.4 to 29.0 |
+| `g_EffectTextureProjectionMatrixInverse` takes the canvas to the layer: the pointer is found on the layer's own rectangle, scaled, rolled or mirrored | 3640882040 25.7 to 28.3 |
+| A checkbox bound to a vector changes nothing | 3416928710's ring kept its place: 30.6 to 33.3 |
+| A script's `getVideoTexture()` sets the video's `rate`, pauses it and moves it | 3448877775's curtain at twice the speed: 30.7 to 33.2 |
+| An effect's `copy` command keeps a buffer for the next frame | `motionblur`, five visible layers; without it the whole effect was dropped |
+| An image whose material sets `LIGHTING` is lit by the scene's lights | 3047405322 17.8 to 35.0 |
+| Text keeps a `brightness` over 1 in an HDR scene | 3291326967 29.0 to 34.4 |
+| A particle's colour is capped at 1 *before* its alpha, unless the scene is HDR | 2988220000's fog, 29.9 to 34.5 |
+| Scenes without a `version` write `color` out of 255 where later ones write `colorn` | 1416262313 30 to 39, 1467733347 21 to 36 |
+| `RegExp.$1` to `$9` exist | 2932157836's clocks threw without them |
+
+3082696405 went from 27.7 to 31.2 over the whole pass.
+
+**Child systems and starts**, from scenes of our own as in §4.42:
+
+- A system's first particle comes one interval (1 / rate) after it starts; a burst comes at once.
+- A child's `maxcount` is how many copies of it run at once. An event with no copy free is lost, and a copy is busy until its last
+  particle is gone. `eventfollow` stops emitting when its parent's particle dies; a spawn or death child with a rate never stops.
+- Every system has a head start of its own `starttime`, not its parent's. What its parent bore during the parent's sets off nothing.
+- All of a preset's emitters count, each at its own `controlpoint`. A control point's `flags & 1` ties it to the pointer and
+  `& 2` puts it in the world.
+- `vortex` turns clockwise for a positive speed.
+- `mapsequencearoundcontrolpoint` places particle *i* clockwise from the top, 32 to a round unless told; `mapsequencebetweencontrolpoints`
+  places it at *i* / (count - 1) from point 0 to point 1. `remapvalue` scales its input by 2 unless told. The numbers are in the
+  tests of `particle.rs`.
+- A sprite with `flags & 1` stands upright.
+
+**Light.** `scene/light.rs` collects the lights, and the layer's chain starts with a pass of ours (`shader/glsl/lit.*.glsl`), a
+Cook-Torrance surface seen from straight ahead with the material's normal map. A lamp's strength is colour x intensity x
+radius squared / distance squared: in this generation of WE's shaders nothing ends at the radius. A spot shines along its own x axis, and
+`innercone` and `outercone` are half angles. Its `intensity` may be scripted. Only `genericimage2` and `3` are done, as nothing
+installed lights a `genericimage4`. The reflection such a material may ask for is not drawn, nor the haze of `castvolumetrics`
+(3287715210, 3465215190).
+
+**Still open.** 3035951916's glowing orbs crowd together at the bottom left, where WE's are spread out. 2862539849's credits fade about a second later than WE's. `fluidsimulation` needs `swap` (2967697841).
+3358871872's oscilloscope passes more between its stages than GL allows; it draws nothing in silence. Media sessions do not
+reach the scripts. In a comparison, a scene that fades in has no sudden first frame to date WE's clock by (3047405322 was 2.4 s
+out), and `xray` needs the recording's own pointer: 3055600522 looks wrong only because its position was not saved.
 
 ## 5. The `common.h` problem
 

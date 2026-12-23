@@ -320,8 +320,14 @@ evidence.
   each frame fading into the next (plan.md §4.41).
 - **A negative scale mirrors what a layer's effects made**, not the picture they start from: masks and centres are the
   picture's own (`compose::flips`, plan.md §4.41).
-- **An emitter's `sign` names a side only at 1 or -1** (rain writes `10 10 10`), a box emitter without `distancemax` reaches
-  256 a side, and a preset's `flags & 2` cuts between sheet frames instead of fading (§4.41).
+- **An emitter's `sign` names a side whatever its size**, one without `distancemax` reaches 256, and a preset's `flags & 2` cuts
+  between sheet frames instead of fading. WE's other defaults are in plan.md §4.42, measured.
+- **`colorn` moves a preset's colours in hue, saturation and value** by what takes the preset's own colour to it; it does not
+  multiply them (`particle::Dye`, plan.md §4.42). Scenes before version 5 multiply as well.
+- **Textures shrink through the smaller copies in the `.tex`**; a texture without them aliases in WE too.
+- **Perspective particles do not fade near the camera**: they are whole up to 5 units from it, and then gone.
+- **Text is shaped (`GPOS` kerning) and a line's width ends at its last glyph's ink**, so a full-width bracket pulls centred text
+  aside. Text with effects is drawn at the layer's own size first (plan.md §4.42).
 - **Without `perspectiveoverridefov`, perspective particles are seen at 95°**, not at the scene's `fov` (§4.41, inferred).
 - **A particle system's `starttime` is a head start, not a delay**, and `alphafade`'s times are fractions of a life:
   in until `fadeintime`, out *from* `fadeouttime` (plan.md §4.39).
@@ -332,7 +338,15 @@ evidence.
 - **Parent transforms combine as matrices**: a child turned inside an unevenly scaled parent scales along its own axes.
 - **No `orthogonalprojection` means a 3D scene**, seen through its camera *object*, not `scene.camera`; only opaque
   models write depth (plan.md §4.40, `compose::Eye`, `scene/mesh.rs`, `render/mesh.rs`). `export` refuses one.
-- **`vortex` is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
+- **A particle preset with no `renderer` draws plain sprites; an empty list draws nothing.** A child's `maxcount` is how many
+  copies run at once, and each system has its own head start (plan.md §4.43).
+- **`g_PointerPosition` is y down, `g_ParallaxPosition` y up**, and an effect finds the pointer on its layer through
+  `g_EffectTextureProjectionMatrixInverse`, which is therefore not the identity (plan.md §4.43).
+- **A checkbox bound to a vector changes nothing**: 3416928710 ties its ring's `origin` to the switch that shows it.
+- **Particle colour is capped at 1 before alpha unless the scene is HDR**; text there keeps a `brightness` over 1.
+- **An effect pass with `"command": "copy"` keeps a buffer for the next frame** (`motionblur`); `swap` is not done.
+- **An image whose material sets `LIGHTING` is lit by the scene's light objects** (`scene/light.rs`).
+- **`vortex` turns clockwise for a positive speed and is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
   `directions` fills a flat disc (plan.md §4.40).
 - **A particle preset's `flags & 1` means world space**: the object's scale and turn apply to where and how fast a
   particle is born, not to its size (plan.md §4.40). A sphere emitter's `directions` do not shape its launch speed.
@@ -360,6 +374,8 @@ per-layer lines. This machine has an RTX 3060 beside the Iris Xe, and DXVK puts 
 `DXVK_FILTER_DEVICE_NAME` says otherwise, so a comparison that does not pin it is not a comparison.
 A window on a `special:` workspace counts as occluded and `simulate` pauses there, so measure on the
 headless output, never in a hidden workspace.
+
+For a rule rather than a look, play WE a scene of a few plain squares with known values and read the numbers back (§4.42).
 
 The strongest reference is native Wallpaper Engine itself, run under Proton on Linux (plan.md
 §4.32). `tools/we_capture.py <ids or dirs>` records each scene on a headless Hyprland output at
