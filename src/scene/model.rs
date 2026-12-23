@@ -1088,6 +1088,11 @@ pub struct EffectDefinitionPass {
     /// two, for the three here.
     #[serde(default)]
     pub material: Option<String>,
+    /// What such a command does and what it takes from; `target` is what it writes.
+    #[serde(default)]
+    pub command: Option<String>,
+    #[serde(default)]
+    pub source: Option<String>,
     /// The `fbos` entry this pass renders into. Absent means the chain's own
     /// output, which is what the last pass of an effect writes.
     #[serde(default)]

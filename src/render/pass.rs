@@ -459,6 +459,8 @@ pub struct DrawCall<'a> {
     /// `a_Position`/`a_TexCoord` attribute locations are fixed by `build_quad`;
     /// `mvp` is the 4x4 matrix bound to `g_ModelViewProjectionMatrix`.
     pub mvp: &'a [f32; 16],
+    /// `g_EffectTextureProjectionMatrixInverse`: from the canvas to the layer, both running from -1 to 1, y up.
+    pub unproject: &'a [f32; 16],
 }
 
 /// Bind everything a `DrawCall` names, draw the quad, and leave the GL state
@@ -477,18 +479,18 @@ pub fn draw(gl: &glow::Context, call: &DrawCall) -> Result<()> {
     }
 
     set_uniform_matrix4(gl, call.program.handle, "g_ModelViewProjectionMatrix", call.mvp);
-    // An effect pass draws in its own texture space, so WE's effect projections are the
+    // An effect pass draws in its own texture space, so WE's other effect projections are the
     // identity here; left unset they are zero, and `depthparallax` normalises a zero vector
     // taken from one into NaN texture coordinates, blanking the layer.
     for name in [
         "g_ModelViewProjectionMatrixInverse",
         "g_EffectTextureProjectionMatrix",
-        "g_EffectTextureProjectionMatrixInverse",
         "g_EffectModelViewProjectionMatrix",
         "g_EffectModelViewProjectionMatrixInverse",
     ] {
         set_uniform_matrix4(gl, call.program.handle, name, &IDENTITY);
     }
+    set_uniform_matrix4(gl, call.program.handle, "g_EffectTextureProjectionMatrixInverse", call.unproject);
     for (name, values) in call.floats {
         // Both stages' declarations reach here, and where they disagree only
         // the linked width can be uploaded.
@@ -863,6 +865,17 @@ pub fn compile_layer_compositor(gl: &glow::Context) -> Result<LayerCompositor> {
         // flips once for the window.
         quad: build_quad(gl)?,
     })
+}
+
+/// Copy `from`'s pixels into `to`, which is of its size and format.
+pub fn copy_target(gl: &glow::Context, from: &Target, to: &Target) {
+    let (width, height) = (from.width.cast_signed(), from.height.cast_signed());
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from.framebuffer));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.framebuffer));
+        gl.blit_framebuffer(0, 0, width, height, 0, 0, width, height, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    }
 }
 
 /// Fill `target` with a solid colour (the scene background) before any layer

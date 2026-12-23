@@ -243,6 +243,8 @@ struct CompiledPass {
     region: Option<Region>,
     /// The layer in its own units, for a shader that moves the quad's corners (`pass::build_unit_quad`).
     geometry: Option<(pass::Quad, [f32; 16])>,
+    /// Where its picture is put aside for the next frame to read (`PassTexture::History`).
+    keep: Option<pass::Target>,
 }
 
 /// How much of the plane a layer's last pass covers when it moves the quad's corners, in layers: 3470764447 skews a
@@ -375,6 +377,9 @@ enum PassTexture {
     /// one — usually a hidden layer kept only as a source (3640882040 draws its character through one).
     /// Resolved per frame from what the caller hands `render_with`.
     Layer(i64),
+    /// What a `copy` put aside when the chain last ran: `motionblur` blends each frame into the one before. The first time
+    /// it is the pass's own `g_Texture0`, so that a blur starts from the picture and not from nothing.
+    History(glow::Texture),
 }
 
 /// A scene's effect chain, compiled and ready to redraw at any `g_Time`
@@ -396,6 +401,9 @@ pub struct EffectChain {
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
     pub cursor: crate::scene::compose::Cursor,
+    /// From the canvas to the layer (`pass::DrawCall::unproject`), which is where `xray` and an iris that follows the
+    /// pointer look for it: as though the layer were the canvas, 3640882040's patch sat a tenth of the picture off.
+    pub unproject: Cell<[f32; 16]>,
     /// The canvas's size: `g_Screen`, and its texel `g_TexelSize`, whatever the size of the buffer a pass reads or draws.
     /// `light_pillar` divides by the one, and without it 3849031099 lost the blue and gold light over its whole picture;
     /// `bokeh_blur` divides by the other, and went flat. WE's `downsample_eighth_blur_v` steps eight of those texels
@@ -426,7 +434,7 @@ impl EffectChain {
     /// Whether any pass reads `g_Time`: of what `render_with` feeds a pass, the only input that moves on
     /// its own. Without it the chain's output changes only when its uniforms or its base do.
     pub fn animated(&self) -> bool {
-        self.passes.iter().any(|pass| pass::uses_uniform(&pass.program, "g_Time"))
+        self.passes.iter().any(|pass| pass.keep.is_some() || pass::uses_uniform(&pass.program, "g_Time"))
     }
 
     /// The final pass's target, as the last `render_with` left it.
@@ -492,16 +500,18 @@ impl EffectChain {
                 }
             }
 
+            let fed = |texture: &PassTexture| match *texture {
+                PassTexture::LayerBase => base.unwrap_or(self.base),
+                PassTexture::Layer(id) => layers.get(&id).copied().unwrap_or(base.unwrap_or(self.base)),
+                PassTexture::Fixed(handle) | PassTexture::History(handle) => handle,
+            };
+            let input = pass.textures.iter().find(|(name, _)| name == "g_Texture0").map(|(_, texture)| texture);
             let texture_refs: Vec<(&str, glow::Texture)> = pass
                 .textures
                 .iter()
                 .map(|(name, texture)| {
-                    let texture = match *texture {
-                        PassTexture::LayerBase => base.unwrap_or(self.base),
-                        PassTexture::Layer(id) => layers.get(&id).copied().unwrap_or(base.unwrap_or(self.base)),
-                        PassTexture::Fixed(handle) => handle,
-                    };
-                    (name.as_str(), texture)
+                    let texture = input.filter(|_| matches!(texture, PassTexture::History(_)) && !self.drawn.get()).unwrap_or(texture);
+                    (name.as_str(), fed(texture))
                 })
                 .collect();
             let float_refs: Vec<(&str, &[f32])> = floats.iter().map(|(n, v)| (n.as_str(), v.as_slice())).collect();
@@ -518,10 +528,14 @@ impl EffectChain {
                     floats: &float_refs,
                     ints: &int_refs,
                     mvp: pass.geometry.as_ref().map_or(&IDENTITY, |(_, matrix)| matrix),
+                    unproject: &self.unproject.get(),
                 },
             );
             pass::limit_to(gl, None);
             drawn.with_context(|| format!("drawing {}", pass.label))?;
+            if let Some(keep) = &pass.keep {
+                pass::copy_target(gl, &pass.target, keep);
+            }
         }
         self.drawn.set(true);
         self.passes.last().map(|pass| &pass.target).context("at least one pass must have run")
@@ -597,11 +611,10 @@ pub fn prepare_effect_chain(
             &read
         };
 
-        // A definition pass with no material is a render-target command, and
-        // the targets it moves between are frame history this renderer does not
-        // keep (motionblur's `copy` between its two accumulation buffers). Half
-        // the effect is not the effect, so drop the whole one and say so.
-        if definition.passes.iter().any(|pass| pass.material.is_none()) {
+        // A definition pass with no material is a render-target command. `copy` keeps a buffer for the next frame
+        // (motionblur's accumulation); fluidsimulation's `swap` is not done. Half the effect is not the effect, so drop
+        // the whole one and say so.
+        if definition.passes.iter().any(|pass| pass.material.is_none() && pass.command.as_deref() != Some("copy")) {
             skipped.push(format!("{} needs render-target commands", effect.file));
             continue;
         }
@@ -611,11 +624,18 @@ pub fn prepare_effect_chain(
         // pass that ran just before, which is what slot 0 falls back to.
         let effect_input = (current, current_size);
         let mut named = blank_targets(gl, definition, (width, height))?;
+        let mut kept = kept_targets(gl, definition, (width, height), format)?;
+        named.extend(kept.iter().map(|(name, target)| (name.clone(), (target.texture, (target.width, target.height)))));
+        let history: Vec<glow::Texture> = kept.values().map(|target| target.texture).collect();
 
-        for (pass_index, (definition_pass, effect_pass)) in definition.passes.iter().zip(&effect.passes).enumerate() {
+        // The scene has no entry for a command.
+        let mut settings = effect.passes.iter().enumerate();
+        for definition_pass in &definition.passes {
             let Some(material_path) = definition_pass.material.as_deref() else {
+                put_aside(&mut passes, definition_pass, &named, &mut kept);
                 continue;
             };
+            let Some((pass_index, effect_pass)) = settings.next() else { break };
             let (target_width, target_height) =
                 target_size(definition, definition_pass.target.as_deref(), width, height);
             let material: Material = crate::json::from_slice(&archive.read(material_path)?)
@@ -623,10 +643,8 @@ pub fn prepare_effect_chain(
 
             for material_pass in &material.passes {
                 let stem = format!("shaders/{}", material_pass.shader);
-                let vertex_source = String::from_utf8(archive.read(&format!("{stem}.vert"))?)
-                    .with_context(|| format!("{stem}.vert is not valid UTF-8"))?;
-                let fragment_source = String::from_utf8(archive.read(&format!("{stem}.frag"))?)
-                    .with_context(|| format!("{stem}.frag is not valid UTF-8"))?;
+                let vertex_source = shader_source(archive, &format!("{stem}.vert"))?;
+                let fragment_source = shader_source(archive, &format!("{stem}.frag"))?;
 
                 let vertex_declarations = annotations::parse(&shim::with_includes(&vertex_source, headers));
                 let fragment_declarations = annotations::parse(&shim::with_includes(&fragment_source, headers));
@@ -660,6 +678,7 @@ pub fn prepare_effect_chain(
                     .filter(|_| (target_width, target_height) == current_size)
                     .map(|support| region_of(support, current_size));
                 follow_layer_base(&mut textures, base_texture);
+                follow_history(&mut textures, &history);
 
                 let mut floats = engine_floats(base.object);
                 floats.extend(uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues));
@@ -667,25 +686,21 @@ pub fn prepare_effect_chain(
 
                 floats.extend(resolutions);
 
-                let ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues)
-                    .into_iter()
-                    .chain(uniform_ints(&fragment_declarations, &effect_pass.constantshadervalues))
-                    .collect::<Vec<_>>();
+                let mut ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues);
+                ints.extend(uniform_ints(&fragment_declarations, &effect_pass.constantshadervalues));
 
                 trace_pass(&stem, (target_width, target_height), &floats);
 
                 let target = pass::Target::with_format(gl, target_width, target_height, format)
                     .with_context(|| format!("allocating a render target for {stem}"))?;
-
-                current = target.texture;
-                current_size = (target_width, target_height);
+                (current, current_size) = (target.texture, (target_width, target_height));
                 if let Some(name) = &definition_pass.target {
                     named.insert(name.clone(), (target.texture, current_size));
                 }
                 let materials = material_uniforms(&vertex_declarations, &fragment_declarations);
                 let source = (effect_index, pass_index);
                 let geometry = moves_corners(&vertex_glsl).then(|| pass::build_unit_quad(gl, layer_units, 1.0)).transpose()?;
-                passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region, geometry });
+                passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region, geometry, keep: None });
             }
         }
     }
@@ -698,7 +713,11 @@ pub fn prepare_effect_chain(
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
     let cursor = compose::Cursor::default();
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor, screen: (1920.0, 1080.0) })
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
+}
+
+fn shader_source(archive: &mut Archive, path: &str) -> Result<String> {
+    String::from_utf8(archive.read(path)?).with_context(|| format!("{path} is not valid UTF-8"))
 }
 
 /// The pixel size a pass renders at: its `fbos` entry's scale divides the
@@ -743,7 +762,7 @@ pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(Ef
         .map(|(key, value)| (key, value.get("value").cloned().unwrap_or(value)))
         .collect();
     let definition = EffectDefinition {
-        passes: vec![model::EffectDefinitionPass { material: Some(model.material), target: None, bind: Vec::new() }],
+        passes: vec![model::EffectDefinitionPass { material: Some(model.material), command: None, source: None, target: None, bind: Vec::new() }],
         fbos: Vec::new(),
     };
     let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures }];
@@ -776,8 +795,8 @@ type SizedTexture = (glow::Texture, (u32, u32));
 /// An effect's own render targets as they stand before any pass has written them: empty.
 ///
 /// `cursorripple` opens by reading the buffer its second pass writes, last frame's ripples. With no such binding the
-/// slot fell back to the chain's image, and 2886448075's flag was bent by its own picture. Frames are not carried over
-/// here, so a feedback effect always starts from rest.
+/// slot fell back to the chain's image, and 2886448075's flag was bent by its own picture. Only what a `copy` command
+/// names is carried over (`kept_targets`), so any other feedback effect always starts from rest.
 fn blank_targets(
     gl: &glow::Context,
     definition: &EffectDefinition,
@@ -789,6 +808,35 @@ fn blank_targets(
     let blank = pass::upload_texture(gl, &RgbaImage::new(1, 1))?;
     let size = |name: &str| target_size(definition, Some(name), width, height);
     Ok(definition.fbos.iter().map(|fbo| (fbo.name.clone(), (blank, size(&fbo.name)))).collect())
+}
+
+/// A buffer for each target of an effect that a `copy` fills for the next frame.
+fn kept_targets(
+    gl: &glow::Context,
+    definition: &EffectDefinition,
+    (width, height): (u32, u32),
+    format: pass::Format,
+) -> Result<HashMap<String, pass::Target>> {
+    let names = definition.passes.iter().filter(|pass| pass.material.is_none()).filter_map(|pass| pass.target.as_ref());
+    names
+        .map(|name| {
+            let (width, height) = target_size(definition, Some(name), width, height);
+            Ok((name.clone(), pass::Target::with_format(gl, width, height, format)?))
+        })
+        .collect()
+}
+
+/// Have the pass that drew what the `copy` command takes keep it in the command's target.
+fn put_aside(
+    passes: &mut [CompiledPass],
+    command: &model::EffectDefinitionPass,
+    named: &HashMap<String, SizedTexture>,
+    kept: &mut HashMap<String, pass::Target>,
+) {
+    let Some(&(source, _)) = command.source.as_ref().and_then(|name| named.get(name)) else { return };
+    if let Some(pass) = passes.iter_mut().rfind(|pass| pass.target.texture == source) {
+        pass.keep = command.target.as_ref().and_then(|name| kept.remove(name));
+    }
 }
 
 /// Resolve a pass's `bind` list into sampler slots. `previous` is the image the
@@ -902,6 +950,17 @@ fn follow_layer_base(textures: &mut [(String, PassTexture)], base_texture: glow:
     for (_, texture) in textures {
         if matches!(texture, PassTexture::Fixed(handle) if *handle == base_texture) {
             *texture = PassTexture::LayerBase;
+        }
+    }
+}
+
+/// Mark the slots that read what the last frame put aside.
+fn follow_history(textures: &mut [(String, PassTexture)], history: &[glow::Texture]) {
+    for (_, texture) in textures {
+        if let PassTexture::Fixed(handle) = *texture
+            && history.contains(&handle)
+        {
+            *texture = PassTexture::History(handle);
         }
     }
 }

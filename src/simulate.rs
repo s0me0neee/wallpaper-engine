@@ -1869,10 +1869,11 @@ fn swap_note(notes: &mut [String], stale: &str, replacement: String) {
 }
 
 /// A layer's pixels this frame: its chain's output, or its own texture when it has no chain. `None` for
-/// a kind that owns no texture (`ParticleGpu`).
+/// a kind that owns no texture (`ParticleGpu`). `place` is where it lands on a flat canvas.
 fn layer_output(
     state: &State,
     layer: &LiveLayer,
+    place: Option<Placement>,
     finished: &HashMap<i64, glow::Texture>,
     scripted: Option<&Scripted>,
     time: f32,
@@ -1921,6 +1922,9 @@ fn layer_output(
         .iter()
         .filter_map(|(binding, pass, uniform)| Some((*pass, uniform.clone(), scripting::floats(values.get(*binding)?)?)));
     let uniforms: Vec<(usize, String, Vec<f32>)> = tracked.chain(scripted).collect();
+    if let Some(place) = place {
+        chain.unproject.set(from_canvas(Placement { rect: mirrored(place.rect, layer.flip), ..place }, chain.spread, state.content_size));
+    }
     let target = chain.render_with(&state.gl, base, finished, &uniforms, time)?;
     layer.drawn.set(true);
     Ok(Some(skinned(state, layer, target.texture)))
@@ -2001,6 +2005,12 @@ fn on_canvas(place: Placement, content: (u32, u32)) -> Mat4 {
     }
 }
 
+/// From the canvas to a layer that lands on it at `place`, both from -1 to 1, y up. Its chain's picture may reach
+/// `spread` times past the layer itself.
+fn from_canvas(place: Placement, spread: f32, content: (u32, u32)) -> [f32; 16] {
+    (Mat4::from_scale(glam::Vec3::new(2.0 * spread, 2.0 * spread, 1.0)) * on_canvas(place, content).inverse()).to_cols_array()
+}
+
 /// Whether the unit square about the origin, seen through `seen`, covers a point given in fractions from the top left.
 fn covers(seen: Mat4, (x, y): (f32, f32)) -> bool {
     let point = glam::Vec2::new(x * 2.0 - 1.0, 1.0 - y * 2.0);
@@ -2079,7 +2089,7 @@ impl Stack<'_> {
             mark(state, || format!("{} chain", layer.name));
             let source = match finished.get(&layer.id) {
                 Some(&texture) => texture,
-                None => match layer_output(state, layer, finished, self.scripted, self.time)? {
+                None => match layer_output(state, layer, self.depth.as_ref().is_none_or(|depth| !depth.spatial).then_some(place), finished, self.scripted, self.time)? {
                     Some(texture) => texture,
                     None => continue,
                 },
@@ -2257,7 +2267,8 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
     for &index in &state.sampled_order {
         let layer = &state.layers[index];
         mark(state, || format!("{} chain", layer.name));
-        if let Some(texture) = layer_output(state, layer, &finished, scripted.as_ref(), time)? {
+        let place = (!static_scene.spatial).then(|| placement(layer, time, scripted.as_ref(), static_scene.view));
+        if let Some(texture) = layer_output(state, layer, place, &finished, scripted.as_ref(), time)? {
             finished.insert(layer.id, texture);
         }
     }
@@ -2824,6 +2835,19 @@ mod tests {
         // Behind the camera, nothing is.
         let behind = super::Mat4::from_cols_array(&[1., 0., 0., 0., 0., 1., 0., 0., 0., 0., 1., 0., 0., 0., 0., -1.]);
         assert!(!super::covers(behind, (0.5, 0.5)));
+    }
+
+    #[test]
+    fn an_effect_finds_the_pointer_on_its_layer() {
+        // The layer covers the canvas's right half; mirrored, its own left is on the canvas's right.
+        let seen = |rect, (x, y): (f32, f32), on_layer: (f32, f32)| {
+            let place = super::Placement { rect, roll: 0.0, alpha: 1.0 };
+            let at = super::Mat4::from_cols_array(&super::from_canvas(place, 1.0, (1920, 1080))) * glam::Vec4::new(x, y, 0.0, 1.0);
+            at.abs_diff_eq(glam::Vec4::new(on_layer.0, on_layer.1, 0.0, 1.0), 1e-5)
+        };
+        assert!(seen((960, 0, 960, 1080), (0.5, 1.0), (0.0, 1.0)));
+        assert!(seen((960, 0, 960, 1080), (1.0, 0.0), (1.0, 0.0)));
+        assert!(seen(super::mirrored((960, 0, 960, 1080), (true, false)), (1.0, 0.0), (-1.0, 0.0)));
     }
 
     #[test]

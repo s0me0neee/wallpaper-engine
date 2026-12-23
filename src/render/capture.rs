@@ -95,6 +95,7 @@ mod tests {
                 floats: &[],
                 ints: &[],
                 mvp: &IDENTITY,
+                unproject: &IDENTITY,
             },
         )
         .expect("drawing the identity pass");

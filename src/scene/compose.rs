@@ -568,12 +568,13 @@ impl Parallax {
     }
 }
 
-/// The cursor as shaders see it, in fractions of the canvas, y up.
+/// The cursor as shaders see it, in fractions of the canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Cursor {
-    /// `g_PointerPosition`.
+    /// `g_PointerPosition`, y down: `xray` and `cursorripple` turn it over themselves. Handed over y up, 3640882040's
+    /// coloured patch was as far above the middle as WE's is below it.
     pub pointer: [f32; 2],
-    /// `g_ParallaxPosition`: the point camera parallax pushes away from, over the canvas. 3438699689's ground and moon
+    /// `g_ParallaxPosition`, y up: the point camera parallax pushes away from, over the canvas. 3438699689's ground and moon
     /// (`depthparallax`), captured with the cursor off centre, match WE at this position alone: 32.4 dB, against 26.3
     /// with the centre and 20.4 with the cursor itself.
     pub focus: [f32; 2],
@@ -588,12 +589,13 @@ impl Default for Cursor {
 impl Cursor {
     pub fn of(scene: &Scene) -> Self {
         let Some((x, y)) = pinned_cursor() else { return Cursor::default() };
-        Cursor::at(&scene.general, [x, 1.0 - y])
+        Cursor::at(&scene.general, [x, y])
     }
 
     fn at(general: &model::General, pointer: [f32; 2]) -> Self {
         let influence = if general.cameraparallax { general.cameraparallaxmouseinfluence } else { 0.0 };
-        Cursor { pointer, focus: pointer.map(|axis| 0.5 + influence * (axis - 0.5)) }
+        let [x, y] = pointer;
+        Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)) }
     }
 }
 
@@ -2238,7 +2240,7 @@ mod tests {
                            "cameraparallaxamount":0.04,"cameraparallaxmouseinfluence":0.25},"objects":[]}"#,
         )
         .unwrap();
-        let cursor = Cursor::at(&scene.general, [0.3, 0.7]);
+        let cursor = Cursor::at(&scene.general, [0.3, 0.3]);
         assert!((cursor.focus[0] - 0.45).abs() < 1e-6 && (cursor.focus[1] - 0.55).abs() < 1e-6, "got {:?}", cursor.focus);
     }
 
