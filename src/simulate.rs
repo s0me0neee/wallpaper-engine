@@ -572,6 +572,8 @@ struct LiveLayer {
     /// fading layer fades. `scene_example8`'s intro watermark is one.
     alpha_track: Option<(usize, model::Track)>,
     alpha_static: f32,
+    /// `Object::gain`.
+    gain: f32,
     /// The scene's camera shake as it moves this layer, when the scene shakes.
     camera: Option<LayerShake>,
     /// Where a particle layer's emitter was prepared, and how far out of the canvas, in its own placement's pixels: a
@@ -1387,6 +1389,7 @@ impl App<'_> {
                 flip: if let StaticItem::Image(layer) = item { layer.flip } else { (false, false) },
                 alpha_track: alpha_track(object),
                 alpha_static: object.alpha,
+                gain: object.gain,
                 camera,
             });
         }
@@ -1742,7 +1745,7 @@ fn composite_one(
         layer.blend_mode,
         layer.backdrop.as_ref().map(|target| target.texture),
         place.roll,
-        place.alpha,
+        (place.alpha, layer.gain),
         premultiplied,
     );
 }
@@ -2083,9 +2086,11 @@ impl Stack<'_> {
 
             if let LiveKind::Model { shape, albedo, masks, surface } = &layer.kind {
                 mark(state, || format!("{} model", layer.name));
-                let texture = albedo.or_else(|| layer.references.iter().find_map(|id| finished.get(id).copied()));
-                if let Some(texture) = texture {
-                    self.model(layer, target, (shape, surface), (texture, *masks), place.alpha);
+                // One painted with another layer is as faint as that layer is by now: 3509243656's compass ring wears a
+                // hidden dot whose script brings it up only while the button is held.
+                let worn = || layer.references.iter().find_map(|id| Some((*finished.get(id)?, self.alpha_of(*id))));
+                if let Some((texture, alpha)) = albedo.map(|texture| (texture, 1.0)).or_else(worn) {
+                    self.model(layer, target, (shape, surface), (texture, *masks), place.alpha * alpha);
                 }
                 continue;
             }
@@ -2110,6 +2115,12 @@ impl Stack<'_> {
             }
         }
         Ok(())
+    }
+
+    /// How opaque the layer of this id is now.
+    fn alpha_of(&self, id: i64) -> f32 {
+        let named = self.state.layers.iter().find(|layer| layer.id == id);
+        named.map_or(1.0, |layer| placement(layer, self.time, self.scripted, self.view).alpha)
     }
 
     /// Draw a model, painted with `(colour, masks)`.

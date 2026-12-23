@@ -96,7 +96,21 @@ pub fn parse_scene(bytes: &[u8], properties: &Map<String, Value>) -> Result<Scen
     strip_driven_values(&mut document, properties);
     let mut scene = Scene::deserialize(document)?;
     resolve_shapes(&mut scene);
+    lift_brightness(&mut scene);
     Ok(scene)
+}
+
+/// An HDR frame keeps what a layer's `brightness` lifts past white, which its own 8-bit picture cannot hold: 3291326967's
+/// clock, twice as bright at 0.3 opacity, is all but solid, and 2862539849's date, blended by what it has over white, is
+/// nothing at all without it. The excess is left for the compositor.
+fn lift_brightness(scene: &mut Scene) {
+    if !scene.general.hdr {
+        return;
+    }
+    for object in scene.objects.iter_mut().filter(|object| object.text.is_some()) {
+        object.gain = object.brightness.max(1.0);
+        object.brightness = object.brightness.min(1.0);
+    }
 }
 
 /// The image a `"shape": "quad"` object is given: no file, a transparent rectangle (`compose::static_solid`).
@@ -351,8 +365,8 @@ fn setting_text(value: &Value) -> Option<String> {
 /// A setting in the shape of the value it replaces, so the field still deserializes.
 ///
 /// Settings are typed by their control rather than by what they drive: a slider is a number even where
-/// it scales a `"0.61400 0.61400 0.61400"` vector (spread to every component), and a checkbox drives
-/// `visible` flags and `parallaxDepth` vectors alike.
+/// it scales a `"0.61400 0.61400 0.61400"` vector (spread to every component). A checkbox says nothing about a
+/// vector: 3416928710 ties its ring's `origin` to the switch that shows it, and WE leaves the ring where it was put.
 fn coerce_setting(setting: Value, published: Value) -> Value {
     let number = match &setting {
         Value::Bool(flag) => Some(f64::from(u8::from(*flag))),
@@ -370,6 +384,7 @@ fn coerce_setting(setting: Value, published: Value) -> Value {
         (Value::String(vector), Some(number)) => {
             let components = vector.split_whitespace().filter(|part| part.parse::<f64>().is_ok()).count();
             match components {
+                2.. if setting.is_boolean() => published,
                 0 => Value::String(setting_text(&setting).unwrap_or_default()),
                 _ => Value::String(vec![number.to_string(); components].join(" ")),
             }
@@ -676,6 +691,9 @@ pub struct Object {
     pub color: Vec3,
     #[serde(default = "one")]
     pub brightness: f32,
+    /// What the compositor multiplies the finished layer's colour by (`lift_brightness`).
+    #[serde(skip, default = "one")]
+    pub gain: f32,
     #[serde(default = "r#true")]
     pub visible: bool,
     /// Photoshop-style blend of this layer against the frame beneath it, in
@@ -1498,6 +1516,8 @@ mod tests {
         assert_eq!(first.effects[0].passes[0].constantshadervalues["scale"], Value::String("0.5 0.5".to_string()));
         assert!(second.visible, "combo choice 2 is the one selected");
         assert_eq!(second.alpha, 0.5, "a setting the project lacks keeps the published value");
+        let depth = first.parallax_depth;
+        assert_eq!((depth.x, depth.y), (1.0, 1.0), "a checkbox is no vector");
     }
 
     #[test]

@@ -839,6 +839,7 @@ const COMPOSITE_MAIN: &str = "\n\
     uniform sampler2D u_Backdrop;\n\
     uniform int u_Mode;\n\
     uniform float u_Alpha;\n\
+    uniform float u_Gain;\n\
     uniform int u_Premultiplied;\n\
     void main() {\n\
         vec4 src = texture(u_Texture, v_TexCoord);\n\
@@ -846,6 +847,7 @@ const COMPOSITE_MAIN: &str = "\n\
         // colour. Scaling .rgb too drew a fading layer at alpha squared (3326873240's notice panel, a\n\
         // 0.85 hold, measured 0.72 against WE's 0.86). A premultiplied source carries it in both.\n\
         if (u_Premultiplied != 0) { src *= u_Alpha; } else { src.a *= u_Alpha; }\n\
+        src.rgb *= u_Gain;\n\
         if (u_Mode == 0) { o_Color = src; return; }\n\
         // The blend arms below are written against straight alpha, so a\n\
         // premultiplied source (the particle pass's target) has to be undone\n\
@@ -932,7 +934,7 @@ pub fn composite_layer_blended(
     mode: i32,
     backdrop: Option<glow::Texture>,
     roll: f32,
-    alpha: f32,
+    (alpha, gain): (f32, f32),
     premultiplied: bool,
 ) {
     let blended = mode != 0 && backdrop.is_some();
@@ -996,6 +998,9 @@ pub fn composite_layer_blended(
         }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Alpha") {
             gl.uniform_1_f32(Some(&location), alpha.clamp(0.0, 1.0));
+        }
+        if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Gain") {
+            gl.uniform_1_f32(Some(&location), gain);
         }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Premultiplied") {
             gl.uniform_1_i32(Some(&location), i32::from(premultiplied));
