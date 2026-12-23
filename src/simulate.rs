@@ -24,7 +24,7 @@ use crate::scene::compose::{self, StaticItem};
 use crate::scene::mesh::Surface as Painted;
 use crate::scene::model::{self, Blend, Scene};
 use crate::scene::puppet::ClipPose;
-use crate::scene::{particle, scripting, sprite, text, video};
+use crate::scene::{particle, scripting, text, video};
 use crate::scene::render::{self, EffectChain};
 use crate::shader::shim;
 use anyhow::{Context, Result, anyhow};
@@ -335,7 +335,9 @@ fn gpu_particle(
     system: &compose::StaticParticle<'_>,
     scale: f32,
     layered: bool,
+    hdr: bool,
 ) -> Result<LiveKind> {
+    let ceiling = if hdr { f32::MAX } else { 1.0 };
     let presets = particle::collect_system(archive, assets, &system.preset_path)
         .with_context(|| format!("loading {}", system.preset_path))?;
     let uniform = particle::uniform_blend(&presets) == Some(system.blend);
@@ -345,23 +347,20 @@ fn gpu_particle(
     for slot in 0..particle::sprite_count(&table) {
         // A preset with no sprite still takes a slot: the draw list indexes
         // this by number, so skipping one would shift every sprite after it.
-        let (texture, size) = match particle::sprite_rgba(&presets, &table, slot) {
-            Some(mut image) => {
-                sprite::fill_clear(&mut image);
-                (mesh::upload_texture(gl, &image, false)?, image.dimensions())
-            }
-            None => (pass::solid_texture(gl, [0, 0, 0, 0])?, (1, 1)),
+        let (texture, size) = match particle::sprite_levels(&presets, &table, slot) {
+            Some(levels @ [image, ..]) => (pass::upload_levels(gl, levels)?, image.dimensions()),
+            _ => (pass::solid_texture(gl, [0, 0, 0, 0])?, (1, 1)),
         };
         let shading = particle::shading(&presets, &table, slot);
         let refraction = match &shading {
             Some(shading) if shading.refracts => {
-                let upload = |(image, zero)| anyhow::Ok((mesh::upload_texture(gl, image, false)?, zero));
+                let upload = |(levels, zero)| anyhow::Ok((pass::upload_levels(gl, levels)?, zero));
                 Some(particles::Refraction { normal: shading.normal.map(upload).transpose()?, amount: shading.amount })
             }
             _ => None,
         };
         let overbright = shading.map_or(1.0, |shading| shading.overbright);
-        sprites.push(particles::Sprite { texture, size, overbright, refraction });
+        sprites.push(particles::Sprite { texture, size, overbright, ceiling, refraction });
     }
     // Drawing onto the frame means drawing at the frame's resolution — which
     // is also the sharpest these have ever been, the CPU raster having had to
@@ -1272,7 +1271,7 @@ impl App<'_> {
         let assets = static_scene.assets.as_deref();
         let mut layers = Vec::with_capacity(static_scene.items.len());
         let shake = compose::Shake::of(scene);
-        let gains = if shake.is_some() { compose::camera_gains(scene) } else { Vec::new() };
+        let gains = shake.as_ref().map_or_else(Vec::new, |_| compose::camera_gains(scene));
 
         // Start from what the static pass could not settle, then drop every
         // "N effect(s) not applied" note — a chain either runs below or re-adds
@@ -1282,8 +1281,7 @@ impl App<'_> {
         let systems = static_scene.items.iter().filter(|item| matches!(item, StaticItem::Particle(_))).count();
         let sim_scale = particle_sim_scale((static_scene.width, static_scene.height), systems);
         let gpu_scale = particle_gpu_scale((static_scene.width, static_scene.height), systems);
-        #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvas dims are nowhere near i32::MAX")]
-        let full_rect = (0, 0, static_scene.width as i32, static_scene.height as i32);
+        let full_rect = (0, 0, static_scene.width.cast_signed(), static_scene.height.cast_signed());
 
         for (index, item) in static_scene.items.iter().enumerate() {
             // `image` is the layer's t=0 pixels, which a chain compiles against
@@ -1318,7 +1316,7 @@ impl App<'_> {
                     // alpha track scales the layer as a whole, so both need the
                     // system on a layer of its own before it meets the frame.
                     let layered = system.object.color_blend_mode != 0 || alpha_track(system.object).is_some();
-                    let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered)?;
+                    let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered, static_scene.hdr)?;
                     (None, (static_scene.width, static_scene.height), full_rect, system.blend, kind, system.object, (1.0, 1.0))
                 }
                 StaticItem::Model(item) => {

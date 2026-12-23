@@ -59,12 +59,30 @@ const EMBEDDED: [(&str, &[u8]); 11] = [
 #[derive(Debug)]
 pub struct Sprite {
     pub frames: Vec<Pixmap>,
+    /// The same, straight alpha, each with the smaller copies its file holds: what the GPU draws from.
+    pub levels: Vec<Levels>,
     /// Each frame's `[x, y, width, height]` as fractions of the texture, which a normal map shares.
     pub cells: Vec<[f32; 4]>,
 }
 
-fn still(pixmap: Pixmap) -> Sprite {
-    Sprite { frames: vec![pixmap], cells: vec![[0.0, 0.0, 1.0, 1.0]] }
+/// An image and the smaller copies of it to draw it small from, each half the last.
+///
+/// They are the file's own. WE makes none: a picture stored without any is read at full size however small it is drawn, and
+/// one with them is no truer to it. The drop of 2994243715's rain, a line two pixels wide, holds half its light by the third
+/// copy, and drawn from copies of our own the shower was three times as thick as WE's.
+pub type Levels = Vec<image::RgbaImage>;
+
+const WHOLE: [f32; 4] = [0.0, 0.0, 1.0, 1.0];
+
+/// A sprite of one image, whose shape is its luminance if nothing in it is transparent (`is_coverage_mask`).
+fn still(mut image: image::RgbaImage) -> Sprite {
+    if is_coverage_mask(&image) {
+        for pixel in image.pixels_mut() {
+            let [r, g, b, _] = pixel.0;
+            pixel.0 = [255, 255, 255, luminance(r, g, b)];
+        }
+    }
+    Sprite { frames: to_pixmap(&image).into_iter().collect(), levels: vec![vec![image]], cells: vec![WHOLE] }
 }
 
 /// Resolve one texture name to a sprite.
@@ -100,7 +118,7 @@ fn from_assets(root: &Path, name: &str) -> Option<Sprite> {
     let base = root.join("materials").join(name);
     for extension in ["png", "tga", "jpg"] {
         if let Ok(image) = image::open(base.with_extension(extension)) {
-            return to_pixmap(&image.to_rgba8()).map(still);
+            return Some(still(image.to_rgba8()));
         }
     }
     None
@@ -108,74 +126,85 @@ fn from_assets(root: &Path, name: &str) -> Option<Sprite> {
 
 fn from_tex(bytes: &[u8]) -> Option<Sprite> {
     let texture = tex::parse_bytes(bytes).ok()?;
-    let mipmap = tex::largest_mipmap(&texture).ok()?;
-    let mut image = tex::decode_rgba(&texture, mipmap).ok()?;
-    // A sprite in RG88 is grey and alpha, as WE's particle shader reads it: `particle/magic/glyph_0` keeps
-    // its glyph in G over an all-white R. Decoded as the two colour channels a flow map is, it was opaque,
-    // fell through to luminance coverage, and drew every glyph as a hard-edged square (Magic-Hat's vortex).
-    if texture.format == tex::Format::Rg88 {
-        for pixel in image.pixels_mut() {
-            let [grey, alpha, _, _] = pixel.0;
-            pixel.0 = [grey, grey, grey, alpha];
-        }
-    }
-    if tex::sheet(&texture).is_none() {
-        return to_pixmap(&image).map(still);
-    }
+    // As WE's particle shader reads each format (`ConvertTextureFormat`). `particle/magic/glyph_0`, an `RG88`, keeps its
+    // glyph in G over an all-white R; `particle/fog/fog1`, an `R8`, is a coverage that takes the particle's colour. Any
+    // other is its own colours, opaque ones too.
+    let levels = stored(&texture, |[r, g, b, a]| match texture.format {
+        tex::Format::Rg88 => [r, r, r, g],
+        tex::Format::R8 => [255, 255, 255, r],
+        _ => [r, g, b, a],
+    })?;
     // Cut by each frame's own rect rather than by the grid: `birds_128x120x16`
     // is 1024x241 for two 120-pixel rows, and the slack row is not a cell.
-    // The mask test is the *sheet's*, since a single cell can be accidentally
-    // opaque in a texture that is not a luminance mask at all.
-    let mask = is_coverage_mask(&image);
     #[expect(clippy::cast_precision_loss, reason = "texture sides, far below 2^24")]
-    let (width, height) = (image.width() as f32, image.height() as f32);
-    let (frames, cells): (Vec<Pixmap>, Vec<[f32; 4]>) = texture
-        .frames
-        .iter()
-        .filter_map(|frame| {
-            let cell = cut(&image, frame)?;
-            Some((remap(&cell, mask)?, [frame.x / width, frame.y / height, frame.width / width, frame.height / height]))
+    let (width, height) = (levels.first()?.width() as f32, levels.first()?.height() as f32);
+    let cells: Vec<[f32; 4]> = match tex::sheet(&texture) {
+        None => vec![WHOLE],
+        Some(_) => {
+            texture.frames.iter().map(|f| [f.x / width, f.y / height, f.width / width, f.height / height]).collect()
+        }
+    };
+    let mut sprite = Sprite { frames: Vec::new(), levels: Vec::new(), cells: Vec::new() };
+    for cell in cells {
+        let Some(cut) = cut(&levels, cell) else { continue };
+        sprite.frames.push(to_pixmap(cut.first()?)?);
+        sprite.levels.push(cut);
+        sprite.cells.push(cell);
+    }
+    (!sprite.frames.is_empty()).then_some(sprite)
+}
+
+/// A texture and the smaller copies stored with it, `read` as a shader does.
+///
+/// Decoded as the two colour channels a flow map is, an `RG88` sprite was opaque and drew as a hard-edged square
+/// (Magic-Hat's vortex).
+fn stored(texture: &tex::Tex, read: impl Fn([u8; 4]) -> [u8; 4]) -> Option<Levels> {
+    let decoded = texture.images.first()?.iter().map_while(|mipmap| tex::decode_rgba(texture, mipmap).ok());
+    let levels: Levels = decoded
+        .map(|mut image| {
+            image.pixels_mut().for_each(|pixel| pixel.0 = read(pixel.0));
+            image
         })
-        .unzip();
-    (!frames.is_empty()).then_some(Sprite { frames, cells })
+        .collect();
+    (!levels.is_empty()).then_some(levels)
 }
 
-/// Give a sprite's clear pixels the colour of what is nearest them. They hold black, and a sprite drawn smaller than it is
-/// averages it in: 3483456356's petals wore a grey rim.
-pub fn fill_clear(image: &mut image::RgbaImage) {
-    let (width, height) = image.dimensions();
-    if width.max(height) <= 1 || image.pixels().all(|pixel| pixel[3] > 0) {
-        return;
+/// One cell of a sheet at every size it is stored at, halving as GL counts it; `None` if it is not on the sheet.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss,
+    reason = "fractions of a texture side, back in its pixels"
+)]
+fn cut(levels: &[image::RgbaImage], [x, y, width, height]: [f32; 4]) -> Option<Levels> {
+    let (sheet_w, sheet_h) = levels.first()?.dimensions();
+    let part = |fraction: f32, side: u32| (fraction * side as f32).round().max(0.0) as u32;
+    let (x, y, width, height) = (part(x, sheet_w), part(y, sheet_h), part(width, sheet_w), part(height, sheet_h));
+    if width == 0 || height == 0 || x + width > sheet_w || y + height > sheet_h {
+        return None;
     }
-    let mut half = image::RgbaImage::from_fn(width.div_ceil(2), height.div_ceil(2), |x, y| {
-        let four = [(0, 0), (1, 0), (0, 1), (1, 1)].map(|(right, down)| image.get_pixel_checked(2 * x + right, 2 * y + down));
-        let weight: u32 = four.iter().flatten().map(|pixel| u32::from(pixel[3])).sum();
-        let mean = |channel: usize| {
-            let sum: u32 = four.iter().flatten().map(|pixel| u32::from(pixel[channel]) * u32::from(pixel[3])).sum();
-            u8::try_from(sum / weight.max(1)).unwrap_or(u8::MAX)
-        };
-        // Its alpha only says how much of a colour there is to spread.
-        image::Rgba([mean(0), mean(1), mean(2), u8::try_from(weight.div_ceil(4)).unwrap_or(u8::MAX)])
+    let smaller = levels.iter().zip(0u32..).map_while(|(level, k)| {
+        let (w, h) = ((width >> k).max(1), (height >> k).max(1));
+        let fits = (width >> k > 0 || height >> k > 0) && w <= level.width() && h <= level.height();
+        let (x, y) = ((x >> k).min(level.width().saturating_sub(w)), (y >> k).min(level.height().saturating_sub(h)));
+        fits.then(|| image::imageops::crop_imm(level, x, y, w, h).to_image())
     });
-    fill_clear(&mut half);
-    for (x, y, pixel) in image.enumerate_pixels_mut().filter(|(_, _, pixel)| pixel[3] == 0) {
-        let [r, g, b, _] = half.get_pixel(x / 2, y / 2).0;
-        pixel.0 = [r, g, b, 0];
-    }
+    Some(smaller.collect())
 }
 
-/// How a refracting material bends the frame behind its particles: one image per frame of its sprite, holding the
+/// How a refracting material bends the frame behind its particles: one image per frame of its sprite, and
+/// its smaller copies, holding the
 /// normal's x and y in red and green and the strength it is masked by in blue.
 #[derive(Debug)]
 pub struct NormalMap {
-    pub frames: Vec<image::RgbaImage>,
+    pub frames: Vec<Levels>,
     /// What `x` and `y` read, doubled, where the normal points straight out.
     pub zero: [f32; 2],
 }
 
 impl NormalMap {
     /// The map as one of its sprite's frames sees it.
-    pub fn frame(&self, cell: usize) -> Option<(&image::RgbaImage, [f32; 2])> {
+    pub fn frame(&self, cell: usize) -> Option<(&[image::RgbaImage], [f32; 2])> {
         Some((self.frames.get(cell)?, self.zero))
     }
 }
@@ -186,56 +215,17 @@ impl NormalMap {
 /// green for an `RG88`. A compressed x is centred a little low there, and ours follows.
 pub fn normal_map(archive: &mut Archive, name: &str, sprite: &Sprite) -> Option<NormalMap> {
     let texture = tex::parse_bytes(&archive.read(&format!("materials/{name}.tex")).ok()?).ok()?;
-    let mut image = tex::decode_rgba(&texture, tex::largest_mipmap(&texture).ok()?).ok()?;
-    for pixel in image.pixels_mut() {
-        let [r, g, _, a] = pixel.0;
-        pixel.0 = if texture.format == tex::Format::Rg88 { [r, g, 255, 255] } else { [a, g, r, 255] };
-    }
+    let two = texture.format == tex::Format::Rg88;
+    let levels = stored(&texture, |[r, g, _, a]| if two { [r, g, 255, 255] } else { [a, g, r, 255] })?;
     let compressed = matches!(texture.format, tex::Format::Dxt1 | tex::Format::Dxt3 | tex::Format::Dxt5);
-    #[expect(
-        clippy::cast_precision_loss,
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        reason = "fractions of a texture side, clamped to it"
-    )]
-    let part = |fraction: f32, side: u32| ((fraction * side as f32).round().max(0.0) as u32).min(side);
-    let frames = sprite.cells.iter().map(|&[x, y, width, height]| {
-        let (sheet_w, sheet_h) = image.dimensions();
-        let (width, height) = (part(width, sheet_w).max(1), part(height, sheet_h).max(1));
-        image::imageops::crop_imm(&image, part(x, sheet_w), part(y, sheet_h), width, height).to_image()
-    });
+    let frames = sprite.cells.iter().filter_map(|&cell| cut(&levels, cell));
     Some(NormalMap { frames: frames.collect(), zero: [if compressed { 0.965 } else { 1.0 }, 1.0] })
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "frame rects are texture pixel coordinates, bounds-checked against the sheet"
-)]
-fn cut(image: &image::RgbaImage, frame: &tex::Frame) -> Option<image::RgbaImage> {
-    let (x, y) = (frame.x.max(0.0) as u32, frame.y.max(0.0) as u32);
-    let (width, height) = (frame.width.max(0.0) as u32, frame.height.max(0.0) as u32);
-    if width == 0 || height == 0 || x + width > image.width() || y + height > image.height() {
-        return None;
-    }
-    Some(image::imageops::crop_imm(image, x, y, width, height).to_image())
-}
-
 fn to_pixmap(image: &image::RgbaImage) -> Option<Pixmap> {
-    remap(image, is_coverage_mask(image))
-}
-
-fn remap(image: &image::RgbaImage, mask: bool) -> Option<Pixmap> {
     let mut pixmap = Pixmap::new(image.width(), image.height())?;
     for (destination, source) in pixmap.pixels_mut().iter_mut().zip(image.pixels()) {
         let [r, g, b, a] = source.0;
-        let (r, g, b, a) = if mask {
-            // The shape is the luminance; the colour comes from the particle.
-            let coverage = luminance(r, g, b);
-            (255, 255, 255, coverage)
-        } else {
-            (r, g, b, a)
-        };
         // Both the archive and our own PNGs store straight alpha; tiny-skia
         // wants it premultiplied.
         *destination = PremultipliedColorU8::from_rgba(mul(r, a), mul(g, a), mul(b, a), a)?;
@@ -282,7 +272,7 @@ fn mul(channel: u8, alpha: u8) -> u8 {
 /// The name is all we get, but it is enough: Wallpaper Engine groups its stock
 /// sprites in directories (`particle/fog/`, `particle/nature/`) and the leaf
 /// names are descriptive, so the family reads straight off the path.
-pub fn stand_in(name: &str) -> Pixmap {
+fn stand_in(name: &str) -> image::RgbaImage {
     load(family(name))
 }
 
@@ -323,20 +313,13 @@ fn family(name: &str) -> &'static str {
     }
 }
 
-fn load(stem: &str) -> Pixmap {
+fn load(stem: &str) -> image::RgbaImage {
     let bytes = EMBEDDED
         .iter()
         .find(|(name, _)| *name == stem)
         .map_or(EMBEDDED[0].1, |(_, bytes)| *bytes);
-    decode_embedded(bytes).unwrap_or_else(|| {
-        // Only reachable if a checked-in PNG is corrupt, which the tests catch.
-        Pixmap::new(1, 1).unwrap_or_else(|| unreachable!("a 1x1 pixmap always allocates"))
-    })
-}
-
-fn decode_embedded(bytes: &[u8]) -> Option<Pixmap> {
-    let image = image::load_from_memory(bytes).ok()?;
-    to_pixmap(&image.to_rgba8())
+    // Only reachable if a checked-in PNG is corrupt, which the tests catch.
+    image::load_from_memory(bytes).map_or_else(|_| image::RgbaImage::new(1, 1), |image| image.to_rgba8())
 }
 
 #[cfg(test)]
@@ -350,22 +333,27 @@ mod tests {
         mean
     }
 
-    /// Clear pixels take the colour beside them, stay clear, and leave the drawn ones alone.
+    /// A stand-in as it is drawn.
+    fn drawn(name: &str) -> Pixmap {
+        still(stand_in(name)).frames.pop().expect("a stand-in is one image")
+    }
+
+    /// A cell keeps the copies its sheet is stored with, down to a pixel and not past it.
     #[test]
-    fn clear_pixels_take_the_nearest_colour() {
-        let mut image = image::RgbaImage::new(16, 16);
-        image.put_pixel(5, 5, image::Rgba([200, 40, 60, 255]));
-        fill_clear(&mut image);
-        assert_eq!(image.get_pixel(5, 5).0, [200, 40, 60, 255]);
-        assert!(image.enumerate_pixels().all(|(x, y, pixel)| (x, y) == (5, 5) || pixel.0 == [200, 40, 60, 0]));
+    fn a_cell_is_cut_from_every_stored_size() {
+        let level = |k: u32| image::RgbaImage::from_pixel(64 >> k, 32 >> k, image::Rgba([u8::try_from(k).unwrap_or(9), 0, 0, 255]));
+        let sheet: Levels = (0..6).map(level).collect();
+        let cell = cut(&sheet, [0.75, 0.5, 0.25, 0.5]).expect("a cell on the sheet");
+        let sizes: Vec<_> = cell.iter().map(|image| (image.dimensions(), image.get_pixel(0, 0)[0])).collect();
+        assert_eq!(sizes, [((16, 16), 0), ((8, 8), 1), ((4, 4), 2), ((2, 2), 3), ((1, 1), 4)]);
+        assert!(cut(&sheet, [0.75, 0.5, 0.5, 0.5]).is_none(), "a cell off the sheet");
     }
 
     #[test]
     fn every_embedded_sprite_decodes() {
         for (name, bytes) in EMBEDDED {
-            let pixmap = decode_embedded(bytes)
-                .unwrap_or_else(|| panic!("{name}.png failed to decode"));
-            assert!(pixmap.width() >= 32, "{name} is suspiciously small");
+            let image = image::load_from_memory(bytes).unwrap_or_else(|_| panic!("{name}.png failed to decode"));
+            assert!(image.width() >= 32, "{name} is suspiciously small");
         }
     }
 
@@ -374,7 +362,7 @@ mod tests {
         // The whole point of the calibration: a halo carries a specific amount
         // of light, and `halo_4` carries a quarter of what `halo` does.
         for (name, want) in [("particle/halo", 0.152), ("particle/halo_4", 0.040)] {
-            let got = mean_alpha(&stand_in(name));
+            let got = mean_alpha(&drawn(name));
             assert!((got - want).abs() < 0.02, "{name}: got {got}, want {want}");
         }
     }
@@ -386,14 +374,14 @@ mod tests {
         // it has to become *coverage* — white where the streak is, transparent
         // elsewhere — or a translucent system paints the sheet's black over
         // the frame instead of drawing a few streaks on it.
-        let rain = stand_in("particle/nature/rain1");
+        let rain = drawn("particle/nature/rain1");
         assert!((mean_alpha(&rain) - 0.006).abs() < 0.004, "coverage: {}", mean_alpha(&rain));
         assert!(is_white_under_coverage(&rain), "the colour must come from the particle");
     }
 
     #[test]
     fn fog_is_a_dim_cloud_rather_than_a_bright_disc() {
-        let fog = stand_in("particle/fog/fog1");
+        let fog = drawn("particle/fog/fog1");
         assert!((mean_alpha(&fog) - 0.052).abs() < 0.02, "coverage: {}", mean_alpha(&fog));
         assert!(is_white_under_coverage(&fog));
     }
@@ -412,7 +400,7 @@ mod tests {
         // `halo` carries real alpha, so nothing should be remapped: its mean
         // coverage stays at the measured 0.152 rather than becoming its
         // luminance, which for a white sprite would be 1.0.
-        let halo = stand_in("particle/halo");
+        let halo = drawn("particle/halo");
         assert!((mean_alpha(&halo) - 0.152).abs() < 0.02, "got {}", mean_alpha(&halo));
     }
 

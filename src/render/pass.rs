@@ -8,7 +8,7 @@
 //! identity transform. Effects whose vertex stage displaces geometry (some
 //! sway effects) are out of scope until one is found in the corpus.
 
-use anyhow::{Result, bail};
+use anyhow::{Context as _, Result, bail};
 use glow::HasContext;
 use std::collections::HashMap;
 
@@ -214,6 +214,31 @@ impl Target {
 /// Upload an RGBA image as a `CLAMP_TO_EDGE`, linearly filtered texture.
 pub fn upload_texture(gl: &glow::Context, image: &image::RgbaImage) -> Result<glow::Texture> {
     upload_with_wrap(gl, image, glow::CLAMP_TO_EDGE)
+}
+
+/// Upload an image with the smaller copies to draw it small from, each half the last; just the one if that is all there is.
+pub fn upload_levels(gl: &glow::Context, levels: &[image::RgbaImage]) -> Result<glow::Texture> {
+    let texture = upload_texture(gl, levels.first().context("a texture of no images")?)?;
+    if levels.len() < 2 {
+        return Ok(texture);
+    }
+    let mut last = 0;
+    for (level, image) in (0i32..).zip(levels) {
+        let (width, height) = (i32::try_from(image.width())?, i32::try_from(image.height())?);
+        let pixels = glow::PixelUnpackData::Slice(Some(image.as_raw()));
+        // Safety: `upload_texture` left the texture bound, and the slice is `width * height` RGBA bytes.
+        unsafe {
+            let format = gl_enum(glow::RGBA8);
+            gl.tex_image_2d(glow::TEXTURE_2D, level, format, width, height, 0, glow::RGBA, glow::UNSIGNED_BYTE, pixels);
+        }
+        last = level;
+    }
+    // Safety: as above.
+    unsafe {
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAX_LEVEL, last);
+        gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, gl_enum(glow::LINEAR_MIPMAP_LINEAR));
+    }
+    Ok(texture)
 }
 
 /// As `upload_texture`, but `REPEAT` — for the synthesized tiling noise

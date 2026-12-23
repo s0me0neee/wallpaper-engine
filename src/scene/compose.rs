@@ -1635,7 +1635,7 @@ pub fn prepare_static<'a>(
         omissions.extend(omissions_for(object));
 
         if is_particle(object) {
-            match static_particle(archive, assets, &canvas, &scene.general, object, anchor) {
+            match static_particle(archive, assets, &canvas, scene, object, anchor) {
                 Ok((mut item, unsupported)) => {
                     if spatial {
                         item.place.stand(eye.view * stands[index], eye.half_view);
@@ -1853,7 +1853,7 @@ fn static_particle<'a>(
     archive: &mut Archive,
     assets: Option<&Path>,
     canvas: &Canvas,
-    general: &model::General,
+    scene: &Scene,
     object: &'a Object,
     anchor: &Anchor,
 ) -> Result<(StaticParticle<'a>, Vec<String>)> {
@@ -1864,10 +1864,11 @@ fn static_particle<'a>(
         .to_string();
 
     let (origin_x, origin_y) = to_pixels(canvas, anchor.origin.x, anchor.origin.y);
-    let fov = general.perspectiveoverridefov.unwrap_or(PARTICLE_FOV).clamp(1.0, 179.0);
+    let fov = scene.general.perspectiveoverridefov.unwrap_or(PARTICLE_FOV).clamp(1.0, 179.0);
     let place = particle::Placement {
         origin_px: Vec2::new(origin_x, origin_y),
         depth: anchor.origin.z,
+        scene_px: to_pixels(canvas, 0.0, 0.0).into(),
         // What a parent tilts out of the canvas's plane is not followed; only its roll reaches here.
         turn: particle::Turn::new(Vec3 { z: anchor.roll, ..object.angles }, anchor.scale),
         eye: model::screen_of(canvas.ortho).1 / 2.0 / (fov.to_radians() / 2.0).tan(),
@@ -1882,6 +1883,7 @@ fn static_particle<'a>(
         ),
         alpha: object.alpha,
         overrides: object.instanceoverride.unwrap_or_default(),
+        tints_twice: scene.version < 5,
         seed: object.id.unsigned_abs(),
         max_sim_steps: particle::EXACT_SIM_STEPS,
     };

@@ -30,6 +30,9 @@ pub struct Sprite {
     pub size: (u32, u32),
     /// WE's `g_Overbright`: scales the colour, not the alpha.
     pub overbright: f32,
+    /// The most a colour comes to before its alpha is laid on: 1 where the frame is 8-bit, whose blending cuts what a shader
+    /// returns, and no limit in an HDR scene. 2988220000's fog, green 3.97 times over, is a faint teal.
+    pub ceiling: f32,
     pub refraction: Option<Refraction>,
 }
 
@@ -57,30 +60,38 @@ struct Instance {
     /// From the centre to the middle of the right edge, and of the bottom one.
     axes: [f32; 4],
     color: [f32; 4],
+    /// How much nearer than the centre the right and the bottom edge are, and where the camera's view starts.
+    depth: [f32; 4],
 }
 
-/// Three `vec4` attributes of four bytes each.
-const ATTRIBUTES: u32 = 3;
-const INSTANCE_STRIDE: i32 = 3 * 4 * 4;
+/// Four `vec4` attributes of four bytes each.
+const ATTRIBUTES: u32 = 4;
+const INSTANCE_STRIDE: i32 = 4 * 4 * 4;
 
 const VERTEX: &str = "#version 330 core\n\
     layout(location = 0) in vec2 a_Corner;\n\
     layout(location = 1) in vec4 i_Place;\n\
     layout(location = 2) in vec4 i_Axes;\n\
     layout(location = 3) in vec4 i_Color;\n\
+    layout(location = 4) in vec3 i_Depth;\n\
     uniform vec2 u_Target;\n\
     out vec2 v_TexCoord;\n\
     out vec4 v_Color;\n\
     flat out vec4 v_Tangents;\n\
     void main() {\n\
-        vec2 pixel = i_Place.xy + (i_Axes.xy * a_Corner.x + i_Axes.zw * a_Corner.y) * 2.0;\n\
+        vec2 corner = a_Corner * 2.0;\n\
+        // The corner's distance from the camera over the centre's, which narrows what is further off and clips what\n\
+        // is nearer than `i_Depth.z`.\n\
+        float left = 1.0 - dot(corner, i_Depth.xy);\n\
         v_TexCoord = vec2(a_Corner.x + 0.5, mix(i_Place.z, i_Place.w, a_Corner.y + 0.5));\n\
         v_Color = i_Color;\n\
         // `ComputeScreenRefractionTangents`: the particle's right and up as the view sees them, y up.\n\
         vec2 right = i_Axes.xy / max(length(i_Axes.xy), 1e-6);\n\
         vec2 up = -i_Axes.zw / max(length(i_Axes.zw), 1e-6);\n\
         v_Tangents = vec4(right.x, up.x, -right.y, -up.y);\n\
-        gl_Position = vec4(pixel / u_Target * 2.0 - 1.0, 0.0, 1.0);\n\
+        vec2 middle = i_Place.xy / u_Target * 2.0 - 1.0;\n\
+        vec2 reach = (i_Axes.xy * corner.x + i_Axes.zw * corner.y) / u_Target * 2.0;\n\
+        gl_Position = vec4(middle * left + reach, -i_Depth.z, left);\n\
     }\n";
 
 const FRAGMENT: &str = "#version 330 core\n\
@@ -95,6 +106,7 @@ const FRAGMENT: &str = "#version 330 core\n\
     uniform vec2 u_NormalZero;\n\
     uniform float u_Amount;\n\
     uniform float u_Overbright;\n\
+    uniform float u_Ceiling;\n\
     uniform int u_Refract;\n\
     void main() {\n\
         vec4 texel = texture(u_Sprite, clamp(v_TexCoord, 0.0, 1.0));\n\
@@ -107,7 +119,8 @@ const FRAGMENT: &str = "#version 330 core\n\
             bend = v_Tangents.xz * bend.x + v_Tangents.yw * bend.y;\n\
             color *= texture(u_Frame, gl_FragCoord.xy / u_Target + bend * u_Amount * map.z * v_Color.a).rgb;\n\
         }\n\
-        o_Color = vec4(color * alpha, alpha);\n\
+        alpha = min(alpha, u_Ceiling);\n\
+        o_Color = vec4(min(color, vec3(u_Ceiling)) * alpha, alpha);\n\
     }\n";
 
 pub fn compile(gl: &glow::Context) -> Result<Particles> {
@@ -314,6 +327,7 @@ fn shade(gl: &glow::Context, particles: &Particles, sprite: &Sprite, behind: boo
         gl.uniform_1_i32(gl.get_uniform_location(handle, "u_Refract").as_ref(), i32::from(refraction.is_some()));
         gl.uniform_1_f32(gl.get_uniform_location(handle, "u_Amount").as_ref(), amount);
         gl.uniform_1_f32(gl.get_uniform_location(handle, "u_Overbright").as_ref(), sprite.overbright);
+        gl.uniform_1_f32(gl.get_uniform_location(handle, "u_Ceiling").as_ref(), sprite.ceiling);
         gl.uniform_2_f32(gl.get_uniform_location(handle, "u_NormalZero").as_ref(), zero[0], zero[1]);
     }
 }
@@ -362,13 +376,17 @@ fn build(
         let additive = matches!(item.blend, crate::scene::model::Blend::Add);
         let start = instances.len();
         let shape = &item.shape;
-        let down = shape.down_of(sprite);
+        let (down, nearer) = (shape.down_of(sprite), shape.nearer_of(sprite));
         instances.push(Instance {
             place: [shape.center.x, shape.center.y, shape.rows.0, shape.rows.1],
             axes: [shape.right.x, shape.right.y, down.x, down.y],
             color: [item.color.x, item.color.y, item.color.z, item.weight.clamp(0.0, 1.0) * alpha],
+            depth: [nearer.x, nearer.y, shape.cut, 0.0],
         });
-        grow(&mut bounds, shape.center, shape.right.abs() + down.abs());
+        // The nearest corner is the one furthest out; one at the camera or past it could be anywhere.
+        let left = 1.0 - nearer.x.abs() - nearer.y.abs();
+        let reach = if left > shape.cut.max(1e-3) { (shape.right.abs() + down.abs()) / left } else { Vec2::splat(1e6) };
+        grow(&mut bounds, shape.center, reach);
         match batches.last_mut() {
             Some(open) if open.sprite == item.sprite && open.additive == additive => open.count += 1,
             _ => batches.push(Batch { sprite: item.sprite, additive, start, count: 1 }),
@@ -419,7 +437,7 @@ mod tests {
     }
 
     fn square(center: Vec2, half: f32) -> Shape {
-        Shape { center, right: Vec2::new(half, 0.0), down: Vec2::new(0.0, half), rows: (0.0, 1.0), aspect: true }
+        Shape { center, right: Vec2::new(half, 0.0), down: Vec2::new(0.0, half), nearer: Vec2::ZERO, cut: 0.0, rows: (0.0, 1.0), aspect: true }
     }
 
     #[test]

@@ -57,7 +57,7 @@ pub struct Skin {
 pub fn build(gl: &glow::Context, puppet: &Puppet, texture: &RgbaImage, size: (u32, u32)) -> Result<Skin> {
     let program = pass::compile_program(gl, VERTEX, FRAGMENT)?;
     let target = Target::new(gl, size.0, size.1)?;
-    let texture = pass::upload_texture(gl, texture)?;
+    let texture = super::mesh::upload_texture(gl, texture, false)?;
     let uvs: Vec<f32> = puppet.vertices.iter().flat_map(|vertex| [vertex.u, vertex.v]).collect();
     let index_count = i32::try_from(puppet.triangles.len())?;
     // Safety: plain buffer and vertex-array setup on the current context; every slice outlives its upload.

@@ -393,6 +393,9 @@ pub struct Scene {
     pub general: General,
     #[serde(default)]
     pub objects: Vec<Object>,
+    /// Of the editor's scene format; 5 is the newest, and the oldest name none.
+    #[serde(default)]
+    pub version: u32,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -773,14 +776,15 @@ pub struct InstanceOverride {
     pub lifetime: f32,
     #[serde(default = "one")]
     pub alpha: f32,
-    /// Multiplies the particle's colour, and goes well past 1: `scene_example8`
-    /// drives its orange snow at 10, which is what turns a dim sprite into an
-    /// ember. Applied after `colorn`, so it scales the override too.
+    /// Parsed for the record: WE draws a particle no differently for it (plan.md §4.42).
     #[serde(default = "one")]
     pub brightness: f32,
-    /// A normalised RGB that replaces whatever colour the preset would pick.
+    /// A normalised RGB the preset's own colour is moved to, and its others by as much (`particle::Dye`).
     #[serde(default)]
     pub colorn: Option<Vec3>,
+    /// The same out of 255, as scenes without a `version` write it (1416262313's three fogs, 1467733347's fires).
+    #[serde(default)]
+    pub color: Option<Vec3>,
     /// Control point offsets this instance overrides, by the point's own id,
     /// as gathered by `gather_control_points`. Local to the system, like the
     /// preset's own `controlpoint.offset` they replace — see plan.md §4.27 for
@@ -804,8 +808,17 @@ impl Default for InstanceOverride {
             alpha: 1.0,
             brightness: 1.0,
             colorn: None,
+            color: None,
             controlpoints: [None; CONTROL_POINTS],
         }
+    }
+}
+
+impl InstanceOverride {
+    /// `colorn`, or the older `color`.
+    pub fn colour(&self) -> Option<Vec3> {
+        let part = |v: f32| v / 255.0;
+        self.colorn.or_else(|| self.color.map(|c| Vec3 { x: part(c.x), y: part(c.y), z: part(c.z) }))
     }
 }
 

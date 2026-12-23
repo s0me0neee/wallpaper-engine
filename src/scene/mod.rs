@@ -11,6 +11,7 @@ pub mod puppet;
 pub mod render;
 pub mod script;
 pub mod scripting;
+mod simplex;
 pub mod sprite;
 pub mod text;
 pub mod video;
