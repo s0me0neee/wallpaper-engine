@@ -206,7 +206,7 @@ const WIDEST_EFFECT: f32 = 8192.0;
     clippy::cast_precision_loss,
     reason = "layer sides of at most a few thousand px, scaled and rounded"
 )]
-fn effect_size(pixels: (u32, u32), texel_scale: (f32, f32)) -> Option<((u32, u32), (f32, f32))> {
+pub(super) fn effect_size(pixels: (u32, u32), texel_scale: (f32, f32)) -> Option<((u32, u32), (f32, f32))> {
     let axis = |side: u32, scale: f32| -> (u32, f32) {
         let authored = side as f32 * scale;
         if authored > WIDEST_EFFECT {
@@ -881,12 +881,14 @@ fn static_composition<'a>(
 
 /// Where a text layer lands: hung from its origin, with its published `size · scale` for the least its raster
 /// covers. The glyphs follow `pointsize`, scaled like the rest of the layer (`text::draw`).
-fn text_frame(canvas: &Canvas, anchor: &Anchor) -> text::Frame {
+fn text_frame(canvas: &Canvas, object: &Object, anchor: &Anchor) -> text::Frame {
+    let texel_scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
     text::Frame {
         anchor: to_pixels(canvas, anchor.origin.x, anchor.origin.y),
         unit: ((anchor.scale.x * canvas.scale).abs(), (anchor.scale.y * canvas.scale).abs()),
         flip: (anchor.scale.x < 0.0, anchor.scale.y < 0.0),
         roll: anchor.roll,
+        texel_scale: model::visible_effects(object).next().map(|_| texel_scale),
     }
 }
 
@@ -898,7 +900,7 @@ fn static_text<'a>(
     object: &'a Object,
     anchor: &Anchor,
 ) -> Result<StaticImage<'a>, String> {
-    let frame = text_frame(canvas, anchor);
+    let frame = text_frame(canvas, object, anchor);
     let drawn = text::render(archive, assets, object, &frame)?;
     Ok(StaticImage {
         object,
@@ -914,7 +916,7 @@ fn static_text<'a>(
         roll: anchor.roll,
         // `text::draw` turns its glyphs itself.
         flip: (false, false),
-        effect: None,
+        effect: drawn.effect,
     })
 }
 

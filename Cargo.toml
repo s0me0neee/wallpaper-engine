@@ -65,6 +65,7 @@ ab_glyph = "0.2.32"
 fontdb = "0.24.0"
 serde_json_lenient = "0.2"
 glsl-lang-pp = { version = "0.8", features = ["full"] }
+rustybuzz = "0.20"
 
 # CGL has no true surfaceless or pbuffer surface, only a window's; these three
 # build the one never-shown NSWindow the headless GL context attaches to

@@ -1441,7 +1441,7 @@ fn static_scene_effects(static_scene: Option<&compose::StaticScene<'_>>) -> usiz
 /// effect resolution, the authored size, and the compositor fits its output into the rect on screen.
 fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i RgbaImage, (f32, f32)) {
     match &layer.effect {
-        Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. }) => (image, *scale),
+        Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Text { .. }) => (image, *scale),
         _ => (&layer.image, layer.texel_scale),
     }
 }
@@ -2540,7 +2540,10 @@ fn refresh_one(
             let drawn = text::draw(style, wanted, frame);
             shown.clone_from(wanted);
             let rect = rect_of(drawn.left, drawn.top, &drawn.image);
-            Ok(Some(Refreshed::Image(drawn.image, rect)))
+            let image = drawn.effect.filter(|_| layer.chain.is_some()).map_or(drawn.image, |(image, _)| image);
+            let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
+            let (rect, _) = spread_rect(rect, image.dimensions(), spread);
+            Ok(Some(Refreshed::Image(image, rect)))
         }
         LiveKind::Video { video, gpu: Some(_), .. } => {
             let frame = video::next_frame(video, time).with_context(|| format!("playing {}'s video", layer.name))?;
