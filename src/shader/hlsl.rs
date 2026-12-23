@@ -57,7 +57,22 @@ pub fn relax(source: &str) -> String {
         types.extend(declared_types(chunk));
         out.push_str(&relax_chunk(chunk, &types, &signatures));
     }
-    out
+    redefined_macros(&out)
+}
+
+/// A macro defined again takes its new meaning in HLSL, with a warning; to GLSL it is an error. The oscilloscope of
+/// 3358871872 defines `thickFactor`, and once more where the sound drives it.
+fn redefined_macros(source: &str) -> String {
+    static DEFINE: OnceLock<Regex> = OnceLock::new();
+    #[expect(clippy::unwrap_used, reason = "fixed literal pattern")]
+    let define = DEFINE.get_or_init(|| Regex::new(r"(?m)^[ \t]*#[ \t]*define[ \t]+(\w+)").unwrap());
+    let mut seen = HashSet::new();
+    define
+        .replace_all(source, |caps: &regex::Captures| {
+            let again = !seen.insert(caps[1].to_string());
+            if again { format!("#undef {}\n{}", &caps[1], &caps[0]) } else { caps[0].to_string() }
+        })
+        .into_owned()
 }
 
 fn relax_chunk(
@@ -1537,6 +1552,12 @@ fn splice(source: &str, mut replacements: Vec<(usize, usize, String)>) -> String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_macro_may_be_defined_again() {
+        let relaxed = relax("#define K 1.0\n#if SOUND\n#define K 2.0\n#endif\n#define KEY 3.0\n");
+        assert_eq!(relaxed, "#define K 1.0\n#if SOUND\n#undef K\n#define K 2.0\n#endif\n#define KEY 3.0\n");
+    }
 
     #[test]
     fn a_fade_to_an_edge_of_no_width_keeps_its_direction() {
