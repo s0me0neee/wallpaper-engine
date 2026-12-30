@@ -4,6 +4,7 @@
 //! the filesystem beyond opening that archive.
 
 pub mod compose;
+pub mod film;
 pub mod light;
 pub mod made;
 pub mod mesh;

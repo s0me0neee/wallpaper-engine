@@ -53,7 +53,7 @@ enum Command {
     Shaders(ShadersArgs),
     /// Open a live window playing a scene's effect chain in real time.
     Simulate(SimulateArgs),
-    /// Play a scene as the desktop background until interrupted.
+    /// Play a scene or video as the desktop background until interrupted.
     Desktop(SimulateArgs),
 }
 
@@ -641,21 +641,26 @@ fn run_export(args: &ExportArgs) -> Result<()> {
     }
 }
 
-/// Play a scene wallpaper live: in a window, or as the desktop background.
+/// What a wallpaper plays live as, and the archive it reads from: a scene, or a video as a scene of one layer.
+fn playable(project: &Project, assets: Option<PathBuf>) -> Result<(pkg::Archive, scene::model::Scene)> {
+    if project.kind == Kind::Video {
+        return Ok((pkg::Archive::empty(), scene::film::load(project::require_entry(project)?)?));
+    }
+    let mut archive = pkg::Archive::open(project::require_package(project)?)?;
+    archive.set_fallback(assets);
+    let scene = scene::made::load(&mut archive, &project.properties)?;
+    Ok((archive, scene))
+}
+
+/// Play a scene or video wallpaper live: in a window, or as the desktop background.
 fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
     let project = project::load(&args.wallpaper)?;
-    if project.kind != Kind::Scene {
-        bail!("only Scene wallpapers can be simulated (this one is {})", project.kind);
-    }
     if let Some(reason) = unsupported_reason(&project) {
         bail!("cannot simulate {}: {reason}", project::display_name(&project));
     }
 
-    let package = project::require_package(&project)?;
-    let mut archive = pkg::Archive::open(package)?;
     let assets = we_assets(args.we_assets.as_ref());
-    archive.set_fallback(assets.clone());
-    let mut scene = scene::made::load(&mut archive, &project.properties)?;
+    let (mut archive, mut scene) = playable(&project, assets.clone())?;
 
     // `SIMULATE_CLOCK` (Unix seconds) pins the scripts' wall clock, to match a capture taken then.
     let epoch_ms = std::env::var("SIMULATE_CLOCK").ok().and_then(|value| value.parse::<f64>().ok()).map(|seconds| seconds * 1000.0);

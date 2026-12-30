@@ -597,6 +597,9 @@ pub struct Object {
     /// Path to a model JSON, for image layers.
     #[serde(default)]
     pub image: Option<String>,
+    /// The film the layer shows instead, and the sound with it: a video wallpaper's (`scene::film`).
+    #[serde(skip)]
+    pub film: Option<super::film::Film>,
     /// What fills the texture slots of that model's material on this layer alone.
     #[serde(default)]
     pub instance: Option<EffectPass>,

@@ -89,7 +89,8 @@ pub fn read_header<R: Read + io::Seek>(reader: &mut Reader<R>) -> Result<Package
 /// most of a gigabyte, so it reads them on demand rather than unpacking the
 /// whole thing to a temporary directory first.
 pub struct Archive {
-    file: BufReader<File>,
+    /// `None` for one with nothing in it (`Archive::empty`).
+    file: Option<BufReader<File>>,
     blob_start: u64,
     total: u64,
     index: HashMap<String, Entry>,
@@ -100,6 +101,11 @@ pub struct Archive {
 }
 
 impl Archive {
+    /// One that holds nothing, for a wallpaper that is no package.
+    pub fn empty() -> Self {
+        Archive { file: None, blob_start: 0, total: 0, index: HashMap::new(), fallback: None }
+    }
+
     pub fn open(path: &Path) -> Result<Self> {
         let file = File::open(path).with_context(|| format!("opening {}", path.display()))?;
         let total = file.metadata()?.len();
@@ -118,7 +124,7 @@ impl Archive {
             .collect();
 
         Ok(Archive {
-            file: reader.into_inner(),
+            file: Some(reader.into_inner()),
             blob_start,
             total,
             index,
@@ -165,7 +171,7 @@ impl Archive {
         }
 
         let length = (entry.length as usize).min(limit);
-        let mut reader = Reader::new(&mut self.file);
+        let mut reader = Reader::new(self.file.as_mut().context("the package is empty")?);
         reader.seek_to(start)?;
         let mut buffer = vec![0u8; length];
         reader.into_inner().read_exact(&mut buffer)?;

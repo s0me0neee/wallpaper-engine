@@ -381,6 +381,10 @@ fn first_frame(source: &Source, size: (u32, u32)) -> Result<RgbaImage> {
 
 /// Resolve an object's texture through the model and material indirection.
 fn layer_texture(archive: &mut Archive, object: &Object) -> Result<Option<LayerTexture>> {
+    if let Some(film) = &object.film {
+        let image = first_frame(&film.source, film.size)?;
+        return Ok(Some(LayerTexture { image, puppet: None, blend: Blend::Over, video: Some(film.source.clone()) }));
+    }
     let Some(model_path) = object.image.as_deref() else {
         return Ok(None);
     };
@@ -1723,7 +1727,7 @@ pub fn prepare_static<'a>(
                 items.push(StaticItem::Image(item));
                 continue;
             }
-            if !archive.contains(object.image.as_deref().unwrap_or_default()) {
+            if object.film.is_none() && !archive.contains(object.image.as_deref().unwrap_or_default()) {
                 omissions.push(format!(
                     "{}: layer skipped, {} is not in the package",
                     model::label(object),

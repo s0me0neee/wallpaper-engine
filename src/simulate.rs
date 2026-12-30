@@ -12,9 +12,10 @@
 //!
 //! The decode/compile/parse groundwork (`compose::prepare_static`,
 //! `render::prepare_effect_chain`) happens once when the window opens; only the
-//! per-frame work above repeats. Nothing else Wallpaper Engine feeds a shader —
-//! mouse position, system audio, time of day, now-playing media — is wired up
-//! yet; see plan.md.
+//! per-frame work above repeats. Scripts, the pointer, the song that is playing
+//! and what the machine sounds like reach it each frame too, and `sound.rs`
+//! plays the wallpaper's own music beside it. A video wallpaper is a scene of
+//! one layer here (`scene::film`).
 
 use crate::audio::Ear;
 use crate::export::ffmpeg::Source;
@@ -88,6 +89,7 @@ pub fn run(
     let sounds = Sounds::open(archive, scene, pacing.volume);
     let mut app = App {
         title: title.to_string(),
+        failed: None,
         archive,
         scene,
         assets: assets.map(Path::to_path_buf),
@@ -104,11 +106,14 @@ pub fn run(
         ear: None,
         sounds,
     };
-    event_loop.run_app(&mut app).context("running the simulator window")
+    event_loop.run_app(&mut app).context("running the simulator window")?;
+    app.failed.map_or(Ok(()), |error| Err(error).context("opening the simulator window"))
 }
 
 struct App<'a> {
     title: String,
+    /// Why the window never opened.
+    failed: Option<anyhow::Error>,
     archive: &'a mut Archive,
     scene: &'a Scene,
     assets: Option<PathBuf>,
@@ -148,6 +153,11 @@ impl Sounds {
         let mut objects = Vec::new();
         let mut tracks = Vec::new();
         for (index, object) in scene.objects.iter().enumerate() {
+            if let Some(film) = object.film.as_ref().filter(|film| film.sound) {
+                objects.push(index);
+                let period = (film.seconds > 0.0).then_some(film.seconds);
+                tracks.push(Track { files: vec![film.source.clone()], order: Order::Loop, period });
+            }
             let Some(files) = &object.sound else { continue };
             let files = files.iter().filter_map(|file| Some(Source::Held(archive.read(file).ok()?.into()))).collect();
             let order = match object.playbackmode.as_deref() {
@@ -178,7 +188,8 @@ impl Sounds {
                 0 if seen && !paused => sound::State::Plays,
                 _ => sound::State::Waits,
             };
-            let volume = volume * self.volume;
+            // A video's sound goes by the setting itself, and what a scene plays by its square (both recorded).
+            let volume = if object.film.is_some() { self.volume.sqrt() } else { volume * self.volume };
             Wish { volume, state, starts }
         };
         self.player.wish(self.objects.iter().map(wish).collect());
@@ -3009,7 +3020,7 @@ impl ApplicationHandler for App<'_> {
                 self.state = Some(state);
             }
             Err(error) => {
-                eprintln!("Error: opening the simulator window\nCaused by: {error:#}");
+                self.failed = Some(error);
                 event_loop.exit();
             }
         }

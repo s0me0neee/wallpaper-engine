@@ -3,7 +3,7 @@
 //! A `.tex` with flag 32 (`TextureFlags_Video` in linux-wallpaperengine) holds
 //! an mp4 in place of pixels: its single "mipmap" is the whole file. Scenes use
 //! it for a moving background or an overlay, and it plays on a loop against the
-//! scene clock. libav reads it straight from memory, and a `scale,format=rgba`
+//! scene clock. So does a video wallpaper (`scene::film`). libav reads it straight from memory or from disk, and a `scale,format=rgba`
 //! filter graph turns each frame into the layer's pixels at the layer's size,
 //! so nothing larger than the layer is ever copied off the decoder.
 
