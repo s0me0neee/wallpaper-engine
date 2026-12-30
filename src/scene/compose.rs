@@ -626,11 +626,12 @@ impl Cursor {
         Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)), last: pointer, held: false }
     }
 
-    /// The cursor `dt` seconds on, with the pointer at `pointer` by now. The parallax comes after it, slower for a longer
-    /// `cameraparallaxdelay`; that it closes in by a like share of the way in every such time is a guess.
+    /// The cursor `dt` seconds on, with the pointer at `pointer` by now. The parallax comes after it by a share of the way that
+    /// is left, slower for a longer `cameraparallaxdelay`: at once for none, and never for 3 (recorded, plan.md §4.50).
     pub fn follow(self, general: &model::General, pointer: [f32; 2], dt: f32) -> Self {
         let there = Cursor::at(general, pointer);
-        let share = if general.cameraparallaxdelay > 0.0 { 1.0 - (-dt.max(0.0) / general.cameraparallaxdelay).exp() } else { 1.0 };
+        let rate = 10.0 * (1.0 - general.cameraparallaxdelay / 3.0);
+        let share = if general.cameraparallaxdelay > 0.0 { (rate * dt).clamp(0.0, 1.0) } else { 1.0 };
         let near = |from: f32, to: f32| if (to - from).abs() < 1e-5 { to } else { from + (to - from) * share };
         let focus = [near(self.focus[0], there.focus[0]), near(self.focus[1], there.focus[1])];
         Cursor { focus, last: self.pointer, ..there }
@@ -2417,8 +2418,9 @@ mod tests {
         };
         let now = Cursor::default().follow(&general(0.0), [1.0, 0.5], 0.01);
         assert_eq!((now.focus, now.pointer, now.last), ([0.75, 0.5], [1.0, 0.5], [0.5, 0.5]));
-        let slow = Cursor::default().follow(&general(2.0), [1.0, 0.5], 0.5);
-        assert!(slow.focus[0] > 0.5 && slow.focus[0] < 0.6, "{:?}", slow.focus);
+        let slow = Cursor::default().follow(&general(2.0), [1.0, 0.5], 0.03);
+        assert!((slow.focus[0] - 0.525).abs() < 1e-4, "{:?}", slow.focus);
+        assert_eq!(Cursor::default().follow(&general(3.0), [1.0, 0.5], 0.5).focus, [0.5, 0.5]);
         let there = (0..2000).fold(slow, |cursor, _| cursor.follow(&general(2.0), [1.0, 0.5], 0.016));
         assert_eq!((there.focus, there.last), ([0.75, 0.5], [1.0, 0.5]), "and comes to rest");
     }

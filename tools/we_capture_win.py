@@ -213,12 +213,17 @@ def hold_cursor(recorder, target):
     return moves
 
 
-def watch_cursor(recorder, hwnd, path):
-    """Write the cursor's place in the window, `seconds,x,y`, whenever it moves, until the recording ends."""
+def watch_cursor(recorder, hwnd, path, moves=()):
+    """Write the cursor's place in the window, `seconds,x,y`, whenever it moves, until the recording ends.
+
+    `moves` are places to put it at, `(seconds, x, y)`, soonest first."""
+    moves = list(moves)
     (left, top), (right, bottom) = window_point(hwnd, (0, 0)), window_point(hwnd, (1, 1))
     began, last = time.monotonic(), None
     with open(path, "w") as out:
         while recorder.poll() is None:
+            if moves and time.monotonic() - began >= moves[0][0]:
+                user32.SetCursorPos(*window_point(hwnd, moves.pop(0)[1:]))
             now = cursor_pos()
             if now != last:
                 last = now
@@ -325,10 +330,13 @@ def capture(wallpaper, args):
         time.sleep(0.05)
     time.sleep(args.lead)
     home, moves = cursor_pos(), 0
-    if parallax and not args.free_cursor:
+    if parallax and not args.free_cursor and not args.moves:
         user32.SetCursorPos(*window_point(hwnd, args.cursor))  # before the switch, so WE never sees it elsewhere
     open_wallpaper(args, project, size, log)
-    if parallax and args.free_cursor:
+    if args.moves:
+        watch_cursor(recorder, hwnd, args.out / f"{ident}.cursor.csv", args.moves)
+        user32.SetCursorPos(*home)
+    elif parallax and args.free_cursor:
         watch_cursor(recorder, hwnd, args.out / f"{ident}.cursor.csv")
     elif parallax:
         moves = hold_cursor(recorder, window_point(hwnd, args.cursor))
@@ -400,6 +408,8 @@ def main():
                         help="record parallax scenes without moving the cursor, logging where it was")
     parser.add_argument("--cursor", default="0.5,0.5",
                         help="where a parallax scene's cursor is parked, as fractions of the window")
+    parser.add_argument("--moves", default="",
+                        help="put the cursor at places in the window at times after the switch, `seconds:x,y;...`")
     parser.add_argument("--lead-in", default="beach",
                         help="wallpaper shown before each switch: a directory, workshop id, or WE default project")
     parser.add_argument("--lead", type=float, default=1.0, help="seconds of lead-in recorded before the switch")
@@ -425,6 +435,7 @@ def main():
     args.lead_in = args.lead_in / "project.json"
     args.max = tuple(int(v) for v in args.max.split("x"))
     args.cursor = tuple(float(v) for v in args.cursor.split(","))
+    args.moves = [tuple(float(v) for v in move.replace(":", ",").split(",")) for move in args.moves.split(";") if move]
     args.out.mkdir(parents=True, exist_ok=True)
 
     config = args.we / "config.json"
