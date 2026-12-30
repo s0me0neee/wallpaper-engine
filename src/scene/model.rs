@@ -1185,6 +1185,11 @@ pub struct EffectFbo {
     pub name: String,
     #[serde(default = "one")]
     pub scale: f32,
+    /// The longer side at most, in place of `scale`: the simulations of `cursorripple` and `fluidsimulation`.
+    #[serde(default)]
+    pub fit: Option<u32>,
+    #[serde(default)]
+    pub format: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -1212,6 +1217,19 @@ pub struct EffectDefinitionPass {
     /// `blur`'s binds `previous` at slot 2.
     #[serde(default)]
     pub bind: Vec<EffectBind>,
+    /// Combos the effect must have for this pass to run, any one of the sets. The scene has an entry for it all the same.
+    #[serde(default)]
+    pub conditions: Vec<std::collections::BTreeMap<String, i64>>,
+}
+
+impl EffectDefinitionPass {
+    /// Whether an effect with these passes runs this one: `fluidsimulation` makes its normals only for `LIGHTING`.
+    pub fn runs(&self, passes: &[EffectPass]) -> bool {
+        let chosen = |(name, value): (&String, &i64)| {
+            passes.iter().find_map(|pass| pass.combos.get(name)?.as_i64()).unwrap_or(0) == *value
+        };
+        self.conditions.is_empty() || self.conditions.iter().any(|set| set.iter().all(chosen))
+    }
 }
 
 /// One entry of a pass's `bind` list. `name` is either `"previous"` — the

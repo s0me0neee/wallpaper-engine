@@ -34,6 +34,8 @@ pub fn headers() -> HashMap<String, String> {
         ("common_blending.h", include_str!("glsl/common_blending.glsl")),
         ("common_blur.h", include_str!("glsl/common_blur.glsl")),
         ("common_composite.h", include_str!("glsl/common_composite.glsl")),
+        ("common_pbr.h", include_str!("glsl/common_pbr.glsl")),
+        ("common_pbr_2.h", include_str!("glsl/common_pbr.glsl")),
         ("common_vertex.h", include_str!("glsl/common_vertex.glsl")),
         (
             "common_perspective.h",

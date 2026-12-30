@@ -219,17 +219,20 @@ struct Pointer {
     /// What shaders and the camera's parallax make of it, and when that was last worked out.
     cursor: compose::Cursor,
     clock: f32,
+    /// Whether its button is down.
+    held: bool,
 }
 
 impl Pointer {
     fn new(scene: &Scene) -> Self {
-        Pointer { at: compose::pinned_cursor(), cursor: compose::Cursor::of(scene), clock: 0.0 }
+        Pointer { at: compose::pinned_cursor(), cursor: compose::Cursor::of(scene), clock: 0.0, held: std::env::var_os("SIMULATE_CLICK").is_some() }
     }
 
     /// Let the parallax follow it until `time`, and tell the chains and the particles where it is.
     fn follow(&mut self, scene: &Scene, static_scene: &compose::StaticScene<'_>, layers: &mut [LiveLayer], time: f32) {
         let pointer = self.at.map_or(self.cursor.pointer, |(x, y)| [x, y]);
-        let cursor = self.cursor.follow(&scene.general, pointer, time - self.clock);
+        let step = time - self.clock;
+        let cursor = compose::Cursor { held: self.held, ..self.cursor.follow(&scene.general, pointer, step) };
         self.clock = time;
         let moved = cursor != std::mem::replace(&mut self.cursor, cursor);
         let place = self.at.zip(scene.general.orthographic).map(|((x, y), canvas)| {
@@ -242,6 +245,10 @@ impl Pointer {
         for layer in layers {
             if let LiveKind::Particle { placement, .. } | LiveKind::ParticleGpu { placement, .. } = &mut layer.kind {
                 placement.pointer = place;
+            }
+            // At a pinned time no frame is any time after another.
+            if let Some(chain) = layer.chain.as_ref().filter(|_| step > 0.0 && std::env::var_os("SIMULATE_TIME").is_none()) {
+                chain.step.set(step);
             }
             if let Some(chain) = layer.chain.as_ref().filter(|_| moved) {
                 chain.cursor.set(cursor);
@@ -1587,7 +1594,7 @@ impl App<'_> {
                     archive,
                     headers,
                     object,
-                    render::ChainBase { image, texel_scale, object, room },
+                    render::ChainBase { image, texel_scale, object, room, shown: last_size(item, static_scene) },
                     target_format(static_scene.hdr),
                     &mut omissions,
                 )
@@ -1672,11 +1679,22 @@ fn static_scene_effects(static_scene: Option<&compose::StaticScene<'_>>) -> usiz
     })
 }
 
+/// What size a composition layer's last pass draws at, when its others are not that size (`render::ChainBase::shown`). On a
+/// picture the difference does not show (twelve scenes, 0.1 dB at most), and most lie between pixels, where it would blur.
+fn last_size(item: &StaticItem, scene: &compose::StaticScene<'_>) -> Option<(u32, u32)> {
+    match item {
+        StaticItem::Image(layer) if layer.composition && layer.effect.is_some() && !scene.sources.contains(&layer.object.id) => {
+            Some(layer.image.dimensions())
+        }
+        _ => None,
+    }
+}
+
 /// The pixels a layer's chain starts from, and their texel scale: a still layer's chain runs at WE's own
 /// effect resolution, the authored size, and the compositor fits its output into the rect on screen.
 fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i RgbaImage, (f32, f32)) {
     match &layer.effect {
-        Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Text { .. }) => (image, *scale),
+        Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Text { .. } | LiveKind::Composition { .. }) => (image, *scale),
         _ => (&layer.image, layer.texel_scale),
     }
 }
@@ -1703,6 +1721,8 @@ fn layer_textures(gl: &glow::Context, image: Option<&RgbaImage>, kind: &mut Live
     }
     Ok(match image {
         Some(image) if matches!(kind, LiveKind::Image) => Some(LayerTextures::once(gl, image)?),
+        // What it shows is its region, or what its chain made of that.
+        Some(_) if matches!(kind, LiveKind::Composition { .. }) => Some(LayerTextures::once(gl, &RgbaImage::new(1, 1))?),
         // Drawn into in place every frame, so one texture is the whole ring.
         Some(image) if let LiveKind::Puppet { skin, .. } = kind => {
             Some(LayerTextures { ring: vec![skin.target.texture], next: 0, size: image.dimensions() })
@@ -1738,7 +1758,8 @@ fn image_kind(
     }
     if layer.composition {
         // As deep as the frame it copies: clamped to white, an HDR scene has nothing left to bloom.
-        let region = pass::Target::with_format(gl, layer.image.width(), layer.image.height(), target_format(scene.general.hdr))
+        let (width, height) = layer.effect.as_ref().map_or(&layer.image, |(image, _)| image).dimensions();
+        let region = pass::Target::with_format(gl, width, height, target_format(scene.general.hdr))
             .with_context(|| format!("allocating {label}'s region"))?;
         let isolated = layer.object.copy_background == Some(false);
         return Ok(LiveKind::Composition { region, isolated, members: Vec::new() });
@@ -2133,10 +2154,22 @@ fn layer_output(
     if let Some(place) = place {
         chain.unproject.set(from_canvas(Placement { rect: mirrored(place.rect, place.flip), ..place }, chain.spread, state.content_size));
     }
+    if chain.remembers() && !layer.drawn.get() && std::env::var_os("SIMULATE_DUMP").is_some() {
+        // A dump is of one moment, and what this shows there is made of the frames before.
+        for past in (1..=PAST_FRAMES).rev() {
+            let then = time - f32::from(past) * chain.step.get();
+            if then > 0.0 {
+                chain.render_with(&state.gl, base, finished, &uniforms, then)?;
+            }
+        }
+    }
     chain.render_with(&state.gl, base, finished, &uniforms, time)?;
     layer.drawn.set(true);
     Ok(chain.output().map(|output| skinned(state, layer, output)))
 }
+
+/// How many frames a dump draws first of an effect that builds on its last frame: five seconds of them.
+const PAST_FRAMES: u16 = 300;
 
 /// A layer's processed pixels as they go on the canvas: a puppet's drawn through its mesh, any other's as they are.
 fn skinned(state: &State, layer: &LiveLayer, processed: glow::Texture) -> glow::Texture {
@@ -3020,6 +3053,7 @@ impl ApplicationHandler for App<'_> {
                 }
             }
             WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
+                self.pointer.held = state.is_pressed();
                 if let Some(scripted) = &mut self.scripted {
                     scripted.button.pressed |= state.is_pressed();
                     scripted.button.released |= !state.is_pressed();

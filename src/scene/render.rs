@@ -215,7 +215,7 @@ fn run_layer_chain(
 ) -> Result<(RgbaImage, Vec<String>)> {
     let effects: Vec<(usize, &Effect)> = layer.object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
     let (image, texel_scale) = layer.warp.as_ref().map_or((&layer.image, layer.texel_scale), |flat| (&flat.image, flat.texel_scale));
-    let base = ChainBase { image, texel_scale, object: layer.object, room: false };
+    let base = ChainBase { image, texel_scale, object: layer.object, room: false, shown: None };
     let mut chain = prepare_effect_chain(&gpu.gl, archive, &effects, base, headers, pass::Format::Ldr)
         .context("preparing the effect chain")?;
     chain.screen = screen;
@@ -254,6 +254,12 @@ const SPREAD: f32 = 2.0;
 
 /// Give a chain that ends on moved corners room for them, and return how much (`EffectChain::spread`).
 fn spread_last(gl: &glow::Context, passes: &mut [CompiledPass], base: ChainBase, format: pass::Format) -> Result<f32> {
+    if let Some((width, height)) = base.shown
+        && let Some(last) = passes.last_mut().filter(|last| last.keep.is_none())
+    {
+        last.target = pass::Target::with_format(gl, width, height, format).with_context(|| format!("allocating a render target for {}", last.label))?;
+        last.region = None;
+    }
     let Some(last) = passes.last_mut().filter(|_| base.room) else { return Ok(1.0) };
     if base.object.shape.as_deref() == Some("quad") {
         // Drawn at the layer's own resolution however far it reaches: rays are smooth, and a 4K canvas four times over
@@ -415,6 +421,8 @@ pub struct EffectChain {
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
     pub cursor: Cell<compose::Cursor>,
+    /// `g_Frametime`: how long the last frame was up. The simulations in shaders go by it.
+    pub step: Cell<f32>,
     /// What the machine is playing, for the shaders that move with it.
     pub heard: RefCell<Option<Arc<Levels>>>,
     /// From the canvas to the layer (`pass::DrawCall::unproject`), which is where `xray` and an iris that follows the
@@ -451,6 +459,11 @@ impl EffectChain {
     pub fn follows_pointer(&self) -> bool {
         let asks = |pass: &CompiledPass, name| pass::uses_uniform(&pass.program, name);
         self.passes.iter().any(|pass| ["g_PointerPosition", "g_PointerPositionLast", "g_ParallaxPosition"].iter().any(|name| asks(pass, name)))
+    }
+
+    /// Whether each frame of it builds on the one before.
+    pub fn remembers(&self) -> bool {
+        self.passes.iter().any(|pass| pass.keep.is_some())
     }
 
     /// Whether any pass moves with what the machine is playing.
@@ -561,7 +574,10 @@ impl EffectChain {
             }
             let mut floats = pass.floats.clone();
             floats.push(("g_Time".to_string(), vec![time]));
+            floats.push(("g_Frametime".to_string(), vec![self.step.get()]));
             let cursor = self.cursor.get();
+            // Its third is the one shaders read: whether the button is down.
+            floats.push(("g_PointerState".to_string(), vec![0.0, 0.0, f32::from(u8::from(cursor.held)), 0.0]));
             // The cursor, normalised over the canvas. Shaders that use it
             // declare it themselves with no annotation default, so nothing
             // binds it and GL leaves it at (0, 0) — the corner — which throws
@@ -646,6 +662,8 @@ pub struct ChainBase<'a> {
     pub object: &'a Object,
     /// Whether the chain's output may cover more than the layer's rectangle (`EffectChain::spread`).
     pub room: bool,
+    /// The size the last pass draws at when it is not the image's: WE draws that one onto the screen itself (plan.md §4.48).
+    pub shown: Option<(u32, u32)>,
 }
 
 impl ChainBase<'_> {
@@ -654,6 +672,21 @@ impl ChainBase<'_> {
     fn units(&self) -> (f32, f32) {
         let (width, height) = self.image.dimensions();
         (width as f32 * self.texel_scale.0, height as f32 * self.texel_scale.1)
+    }
+
+    /// A buffer of the layer's with the size WE's has.
+    fn reported(&self, (texture, (width, height)): SizedTexture) -> SizedTexture {
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, reason = "a layer's size in pixels")]
+        let whole = |size: u32, scale: f32| ((size as f32 * scale).round() as u32).max(1);
+        (texture, (whole(width, self.texel_scale.0), whole(height, self.texel_scale.1)))
+    }
+
+    /// The size of its image in WE.
+    fn authored(&self) -> (u32, u32) {
+        let (width, height) = self.units();
+        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a layer's size in pixels")]
+        let whole = |size: f32| (size.round() as u32).max(1);
+        (whole(width), whole(height))
     }
 }
 
@@ -667,7 +700,6 @@ fn engine_floats(object: &Object) -> Vec<(String, Vec<f32>)> {
     let mut floats = vec![
         ("g_Alpha".to_string(), vec![object.alpha]),
         ("g_Color4".to_string(), vec![r, g, b, object.alpha]),
-        ("g_Frametime".to_string(), vec![1.0 / 60.0]),
         // 1 at full texture quality; `skew` scales by it, and did nothing without.
         ("g_TextureReductionScale".to_string(), vec![1.0]),
     ];
@@ -696,6 +728,7 @@ pub fn prepare_effect_chain(
     let mut current_size = (width, height);
     let mut passes = Vec::new();
     let mut skipped = Vec::new();
+    let sizes = Sizes { shown: (width, height), authored: base.authored() };
 
     let own = own_material(archive, base.object);
     let own = own.iter().map(|(definition, effect)| (usize::MAX, effect, Some(definition)));
@@ -708,10 +741,11 @@ pub fn prepare_effect_chain(
             &read
         };
 
-        // A definition pass with no material is a render-target command. `copy` keeps a buffer for the next frame
-        // (motionblur's accumulation); fluidsimulation's `swap` is not done. Half the effect is not the effect, so drop
-        // the whole one and say so.
-        if definition.passes.iter().any(|pass| pass.material.is_none() && pass.command.as_deref() != Some("copy")) {
+        // A definition pass with no material is a render-target command: `copy` keeps a buffer for the next frame
+        // (motionblur's accumulation), `swap` makes two trade places. Half the effect is not the effect, so with any
+        // other drop the whole one and say so.
+        let known = |pass: &model::EffectDefinitionPass| matches!(pass.command.as_deref(), Some("copy" | "swap"));
+        if definition.passes.iter().any(|pass| pass.material.is_none() && !known(pass)) {
             skipped.push(format!("{} needs render-target commands", effect.file));
             continue;
         }
@@ -720,8 +754,10 @@ pub fn prepare_effect_chain(
         // is where the running chain stands before its first pass — not the
         // pass that ran just before, which is what slot 0 falls back to.
         let effect_input = (current, current_size);
-        let mut named = blank_targets(gl, definition, (width, height))?;
-        let mut kept = kept_targets(gl, definition, (width, height), format)?;
+        let mut named = blank_targets(gl, definition, sizes)?;
+        let mut kept = kept_targets(gl, definition, sizes, format)?;
+        let carried = carried_targets(gl, definition, &effect.passes, sizes, format)?;
+        named.extend(carried.iter().map(|(name, _, target)| (name.clone(), (target.texture, (target.width, target.height)))));
         named.extend(kept.iter().map(|(name, target)| (name.clone(), (target.texture, (target.width, target.height)))));
         let history: Vec<glow::Texture> = kept.values().map(|target| target.texture).collect();
 
@@ -729,43 +765,31 @@ pub fn prepare_effect_chain(
         let mut settings = effect.passes.iter().enumerate();
         for definition_pass in &definition.passes {
             let Some(material_path) = definition_pass.material.as_deref() else {
-                put_aside(&mut passes, definition_pass, &named, &mut kept);
+                if let (Some("copy"), Some(from), Some(to)) = (definition_pass.command.as_deref(), &definition_pass.source, &definition_pass.target) {
+                    put_aside(&mut passes, &named, from, kept.remove(to));
+                }
                 continue;
             };
             let Some((pass_index, effect_pass)) = settings.next() else { break };
-            let (target_width, target_height) =
-                target_size(definition, definition_pass.target.as_deref(), width, height);
+            if !definition_pass.runs(&effect.passes) {
+                continue;
+            }
+            let (target_width, target_height) = target_size(definition, definition_pass.target.as_deref(), sizes);
             let material: Material = crate::json::from_slice(&archive.read(material_path)?)
                 .with_context(|| format!("parsing {material_path}"))?;
 
             for material_pass in &material.passes {
                 let stem = shader_stem(&material_pass.shader, base.object);
-                let vertex_source = shader_source(archive, &format!("{stem}.vert"))?;
-                let fragment_source = shader_source(archive, &format!("{stem}.frag"))?;
-
-                let vertex_declarations = annotations::parse(&shim::with_includes(&vertex_source, headers));
-                let fragment_declarations = annotations::parse(&shim::with_includes(&fragment_source, headers));
-
-                let combos = chosen_combos(&vertex_declarations, &fragment_declarations, effect_pass);
-
-                let vertex_glsl = preprocess::build(&vertex_source, preprocess::Stage::Vertex, headers, &combos)
-                    .with_context(|| format!("preprocessing {stem}.vert"))?;
-                let fragment_glsl = preprocess::build_against(
-                    &fragment_source,
-                    preprocess::Stage::Fragment,
-                    headers,
-                    &combos,
-                    Some(&vertex_source),
-                )
-                    .with_context(|| format!("preprocessing {stem}.frag"))?;
-                let program = compile_or_repair(gl, &vertex_glsl, &fragment_glsl).with_context(|| format!("compiling {stem}"))?;
-
+                let Stages { program, vertex_declarations, fragment_declarations, combos, vertex_glsl, fragment_source } =
+                    compile_stages(gl, archive, &stem, headers, effect_pass)?;
                 let (mut textures, resolutions, mask) = resolve_textures(
                     gl,
                     archive,
                     &fragment_declarations,
                     effect_pass,
-                    &bound_slots(&definition_pass.bind, effect_input, &named),
+                    &bound_slots(&definition_pass.bind, base.reported(effect_input), &named, |name| {
+                        target_size(definition, Some(name), Sizes { shown: sizes.authored, ..sizes })
+                    }),
                     (current, current_size),
                     base,
                 )?;
@@ -780,14 +804,13 @@ pub fn prepare_effect_chain(
                 let mut floats = engine_floats(base.object);
                 floats.extend(uniform_floats(&vertex_declarations, &effect_pass.constantshadervalues));
                 floats.extend(uniform_floats(&fragment_declarations, &effect_pass.constantshadervalues));
-
                 floats.extend(resolutions);
-
                 let mut ints = uniform_ints(&vertex_declarations, &effect_pass.constantshadervalues);
                 ints.extend(uniform_ints(&fragment_declarations, &effect_pass.constantshadervalues));
 
                 trace_pass(&stem, (target_width, target_height), &floats);
 
+                let format = target_format(definition, definition_pass.target.as_deref(), format);
                 let target = pass::Target::with_format(gl, target_width, target_height, format)
                     .with_context(|| format!("allocating a render target for {stem}"))?;
                 (current, current_size) = (target.texture, (target_width, target_height));
@@ -800,6 +823,9 @@ pub fn prepare_effect_chain(
                 passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region, geometry, keep: None });
             }
         }
+        for (_, from, target) in carried {
+            put_aside(&mut passes, &named, &from, Some(target));
+        }
     }
 
     if passes.is_empty() {
@@ -809,8 +835,48 @@ pub fn prepare_effect_chain(
         bail!("{}", skipped.join("; "));
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
-    let cursor = Cell::new(compose::Cursor::default());
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, heard: RefCell::default(), unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
+    let cursor = Cell::default();
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, step: Cell::new(1.0 / 60.0), heard: RefCell::default(), unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
+}
+
+/// One pass's program, with what is asked of its sources afterwards.
+struct Stages {
+    program: pass::Program,
+    vertex_declarations: Declarations,
+    fragment_declarations: Declarations,
+    combos: BTreeMap<String, i64>,
+    vertex_glsl: String,
+    fragment_source: String,
+}
+
+/// Read, preprocess and compile the two stages at `stem` with the combos `pass` chooses.
+fn compile_stages(
+    gl: &glow::Context,
+    archive: &mut Archive,
+    stem: &str,
+    headers: &HashMap<String, String>,
+    pass: &model::EffectPass,
+) -> Result<Stages> {
+    let vertex_source = shader_source(archive, &format!("{stem}.vert"))?;
+    let fragment_source = shader_source(archive, &format!("{stem}.frag"))?;
+
+    let vertex_declarations = annotations::parse(&shim::with_includes(&vertex_source, headers));
+    let fragment_declarations = annotations::parse(&shim::with_includes(&fragment_source, headers));
+
+    let combos = chosen_combos(&vertex_declarations, &fragment_declarations, pass);
+
+    let vertex_glsl = preprocess::build(&vertex_source, preprocess::Stage::Vertex, headers, &combos)
+        .with_context(|| format!("preprocessing {stem}.vert"))?;
+    let fragment_glsl = preprocess::build_against(
+        &fragment_source,
+        preprocess::Stage::Fragment,
+        headers,
+        &combos,
+        Some(&vertex_source),
+    )
+        .with_context(|| format!("preprocessing {stem}.frag"))?;
+    let program = compile_or_repair(gl, &vertex_glsl, &fragment_glsl).with_context(|| format!("compiling {stem}"))?;
+    Ok(Stages { program, vertex_declarations, fragment_declarations, combos, vertex_glsl, fragment_source })
 }
 
 /// Where a pass's two stages are, without their extensions. The one that lights a picture is ours (`scene::light`).
@@ -832,12 +898,27 @@ fn shader_source(archive: &mut Archive, path: &str) -> Result<String> {
     String::from_utf8(archive.read(path)?).with_context(|| format!("{path} is not valid UTF-8"))
 }
 
+/// What a layer's buffers are sized from: the size its chain draws at here, and the one it has in WE.
+#[derive(Clone, Copy)]
+struct Sizes {
+    shown: (u32, u32),
+    authored: (u32, u32),
+}
+
 /// The pixel size a pass renders at: its `fbos` entry's scale divides the
 /// layer, and a pass with no named target draws at full size.
-fn target_size(definition: &EffectDefinition, target: Option<&str>, width: u32, height: u32) -> (u32, u32) {
-    let scale = target
-        .and_then(|name| definition.fbos.iter().find(|fbo| fbo.name == name))
-        .map_or(1.0, |fbo| fbo.scale);
+///
+/// `fit` shrinks the layer until its longer side is no more than that, and rounds down: nine layers recorded in WE gave
+/// 256x85 for 600x200 and 225x256 for 300x340, and one of 200x100 kept its size.
+fn target_size(definition: &EffectDefinition, target: Option<&str>, sizes: Sizes) -> (u32, u32) {
+    let (width, height) = sizes.shown;
+    let fbo = target.and_then(|name| definition.fbos.iter().find(|fbo| fbo.name == name));
+    if let Some(fit) = fbo.and_then(|fbo| fbo.fit).filter(|&fit| fit > 0) {
+        let (width, height) = sizes.authored;
+        let longer = width.max(height).max(fit);
+        return ((width * fit / longer).max(1), (height * fit / longer).max(1));
+    }
+    let scale = fbo.map_or(1.0, |fbo| fbo.scale);
     if !scale.is_finite() || scale <= 1.0 {
         return (width, height);
     }
@@ -849,6 +930,17 @@ fn target_size(definition: &EffectDefinition, target: Option<&str>, width: u32, 
     )]
     let divide = |size: u32| ((size as f32 / scale).round() as u32).max(1);
     (divide(width), divide(height))
+}
+
+/// What a pass's target holds. `cursorripple` counts on 8 bits: they stop its waves at 0. A fluid's speeds are signed, and
+/// need floats in any scene.
+fn target_format(definition: &EffectDefinition, target: Option<&str>, format: pass::Format) -> pass::Format {
+    let fbo = target.and_then(|name| definition.fbos.iter().find(|fbo| fbo.name == name));
+    match fbo.and_then(|fbo| fbo.format.as_deref()) {
+        Some("rgba8888") => pass::Format::Ldr,
+        Some(name) if name.ends_with('f') => pass::Format::Hdr,
+        _ => format,
+    }
 }
 
 /// The pass an image layer's own material asks for, as an effect to run before the layer's others, when it is more than
@@ -874,7 +966,7 @@ pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(Ef
         .map(|(key, value)| (key, value.get("value").cloned().unwrap_or(value)))
         .collect();
     let definition = EffectDefinition {
-        passes: vec![model::EffectDefinitionPass { material: Some(model.material), command: None, source: None, target: None, bind: Vec::new() }],
+        passes: vec![model::EffectDefinitionPass { material: Some(model.material), command: None, source: None, target: None, bind: Vec::new(), conditions: Vec::new() }],
         fbos: Vec::new(),
     };
     let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures, usertextures: Vec::new() }];
@@ -907,18 +999,17 @@ type SizedTexture = (glow::Texture, (u32, u32));
 /// An effect's own render targets as they stand before any pass has written them: empty.
 ///
 /// `cursorripple` opens by reading the buffer its second pass writes, last frame's ripples. With no such binding the
-/// slot fell back to the chain's image, and 2886448075's flag was bent by its own picture. Only what a `copy` command
-/// names is carried over (`kept_targets`), so any other feedback effect always starts from rest.
+/// slot fell back to the chain's image, and 2886448075's flag was bent by its own picture.
 fn blank_targets(
     gl: &glow::Context,
     definition: &EffectDefinition,
-    (width, height): (u32, u32),
+    sizes: Sizes,
 ) -> Result<HashMap<String, SizedTexture>> {
     if definition.fbos.is_empty() {
         return Ok(HashMap::new());
     }
     let blank = pass::upload_texture(gl, &RgbaImage::new(1, 1))?;
-    let size = |name: &str| target_size(definition, Some(name), width, height);
+    let size = |name: &str| target_size(definition, Some(name), sizes);
     Ok(definition.fbos.iter().map(|fbo| (fbo.name.clone(), (blank, size(&fbo.name)))).collect())
 }
 
@@ -926,38 +1017,81 @@ fn blank_targets(
 fn kept_targets(
     gl: &glow::Context,
     definition: &EffectDefinition,
-    (width, height): (u32, u32),
+    sizes: Sizes,
     format: pass::Format,
 ) -> Result<HashMap<String, pass::Target>> {
-    let names = definition.passes.iter().filter(|pass| pass.material.is_none()).filter_map(|pass| pass.target.as_ref());
-    names
-        .map(|name| {
-            let (width, height) = target_size(definition, Some(name), width, height);
-            Ok((name.clone(), pass::Target::with_format(gl, width, height, format)?))
-        })
-        .collect()
+    let names = definition.passes.iter().filter(|pass| pass.command.as_deref() == Some("copy")).filter_map(|pass| pass.target.as_ref());
+    names.map(|name| Ok((name.clone(), kept_target(gl, definition, name, sizes, format)?))).collect()
 }
 
-/// Have the pass that drew what the `copy` command takes keep it in the command's target.
-fn put_aside(
-    passes: &mut [CompiledPass],
-    command: &model::EffectDefinitionPass,
-    named: &HashMap<String, SizedTexture>,
-    kept: &mut HashMap<String, pass::Target>,
-) {
-    let Some(&(source, _)) = command.source.as_ref().and_then(|name| named.get(name)) else { return };
+/// An empty buffer of the size and format of an effect's target `name`.
+fn kept_target(
+    gl: &glow::Context,
+    definition: &EffectDefinition,
+    name: &str,
+    sizes: Sizes,
+    format: pass::Format,
+) -> Result<pass::Target> {
+    let (width, height) = target_size(definition, Some(name), sizes);
+    let target = pass::Target::with_format(gl, width, height, target_format(definition, Some(name), format))?;
+    pass::clear_target(gl, &target, [0.0; 4]);
+    Ok(target)
+}
+
+/// A buffer for each target of `carried_over`: its name, whose picture it takes, and the buffer.
+fn carried_targets(
+    gl: &glow::Context,
+    definition: &EffectDefinition,
+    settings: &[model::EffectPass],
+    sizes: Sizes,
+    format: pass::Format,
+) -> Result<Vec<(String, String, pass::Target)>> {
+    let carried = carried_over(definition, settings).into_iter();
+    carried.map(|(name, from)| kept_target(gl, definition, &name, sizes, format).map(|target| (name, from, target))).collect()
+}
+
+/// The targets an effect reads before it has drawn them, which are therefore last frame's, and the target that then held
+/// each: itself, unless a `swap` made the two trade places.
+fn carried_over(definition: &EffectDefinition, settings: &[model::EffectPass]) -> Vec<(String, String)> {
+    let copied = |name: &str| {
+        definition.passes.iter().any(|pass| pass.command.as_deref() == Some("copy") && pass.target.as_deref() == Some(name))
+    };
+    let mut drawn: HashSet<&str> = HashSet::new();
+    let mut early: Vec<&str> = Vec::new();
+    let mut held: HashMap<&str, &str> = definition.fbos.iter().map(|fbo| (fbo.name.as_str(), fbo.name.as_str())).collect();
+    for pass in definition.passes.iter().filter(|pass| pass.runs(settings)) {
+        if let (Some("swap"), Some(one), Some(other)) = (pass.command.as_deref(), pass.source.as_deref(), pass.target.as_deref()) {
+            let (first, second) = (held.get(one).copied().unwrap_or(one), held.get(other).copied().unwrap_or(other));
+            held.extend([(one, second), (other, first)]);
+            continue;
+        }
+        for name in pass.bind.iter().map(|bind| bind.name.as_str()) {
+            if held.contains_key(name) && !drawn.contains(name) && !early.contains(&name) && !copied(name) {
+                early.push(name);
+            }
+        }
+        drawn.extend(pass.target.as_deref());
+    }
+    early.into_iter().map(|name| (name.to_string(), held[name].to_string())).filter(|(_, from)| drawn.contains(from.as_str())).collect()
+}
+
+/// Have the pass that last drew the target `from` leave a copy in `keep` when it has.
+fn put_aside(passes: &mut [CompiledPass], named: &HashMap<String, SizedTexture>, from: &str, keep: Option<pass::Target>) {
+    let Some(&(source, _)) = named.get(from) else { return };
     if let Some(pass) = passes.iter_mut().rfind(|pass| pass.target.texture == source) {
-        pass.keep = command.target.as_ref().and_then(|name| kept.remove(name));
+        pass.keep = keep;
     }
 }
 
 /// Resolve a pass's `bind` list into sampler slots. `previous` is the image the
 /// effect was handed; every other name is one of the effect's own render
 /// targets, which an earlier pass in the same effect has already written.
+/// Each comes with the size WE's has, which is what `g_TextureNResolution` says.
 fn bound_slots(
     binds: &[EffectBind],
     effect_input: (glow::Texture, (u32, u32)),
     named: &HashMap<String, (glow::Texture, (u32, u32))>,
+    size: impl Fn(&str) -> (u32, u32),
 ) -> HashMap<usize, (glow::Texture, (u32, u32))> {
     binds
         .iter()
@@ -965,7 +1099,7 @@ fn bound_slots(
             let source = if bind.name == "previous" {
                 effect_input
             } else {
-                *named.get(&bind.name)?
+                (named.get(&bind.name)?.0, size(&bind.name))
             };
             Some((bind.index, source))
         })
@@ -1006,7 +1140,7 @@ fn resolve_textures(
 
         let name = pass.textures.get(slot).and_then(Option::as_deref);
         let (texture, size, scale) = if let Some(&(texture, size)) = bound_slots.get(&slot) {
-            (PassTexture::Fixed(texture), size, texel_scale)
+            (PassTexture::Fixed(texture), size, (1.0, 1.0))
         } else if slot == 0 {
             (PassTexture::Fixed(current.0), current.1, texel_scale)
         } else if let Some(id) = name.and_then(layer_composite_id).filter(|&id| id != base.object.id) {
@@ -1308,5 +1442,32 @@ mod tests {
         let texture = build_noise_texture();
         let first = texture.get_pixel(0, 0).0[0];
         assert!(texture.pixels().any(|pixel| pixel.0[0] != first), "noise texture has no variation");
+    }
+
+    /// `fluidsimulation` in small: speeds read before they are drawn, a pressure of its own, and a swap at the end.
+    const FLUID: &str = r#"{"fbos":[{"name":"a","fit":256,"format":"rg1616f"},{"name":"b","fit":256,"format":"rg1616f"},
+        {"name":"p","fit":256,"format":"r16f"},{"name":"n","scale":2,"format":"rgba8888"}],
+        "passes":[{"material":"m","target":"b","bind":[{"name":"a","index":0}]},
+        {"material":"m","target":"p","bind":[{"name":"p","index":0},{"name":"b","index":1}]},
+        {"material":"m","target":"n","bind":[{"name":"n","index":0}],"conditions":[{"LIGHTING":1}]},
+        {"material":"m","bind":[{"name":"b","index":0},{"name":"previous","index":1}]},
+        {"command":"swap","source":"a","target":"b"}]}"#;
+
+    #[test]
+    fn a_target_read_before_it_is_drawn_is_last_frames_after_the_swap() {
+        let definition: EffectDefinition = serde_json::from_str(FLUID).expect("an effect");
+        let pair = |one: &str, other: &str| (one.to_string(), other.to_string());
+        assert_eq!(carried_over(&definition, &[]), [pair("a", "b"), pair("p", "p")]);
+        let lit: model::EffectPass = serde_json::from_str(r#"{"combos":{"LIGHTING":1}}"#).expect("a pass");
+        assert_eq!(carried_over(&definition, &[lit]), [pair("a", "b"), pair("p", "p"), pair("n", "n")]);
+    }
+
+    #[test]
+    fn a_fitted_target_only_shrinks_and_rounds_down() {
+        let definition: EffectDefinition = serde_json::from_str(FLUID).expect("an effect");
+        let size = |width, height| target_size(&definition, Some("a"), Sizes { shown: (9, 9), authored: (width, height) });
+        assert_eq!([size(600, 200), size(300, 340), size(200, 100)], [(256, 85), (225, 256), (200, 100)]);
+        assert_eq!(target_format(&definition, Some("a"), pass::Format::Ldr), pass::Format::Hdr);
+        assert_eq!(target_format(&definition, Some("n"), pass::Format::Hdr), pass::Format::Ldr);
     }
 }

@@ -600,11 +600,13 @@ pub struct Cursor {
     pub focus: [f32; 2],
     /// `g_PointerPositionLast`: `pointer` a frame ago.
     pub last: [f32; 2],
+    /// Whether the button is down (`g_PointerState`).
+    pub held: bool,
 }
 
 impl Default for Cursor {
     fn default() -> Self {
-        Cursor { pointer: [0.5; 2], focus: [0.5; 2], last: [0.5; 2] }
+        Cursor { pointer: [0.5; 2], focus: [0.5; 2], last: [0.5; 2], held: false }
     }
 }
 
@@ -617,7 +619,7 @@ impl Cursor {
     fn at(general: &model::General, pointer: [f32; 2]) -> Self {
         let influence = if general.cameraparallax { general.cameraparallaxmouseinfluence } else { 0.0 };
         let [x, y] = pointer;
-        Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)), last: pointer }
+        Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)), last: pointer, held: false }
     }
 
     /// The cursor `dt` seconds on, with the pointer at `pointer` by now. The parallax comes after it, slower for a longer
@@ -884,11 +886,16 @@ fn static_composition<'a>(
         if from.abs() <= 1 && over.abs() <= 1 { (0, target) } else { (from, across) }
     };
     let ((left, width), (top, height)) = (snapped(rect_left, width, canvas.width), snapped(rect_top, height, canvas.height));
-    let (left, top, width, height) = if u64::from(width) * u64::from(height) <= budget && width.max(height) <= 16384 {
-        (left, top, width, height)
-    } else {
-        clip_to_canvas(left, top, width, height, canvas.width, canvas.height)
-    };
+    let whole = u64::from(width) * u64::from(height) <= budget && width.max(height) <= 16384;
+    let (left, top, width, height) =
+        if whole { (left, top, width, height) } else { clip_to_canvas(left, top, width, height, canvas.width, canvas.height) };
+    let scale = texel_scale(canvas, if fullscreen { (1.0, 1.0) } else { (anchor.scale.x, anchor.scale.y) });
+    // Every pass but the last runs at the authored size, as any layer's (plan.md §4.48): 2986828130's bars, a seventh as wide on
+    // screen, broke up and flared when they were drawn that small to begin with.
+    let effect = (whole && !fullscreen && model::live_effects(object).next().is_some())
+        .then(|| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale))
+        .flatten()
+        .map(|((width, height), scale)| (RgbaImage::new(width, height), scale));
 
     Some(StaticImage {
         object,
@@ -900,11 +907,11 @@ fn static_composition<'a>(
         blend: Blend::Over,
         warp_error: None,
         composition: true,
-        texel_scale: texel_scale(canvas, if fullscreen { (1.0, 1.0) } else { (anchor.scale.x, anchor.scale.y) }),
+        texel_scale: scale,
         video: None,
         roll: anchor.roll,
         flip: if fullscreen { (false, false) } else { flips(anchor) },
-        effect: None,
+        effect,
         text: None,
     })
 }
