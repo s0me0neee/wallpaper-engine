@@ -1063,14 +1063,15 @@ pub fn sample_channel(track: &Track, channel: usize, frame: f32) -> Option<f32> 
     Some(if span <= 0.0 { b.value } else { ease(a, b, (frame - a.frame) / span) })
 }
 
-/// The value `x` of the way (0..1) from key `a` to key `b`, along the bezier their tangents bend.
+/// The value `x` of the way (0..1) from key `a` to key `b`, along the bezier their tangents bend. A tangent's `x` is a share of
+/// half the way, and its `y` is in the value's own units (ten curves recorded, plan.md §4.50).
 fn ease(a: Keyframe, b: Keyframe, x: f32) -> f32 {
     if !a.front.enabled && !b.back.enabled {
         return a.value + (b.value - a.value) * x;
     }
     let handle = |tangent: Tangent| if tangent.enabled { (tangent.x, tangent.y) } else { (0.0, 0.0) };
     let ((front_x, front_y), (back_x, back_y)) = (handle(a.front), handle(b.back));
-    let (x1, x2) = (front_x.clamp(0.0, 1.0), (1.0 + back_x).clamp(0.0, 1.0));
+    let (x1, x2) = ((front_x / 2.0).clamp(0.0, 1.0), (1.0 + back_x / 2.0).clamp(0.0, 1.0));
     let bezier = |p0: f32, p1: f32, p2: f32, p3: f32, t: f32| {
         let u = 1.0 - t;
         u * u * u * p0 + 3.0 * u * u * t * p1 + 3.0 * u * t * t * p2 + t * t * t * p3
@@ -1382,7 +1383,7 @@ mod tests {
         };
         assert!((at(&straight, 14.5) - 57.5).abs() < 1e-3);
         assert!((at(&eased, 29.0) - 115.0).abs() < 0.01, "an even ease crosses the middle on time");
-        assert!(at(&eased, 14.5) < 40.0, "and sets off slowly, got {}", at(&eased, 14.5));
+        assert!((at(&eased, 14.5) / 230.0 - 0.182).abs() < 2e-3, "and sets off as slowly as in WE, got {}", at(&eased, 14.5));
         assert_eq!((at(&eased, 0.0), at(&eased, 58.0)), (0.0, 230.0));
     }
 
