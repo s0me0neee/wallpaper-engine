@@ -124,6 +124,8 @@ compared against a capture taken at that moment (it pins `Math.random` too), `SI
 clicks at `SIMULATE_CURSOR=x,y` (fractions of the canvas), and `SIMULATE_TRACE=1` prints every scripted
 value at the dumped frame. `SIMULATE_MEDIA=<json>` pins the song that media scripts hear (`media::pinned`), which a dump otherwise never
 does; `SIMULATE_MEDIA=off` keeps a window from listening to the machine's player (Windows only so far).
+`SIMULATE_AUDIO=<sound file>` pins what a scene hears, from time 0 (a dump otherwise hears nothing), and `SIMULATE_AUDIO=off` keeps a window
+from listening to the machine's output. A window plays the wallpaper's own music and sounds: pass `--mute` when measuring, or `--volume LEVEL` (0.5 is WE's).
 
 `export` on a scene writes only `still.png` and honours only the *first* `--frame`; the repeated
 `--frame` and video options apply to video wallpapers.
@@ -134,8 +136,8 @@ does; `SIMULATE_MEDIA=off` keeps a window from listening to the machine's player
 
 `project.json`'s `type` field selects the whole downstream pipeline (`project.rs`, `Kind`). Case is
 not normalized by Wallpaper Engine, so parsing lowercases first. Video wallpapers already contain a
-finished loop and are packaged directly; Scene wallpapers are rendered; Web and Application are not
-built.
+finished loop, which `export` packages directly and `simulate` plays as a scene of one layer (`scene/film.rs`); Scene
+wallpapers are rendered; Web and Application are not built.
 
 ### The scene resolution chain
 
@@ -359,12 +361,18 @@ evidence.
   `g_EffectTextureProjectionMatrixInverse`, which is therefore not the identity (plan.md §4.43).
 - **A checkbox bound to a vector changes nothing**: 3416928710 ties its ring's `origin` to the switch that shows it.
 - **Particle colour is capped at 1 before alpha unless the scene is HDR**; text there keeps a `brightness` over 1.
-- **An effect pass with `"command": "copy"` keeps a buffer for the next frame** (`motionblur`); `swap` is not done.
+- **An effect pass with `"command": "copy"` keeps a buffer for the next frame** (`motionblur`), and one with `swap` makes two trade places.
 - **An image whose material sets `LIGHTING` is lit by the scene's light objects** (`scene/light.rs`).
 - **`vortex` turns clockwise for a positive speed and is not divided by the radius**, so stars turn through like angles, and a `sphererandom` naming no
   `directions` fills a flat disc (plan.md §4.40).
 - **A particle preset's `flags & 1` means world space**: the object's scale and turn apply to where and how fast a
   particle is born, not to its size (plan.md §4.40). A sphere emitter's `directions` do not shape its launch speed.
+- **WE's audio bands are not a plain spectrum**: no window, weighted by frequency, over a slowly falling peak, and after the volume slider (`audio.rs`, plan.md §4.48).
+- **A sound layer is as loud as its `volume` squared**, a one-channel file twice that; a video wallpaper's sound goes by WE's setting unsquared.
+- **A video that names no colour matrix is BT.709 past 576 rows**, BT.601 up to there.
+- **Every pass of a chain but the last draws at the layer's authored size**, the last at its size on screen (`ChainBase::shown`).
+- **An effect that reads a buffer before drawing it finds last frame's** (`render::carried_over`), and `fit` only ever shrinks a buffer (plan.md §4.48).
+- **Scripts add layers** (`createLayer`): they are found by running the scripts once beforehand (`scene/made.rs`), and a layer's vectors are copies both ways.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.
 

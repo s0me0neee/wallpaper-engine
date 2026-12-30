@@ -353,7 +353,7 @@ parsed; only the last is a missing feature rather than a missing field.
 - **Effect passes that are commands.** `motionblur`'s middle pass is
   `{"command":"copy"}` between two persistent `_rt_FullCompoBuffer` targets, and
   carries no `material`. The buffers it ping-pongs are *frame history*, kept
-  since §4.43. An effect with any other command (`swap`) is still skipped with a
+  since §4.43. An effect with any other command than that and `swap` (§4.48) is still skipped with a
   note instead of being run half-wired — the rest of the layer's chain runs.
 
 The feature gap underneath: **composition and post-processing layers**. WE's
@@ -2730,7 +2730,7 @@ radius squared / distance squared: in this generation of WE's shaders nothing en
 installed lights a `genericimage4`. The reflection such a material may ask for is not drawn, nor the haze of `castvolumetrics`
 (3287715210, 3465215190).
 
-**Still open.** 2862539849's credits fade about a second later than WE's. `fluidsimulation` needs `swap` (2967697841).
+**Still open.** 2862539849's credits fade about a second later than WE's. `fluidsimulation`'s `swap` came with §4.48.
 3358871872's oscilloscope passes more between its stages than GL allows; it draws nothing in silence. Media sessions do not
 reach the scripts. In a comparison, a scene that fades in has no sudden first frame to date WE's clock by (3047405322 was 2.4 s
 out), and `xray` needs the recording's own pointer: 3055600522 looks wrong only because its position was not saved.
@@ -2840,6 +2840,58 @@ A wallpaper that fades in from black (3047405322) starts our comparison late: co
 
 Not measured: how the parallax eases after the pointer. `Cursor::follow` closes a like share of the way in each `cameraparallaxdelay`
 seconds, which is a guess; it wants a recording with the pointer moving and logged. Where the pointer is under a `zoom` other than 1 is reasoned, not seen.
+
+### 4.48 Sound, videos and layers that scripts make (2026-12-29)
+
+**What a wallpaper hears.** About 73 of the library's 110 scenes react to sound. WE's figures were read off a scene of ours that draws every band
+as a grey cell, while tones, noise and beats of known level played (`audio.rs`; a model of it stays within 0.012 to 0.038 of three recordings):
+
+- WE listens to the default output, after its volume slider, at its own input volume of 50.
+- The last 29 ms (1280 samples at 44.1 kHz), padded to 1920, go through a plain Fourier transform with no window. Lines are 23 Hz apart and used up to
+  the 640th (14.7 kHz).
+- 64 bands a side, each as loud as its loudest line. The k-th ends at line `max(k + 1, ceil(640 * ((k + 1) / 64)^4))`. 32 and 16 bands
+  are the loudest of each two and four.
+- Lines weigh more the higher they are: 1 in the bass, 2.4 at the 41st, 5.6 at the 105th, 14.6 at the 290th (`WEIGHTS`).
+- A band is shown over a third of the loudest line lately, at most 1. That measure rises at once, falls by 0.5 a second and stays from
+  0.001 to 1. Bands ease with a time constant of 50 ms; true silence empties them at once.
+- `pulse`, `shake` and particles' `audioprocessing*` take the mean of a range of the 16 bands through `smoothstep(bounds)` and a power.
+  The defaults of the particles' (0 to 1, power 1, all bands) are inferred.
+
+With a steady chord playing, nine scenes' bars stand as WE's do (3302432630 20.0 dB without them, 23.1 with; 2258972713 26.2 and 30.2).
+
+**What a wallpaper plays.** 68 sound layers in 61 scenes (`sound.rs`). A layer is as loud as the *square* of its `volume` times WE's own setting, and a file with one
+channel twice as loud as one with two; all six tones of a test scene came out as WE's to four places. A video wallpaper's sound goes by the setting
+itself, not squared, and starts over with its picture. WE starts at half volume, and so do `--volume` and the library.
+
+**Video wallpapers** (33 here) play live as a scene of one layer (`scene::film`), read from disk as they go: the largest is 2.5 GB. A stream that names no colour
+matrix is BT.709 past 576 rows and BT.601 up to there, recorded at five sizes. It is so for videos in scenes too: 3483152492's colours were off
+by 1.45 levels and are by 0.12 now, 3804689861's by 1.21 and by 0.20. Frames match WE's at 41 to 49 dB.
+
+**`createLayer`.** Seven scenes add layers from a script, six of them the bars of a spectrum. Since a layer's textures are made once, the scripts
+are run beforehand to see what they ask for (`scene::made`, `scripting::rehearse`); those layers are in the scene from the start, hidden, and
+handed out as they are made again. `models/bar.json` in a script from workshop item N is `models/workshop/N/bar.json`. A layer hands out
+copies of its vectors and keeps copies of what it is given (recorded): 2258972713 moves one vector along to place 64 bars.
+
+**Which size a pass draws at.** Recorded with a shader that shows its own size: every pass but the last draws at the layer's *authored* size,
+and the last at the size on screen, being drawn onto the screen itself. Composition layers had done all of it at the size on screen
+(2487042463 37.6 to 42.0 dB, 3479521040 34.3 to 37.9, 2742178624 33.9 to 35.4). On pictures the last pass's size makes no difference worth having.
+
+**Effects that remember.** `cursorripple` and `fluidsimulation` read buffers that they draw only later in the frame. What they find there is last
+frame's (`render::carried_over`), after the `swap` commands that make two buffers trade places. A buffer with `fit` is the layer shrunk until its longer side is no
+more than that, rounded down, never enlarged (nine sizes recorded: 600x200 at 256 is 256x85, 200x100 stays). `rgba8888` holds 8 bits in an
+HDR scene too, since ripples count on being cut off at 0, and the `…f` formats hold floats in any scene. `g_Frametime` is the real one now,
+and `g_PointerState.z` is whether the button is down. A dump draws five seconds of frames first. 2967697841's smoke takes the shapes WE's takes
+for its first second and then goes its own way: it depends on the frame rate, and shows at an opacity of 0.11. A fluid lit by the scene's lights is seen by ambient light only.
+
+**Scripts** can now ask `getTransformMatrix`, set `horizontalalign` and `verticalalign` on a text, and make a layer let clicks through (`solid`). The
+scripts that still fail here (3047405322, 3219908811, 3326873240, 3470764447, 3819548334) are broken in themselves: WE's log has
+the same errors.
+Missing: `emitParticles` (3497488774's petals at a click).
+
+Not matched, and in no scene here: an image whose material is a `genericimage2` without `version` ignores the layer's colour and alpha, and `brightness` does
+nothing outside HDR.
+
+Not measured: the particles' defaults above, what a hidden sound layer does, and sound with more than one speaker pair. Hearing and playing are Windows' alone so far.
 
 ## 5. The `common.h` problem
 
