@@ -28,6 +28,7 @@
 )]
 
 use super::model::{self, InstanceOverride, Material};
+use crate::audio::Levels;
 use crate::pkg::Archive;
 use anyhow::{Context, Result, ensure};
 use glam::{Mat3, Mat4, Vec2, Vec3};
@@ -40,6 +41,7 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::Path;
+use std::sync::Arc;
 use super::{simplex, sprite};
 use tiny_skia::{
     BlendMode, FilterQuality, Paint, Pattern, Pixmap, PremultipliedColorU8, Rect, SpreadMode, Transform,
@@ -231,11 +233,63 @@ struct ControlPoint {
     flags: i64,
 }
 
+/// Ties an emitter's rate, or an operator's strength, to what the machine is playing. In silence such an element does nothing:
+/// 3450697231's red `reactive Stars` are not there in a muted capture.
+#[derive(Debug, Clone, Copy, Deserialize)]
+struct Reacts {
+    /// Which side: 1 the left, 2 the right, 3 both; 0 is not at all.
+    #[serde(default, rename = "audioprocessingmode")]
+    mode: u32,
+    /// How loud those of the 16 bands have to be for it to begin, and how loud for all of it.
+    #[serde(default = "any_loudness", rename = "audioprocessingbounds")]
+    bounds: model::Vec3,
+    #[serde(default = "one", rename = "audioprocessingexponent")]
+    exponent: f32,
+    #[serde(default, rename = "audioprocessingfrequencystart")]
+    from: f32,
+    #[serde(default = "highest_band", rename = "audioprocessingfrequencyend")]
+    to: f32,
+}
+
+/// Presets write out every other pair, 0.5 to 1 among them, which is what an effect's bounds are left at.
+fn any_loudness() -> model::Vec3 {
+    model::Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+}
+
+fn highest_band() -> f32 {
+    15.0
+}
+
+impl Reacts {
+    fn waits(&self) -> bool {
+        self.mode != 0
+    }
+
+    /// How much of its strength an element has just now, worked out as WE's effects do (`CreateAudioResponse`).
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, reason = "a band's number, clamped to 15")]
+    fn strength(&self, heard: Option<&Levels>) -> f32 {
+        if !self.waits() {
+            return 1.0;
+        }
+        let Some(heard) = heard else { return 0.0 };
+        let [from, to] = [self.from, self.to].map(|band| band.clamp(0.0, 15.0) as usize);
+        let mean = |side: usize| {
+            let bands = heard.bands(side, 16);
+            let bands = bands.get(from..=to.max(from)).unwrap_or_default();
+            bands.iter().sum::<f32>() / bands.len().max(1) as f32
+        };
+        let loud = match self.mode {
+            1 => mean(0),
+            2 => mean(1),
+            _ => f32::midpoint(mean(0), mean(1)),
+        };
+        let share = ((loud - self.bounds.x) / (self.bounds.y - self.bounds.x).max(1e-4)).clamp(0.0, 1.0);
+        (share * share * (3.0 - 2.0 * share)).powf(self.exponent).clamp(0.0, 1.0)
+    }
+}
+
 #[derive(Debug, Deserialize)]
 #[serde(tag = "name", rename_all = "lowercase")]
-/// `audioprocessingmode` ties an emitter's rate, or an operator's strength, to what the machine is playing. We play
-/// every scene as if in silence, where such an element does nothing: 3450697231's red `reactive Stars` are not there
-/// in a muted capture.
 enum Emitter {
     /// `directions` scales the random unit direction per axis, so the emission
     /// sphere becomes an ellipse: twenty-five of the corpus's thirty-five
@@ -266,8 +320,8 @@ enum Emitter {
         /// The control point it sits at.
         #[serde(default)]
         controlpoint: usize,
-        #[serde(default)]
-        audioprocessingmode: u32,
+        #[serde(flatten)]
+        sound: Reacts,
     },
     BoxRandom {
         #[serde(default)]
@@ -291,8 +345,8 @@ enum Emitter {
         /// The control point it sits at.
         #[serde(default)]
         controlpoint: usize,
-        #[serde(default)]
-        audioprocessingmode: u32,
+        #[serde(flatten)]
+        sound: Reacts,
     },
     #[serde(other)]
     Unknown,
@@ -321,13 +375,11 @@ fn in_plane() -> model::Vec3 {
 }
 
 impl Emitter {
-    /// Whether it waits for sound, which never comes.
-    fn is_silent(&self) -> bool {
+    /// What it waits for, if that is sound: it then emits as that comes, and by no timetable (`Reacting`).
+    fn reacts(&self) -> Option<&Reacts> {
         match self {
-            Emitter::SphereRandom { audioprocessingmode, .. } | Emitter::BoxRandom { audioprocessingmode, .. } => {
-                *audioprocessingmode != 0
-            }
-            Emitter::Unknown => false,
+            Emitter::SphereRandom { sound, .. } | Emitter::BoxRandom { sound, .. } => Some(sound).filter(|sound| sound.waits()),
+            Emitter::Unknown => None,
         }
     }
 }
@@ -448,8 +500,8 @@ enum Initializer {
         speedmin: f32,
         #[serde(default = "launch_max")]
         speedmax: f32,
-        #[serde(default)]
-        audioprocessingmode: u32,
+        #[serde(flatten)]
+        sound: Reacts,
     },
     /// Initial roll about z, in radians.
     ///
@@ -625,8 +677,8 @@ enum Operator {
         phasemax: f32,
         #[serde(default = "flow_timescale")]
         timescale: f32,
-        #[serde(default)]
-        audioprocessingmode: u32,
+        #[serde(flatten)]
+        sound: Reacts,
     },
     ControlPointAttract {
         /// Which control point to pull toward. Every one of the corpus's seven
@@ -694,8 +746,8 @@ enum Operator {
         speedinner: f32,
         #[serde(default)]
         speedouter: f32,
-        #[serde(default)]
-        audioprocessingmode: u32,
+        #[serde(flatten)]
+        sound: Reacts,
     },
     /// Angular acceleration about z, in radians per second squared.
     AngularMovement {
@@ -1004,6 +1056,8 @@ pub struct Placement {
     /// Where the pointer is in the scene, in its units, y up. 38 of a 124-scene library have particles that come from it or
     /// keep away from it.
     pub pointer: Option<Vec2>,
+    /// What the machine is playing, for particles that move with it; `None` in silence.
+    pub heard: Option<Arc<Levels>>,
 }
 
 /// The exact-integration step ceiling (`MAX_STEPS`), for the still exporter.
@@ -1140,6 +1194,8 @@ struct Rolled {
     color: Vec3,
     turb_speed: f32,
     turb_phase: f32,
+    /// What sound adds to its velocity as it is born, all of it at the loudest.
+    stirred: Vec<(Reacts, Vec3)>,
     /// When it was born, for what follows the scene's clock and not its own.
     birth: f32,
     osc_alpha_freq: f32,
@@ -1244,6 +1300,7 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg, since: f32, dye: 
         color: dye.over,
         turb_speed: 0.0,
         turb_phase: 0.0,
+        stirred: Vec::new(),
         birth: 0.0,
         osc_alpha_freq: 0.0,
         osc_alpha_phase: 0.0,
@@ -1291,11 +1348,16 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg, since: f32, dye: 
                 phasemax,
                 speedmin,
                 speedmax,
-                audioprocessingmode: 0,
+                sound,
             } => {
                 let moment = (since + rrange(&mut rng, *phasemin, *phasemax)) * timescale;
                 let turned = offset + scale * PI * simplex::noise1(moment);
-                r.velocity += (Vec2::from_angle(turned + FRAC_PI_2) * rrange(&mut rng, *speedmin, *speedmax)).extend(0.0);
+                let launch = (Vec2::from_angle(turned + FRAC_PI_2) * rrange(&mut rng, *speedmin, *speedmax)).extend(0.0);
+                if sound.waits() {
+                    r.stirred.push((*sound, launch));
+                } else {
+                    r.velocity += launch;
+                }
             }
             Initializer::RotationRandom { min, max, exponent } => {
                 r.rotation = angles_between(&mut rng, (*min, *max), *exponent, FULL_TURN);
@@ -1306,7 +1368,6 @@ fn roll(preset: &Preset, emitter: &Emitter, mut rng: Pcg64Mcg, since: f32, dye: 
             // `arrange` has the sequences, which go by a particle's number.
             Initializer::MapSequenceAroundControlPoint { .. }
             | Initializer::MapSequenceBetweenControlPoints { .. }
-            | Initializer::TurbulentVelocityRandom { .. }
             | Initializer::Unknown => {}
         }
     }
@@ -1467,12 +1528,14 @@ struct Forces {
     speed: f32,
     /// The scene's directions in the system's space.
     level: Mat3,
+    /// What the machine is playing.
+    heard: Option<Arc<Levels>>,
 }
 
 impl Forces {
     #[cfg(test)]
     fn of(number: u32, speed: f32) -> Self {
-        Forces { flow: Perlin::new(number), home: Vec3::ZERO, points: AT_ORIGIN, speed, level: Mat3::IDENTITY }
+        Forces { flow: Perlin::new(number), home: Vec3::ZERO, points: AT_ORIGIN, speed, level: Mat3::IDENTITY, heard: None }
     }
 }
 
@@ -1603,6 +1666,8 @@ pub struct SimCache {
     states: HashMap<(u64, u64), (Resume, u64)>,
     /// Which of a system's particles have a child of theirs running, for a child that only so many may have.
     running: HashMap<u64, (Running, u64)>,
+    /// What the emitters that wait for sound have emitted.
+    reacting: HashMap<u64, (Reacting, u64)>,
     frame: u64,
     /// The system's clock when its rate last changed: the scene's time then, its own, and the rate since.
     clock: Option<(f32, f32, f32)>,
@@ -1617,6 +1682,33 @@ impl SimCache {
         self.clock = Some(if before.to_bits() == rate.to_bits() { (since, own, rate) } else { (time, now, rate) });
         now
     }
+
+    /// What is alive at `time` of an emitter that sound has emitting `rate` a second since it was last asked.
+    fn react(&mut self, salt: u64, time: f32, rate: f32, preset: &Preset, life: impl Fn(u64) -> f32) -> Vec<Born> {
+        let (reacting, seen) = self.reacting.entry(salt).or_default();
+        *seen = self.frame;
+        // One that comes back after it was hidden starts over, not with all it missed.
+        let since = (time - reacting.upto.replace(time).unwrap_or(time)).clamp(0.0, 0.1);
+        reacting.owed += rate * since;
+        reacting.born.retain(|born| born.death() > time);
+        while reacting.owed >= 1.0 {
+            reacting.owed -= 1.0;
+            if maxcount_f32(u32::try_from(reacting.born.len()).unwrap_or(u32::MAX)) < preset.maxcount {
+                reacting.born.push(Born { n: reacting.next, birth: time, lifetime: life(reacting.next) });
+                reacting.next += 1;
+            }
+        }
+        reacting.born.clone()
+    }
+}
+
+/// An emitter that waits for sound: its particles, and the share of one it has yet to emit.
+#[derive(Default)]
+struct Reacting {
+    upto: Option<f32>,
+    owed: f32,
+    next: u64,
+    born: Vec<Born>,
 }
 
 /// The events that a limited child runs for.
@@ -1669,7 +1761,7 @@ struct Motion {
 
 /// One integration step of `dt`: forces on velocity, velocity on position, torque on roll.
 fn advance(preset: &Preset, r: &Rolled, forces: &Forces, motion: &mut Motion, dt: f32) {
-    let Forces { flow, home, points, speed, level } = forces;
+    let Forces { flow, home, points, speed, level, heard } = forces;
     let Motion { mut pos, mut vel, mut rotation, mut spin, age } = *motion;
     for op in &preset.operator {
         match op {
@@ -1678,7 +1770,8 @@ fn advance(preset: &Preset, r: &Rolled, forces: &Forces, motion: &mut Motion, dt
                 vel += gravity * (speed * dt);
                 vel *= (-drag * dt).exp();
             }
-            Operator::Turbulence { mask, scale, timescale, audioprocessingmode: 0, .. } => {
+            Operator::Turbulence { mask, scale, timescale, sound, .. } => {
+                let speed = speed * sound.strength(heard.as_deref());
                 let scroll = r.turb_phase + timescale * (r.birth + age);
                 vel += simplex::flow((*home + pos + scroll) * *scale) * xyz(*mask) * (r.turb_speed * speed * dt);
             }
@@ -1699,8 +1792,9 @@ fn advance(preset: &Preset, r: &Rolled, forces: &Forces, motion: &mut Motion, dt
                 distanceouter,
                 speedinner,
                 speedouter,
-                audioprocessingmode: 0,
+                sound,
             } => {
+                let speed = speed * sound.strength(heard.as_deref());
                 // The distance picks the force, and its sign the direction. Not weaker with distance of itself:
                 // 3354366708's stars, held back by `drag` 5, then trace a like angle at every radius, the star trails WE shows.
                 let out = (pos - points.get(*controlpoint).copied().flatten().unwrap_or_default() - xyz(*offset)).truncate();
@@ -1960,16 +2054,20 @@ fn lifetime(preset: &Preset, over: &InstanceOverride, salt: u64, n: u64) -> f32 
     (rolled.unwrap_or(3.0) * over.lifetime.max(0.0)).max(0.01)
 }
 
-fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, (began, ended): (f32, f32)) -> Emission {
-    let (base_rate, instantaneous) = match emitter {
-        Emitter::SphereRandom { rate, instantaneous, .. } | Emitter::BoxRandom { rate, instantaneous, .. } => {
-            (*rate, *instantaneous)
-        }
-        Emitter::Unknown => (0.0, 0.0),
-    };
+/// How many an emitter is to emit a second.
+fn asked(emitter: &Emitter, over: &InstanceOverride) -> f32 {
+    let (Emitter::SphereRandom { rate, .. } | Emitter::BoxRandom { rate, .. }) = emitter else { return 0.0 };
     // The object's `count` is how often, and says nothing of how many: 3035951916's fireflies stay ten under one of 2.
-    let asked = base_rate * over.count.max(0.0);
-    let idle = emitter.is_silent() || (asked <= 0.0 && instantaneous <= 0.0);
+    rate * over.count.max(0.0)
+}
+
+fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, (began, ended): (f32, f32)) -> Emission {
+    let instantaneous = match emitter {
+        Emitter::SphereRandom { instantaneous, .. } | Emitter::BoxRandom { instantaneous, .. } => *instantaneous,
+        Emitter::Unknown => 0.0,
+    };
+    let asked = asked(emitter, over);
+    let idle = emitter.reacts().is_some() || (asked <= 0.0 && instantaneous <= 0.0);
     let maxcount = if idle { 0 } else { (preset.maxcount.round() as u32).max(1) };
     Emission {
         // A burst alone never comes again: a rate this low is after the last frame.
@@ -2624,12 +2722,17 @@ fn collect_emitter(
         points: points.map(|point| point.map(|at| birth.map_or(at, |birth| birth * at))),
         speed: place.overrides.speed.max(0.0),
         level,
+        heard: place.heard.clone(),
     };
-    let known = cache.as_deref();
     let longest = longest_lifetime(preset, &place.overrides);
     let life = |n| lifetime(preset, &place.overrides, salt, n);
-    let rolled = |born: &Born| roll_born(preset, emitter, &points, salt, born, began, birth, &worn.dye);
-    let mut alive: Vec<Alive> = emitted(&em, time, 0.0, longest, life)
+    let births = match (emitter.reacts(), cache.as_deref_mut()) {
+        (Some(sound), Some(cache)) => cache.react(salt, time, asked(emitter, &place.overrides) * sound.strength(place.heard.as_deref()), preset, life),
+        _ => emitted(&em, time, 0.0, longest, life),
+    };
+    let known = cache.as_deref();
+    let rolled = |born: &Born| roll_born(preset, emitter, &points, salt, born, began, birth, &worn.dye, place.heard.as_deref());
+    let mut alive: Vec<Alive> = births
         .into_par_iter()
         .map(|born| {
             let Born { n, birth, .. } = born;
@@ -2750,7 +2853,7 @@ const MOST_ENDLESS: usize = 500;
 /// When the last particle dies of a system that emits from when to when `span` says.
 fn over_by(preset: &Preset, over: &InstanceOverride, salt: u64, span: (f32, f32)) -> f32 {
     let mut last = span.0;
-    for emitter in preset.emitter.iter().filter(|emitter| !emitter.is_silent()) {
+    for emitter in preset.emitter.iter().filter(|emitter| emitter.reacts().is_none()) {
         let (Emitter::SphereRandom { rate, .. } | Emitter::BoxRandom { rate, .. }) = emitter else { continue };
         if *rate > 0.0 {
             last = last.max(span.1 + longest_lifetime(preset, over));
@@ -2773,8 +2876,12 @@ fn roll_born(
     began: f32,
     birth: Option<Mat3>,
     dye: &Dye,
+    heard: Option<&Levels>,
 ) -> Rolled {
     let mut own = roll(preset, emitter, seed(salt, born.n), born.birth - began, dye);
+    for (sound, launch) in std::mem::take(&mut own.stirred) {
+        own.velocity += launch * sound.strength(heard);
+    }
     own.start += emitter.stands(points).unwrap_or_default();
     arrange(preset, points, born.n, &mut own, seed(salt.rotate_left(29), born.n));
     let (start, velocity) = birth.map_or((own.start, own.velocity), |birth| (birth * own.start, birth * own.velocity));
@@ -2865,6 +2972,7 @@ pub fn build_draw_list(
         let frame = cache.frame;
         cache.states.retain(|_, (_, seen)| *seen == frame);
         cache.running.retain(|_, (_, seen)| *seen == frame);
+        cache.reacting.retain(|_, (_, seen)| *seen == frame);
     }
     Ok(list)
 }
@@ -2880,6 +2988,13 @@ pub type TintCache = HashMap<(u64, u32), Pixmap>;
 /// Read and parse a preset and every child it names — the file work, done once
 /// so a live redraw can call `render_system_from` each frame without touching
 /// the archive.
+/// Whether any of these presets has something that moves with sound.
+pub fn listens(presets: &HashMap<String, Preset>) -> bool {
+    let emits = |emitter: &Emitter| emitter.reacts().is_some();
+    let moves = |operator: &Operator| matches!(operator, Operator::Turbulence { sound, .. } | Operator::Vortex { sound, .. } if sound.waits());
+    presets.values().any(|preset| preset.emitter.iter().any(emits) || preset.operator.iter().any(moves))
+}
+
 pub fn collect_system(
     archive: &mut Archive,
     assets: Option<&Path>,
@@ -3596,6 +3711,7 @@ mod tests {
             seed: 0,
             max_sim_steps: MAX_STEPS,
             pointer: None,
+            heard: None,
         }
     }
 
@@ -3671,7 +3787,7 @@ mod tests {
         let place = |json: &str, n: u64| {
             let p = preset(json);
             let points = control_points(&p, &test_placement(), None);
-            let r = roll_born(&p, &p.emitter[0], &points, 7, &Born { n, birth: 0.0, lifetime: 1.0 }, 0.0, None, &Dye::NONE);
+            let r = roll_born(&p, &p.emitter[0], &points, 7, &Born { n, birth: 0.0, lifetime: 1.0 }, 0.0, None, &Dye::NONE, None);
             (r.start.truncate().round(), r.velocity.truncate().round(), r.size)
         };
         let round = |more: &str| {
@@ -3853,6 +3969,28 @@ mod tests {
         let r = roll(&p, &p.emitter[0], seed(0, 0), 0.0, &Dye::NONE);
         let live = simulate(&p, &r, &Forces::of(1, 0.18), 2.0, MAX_STEPS, BARE);
         assert!((live.rotation.z.abs() - 2.5 * 0.18 * 2.0).abs() < 1e-3, "{}", live.rotation);
+    }
+
+    /// 3450697231's `reactive Stars`: none in silence, as in a muted capture, and as many as the sound asks for.
+    #[test]
+    fn sound_draws_particles_out() {
+        let stars = r#"{"emitter":[{"name":"sphererandom","rate":20,"audioprocessingmode":3,"audioprocessingbounds":"0.5 1"}],"maxcount":64,
+            "renderer":[{"name":"sprite"}],"initializer":[{"name":"lifetimerandom","min":9,"max":9},{"name":"sizerandom","min":8,"max":8}]}"#;
+        let presets = HashMap::from([("root".to_string(), sheeted(stars, 1))]);
+        assert!(listens(&presets));
+        let table = sprite_table(&presets);
+        let mut cache = SimCache::default();
+        let mut after = |level: f32, from: u8| {
+            let heard = Some(Arc::new(Levels { sides: [[level; 64]; 2] }));
+            let place = Placement { heard, ..test_placement() };
+            (1..=20).map(|step| {
+                let time = f32::from(from) + f32::from(step as u8) * 0.05;
+                build_draw_list(&presets, &table, "root", &place, time, Some(&mut cache)).unwrap().items.len()
+            }).last()
+        };
+        assert_eq!(after(0.0, 0), Some(0));
+        assert_eq!(after(0.5, 1), Some(0), "below its bounds");
+        assert!((9..=11).contains(&after(0.75, 2).unwrap()), "half way between them, half as many");
     }
 
     /// 2992022633's mouse trail: a particle is born where the pointer is and stays there when the pointer goes on.

@@ -16,6 +16,7 @@
 //! mouse position, system audio, time of day, now-playing media — is wired up
 //! yet; see plan.md.
 
+use crate::audio::Ear;
 use crate::export::ffmpeg::Source;
 use crate::desktop::{self, Presentation};
 use crate::export::Resolution;
@@ -100,6 +101,7 @@ pub fn run(
         state: None,
         scripted: Scripted::new(scripts, scene),
         pointer: Pointer::new(scene),
+        ear: None,
         sounds,
     };
     event_loop.run_app(&mut app).context("running the simulator window")
@@ -124,6 +126,8 @@ struct App<'a> {
     state: Option<State>,
     scripted: Option<Scripted>,
     pointer: Pointer,
+    /// Listens to what the machine is playing, when anything of the scene moves with it.
+    ear: Option<Ear>,
     sounds: Option<Sounds>,
 }
 
@@ -179,6 +183,33 @@ impl Sounds {
         };
         self.player.wish(self.objects.iter().map(wish).collect());
     }
+}
+
+/// Tell the chains, the particles and the scripts what the machine is playing at `time`.
+fn listen(ear: &mut Ear, layers: &mut [LiveLayer], scripted: Option<&Scripted>, time: f32) {
+    let Some(heard) = ear.listen(time) else { return };
+    if let Some(host) = scripted.and_then(|scripted| scripted.host.as_ref())
+        && let Err(error) = host.listen(heard)
+    {
+        eprintln!("  {error:#}");
+    }
+    let heard = Arc::new(heard.clone());
+    for layer in layers {
+        if let LiveKind::Particle { placement, .. } | LiveKind::ParticleGpu { placement, .. } = &mut layer.kind {
+            placement.heard = Some(Arc::clone(&heard));
+        }
+        if let Some(chain) = layer.chain.as_ref().filter(|chain| chain.listens()) {
+            chain.heard.replace(Some(Arc::clone(&heard)));
+            layer.drawn.set(false);
+        }
+    }
+}
+
+/// Whether anything of the scene moves with sound.
+fn listens(scene: &Scene, layers: &[LiveLayer]) -> bool {
+    let kind = |kind: &LiveKind| matches!(kind, LiveKind::Particle { presets, .. } | LiveKind::ParticleGpu { presets, .. } if particle::listens(presets));
+    let scripts = || scene.objects.iter().flat_map(|object| &object.scripts).any(|script| script.script.contains("registerAudioBuffers"));
+    layers.iter().any(|layer| kind(&layer.kind) || layer.chain.as_ref().is_some_and(EffectChain::listens)) || scripts()
 }
 
 /// Where the pointer is.
@@ -344,6 +375,7 @@ struct Placement {
 }
 
 /// Which per-frame work a live layer needs before it is composited.
+#[expect(clippy::large_enum_variant, reason = "one a layer, a few dozen in all, and never moved about")]
 enum LiveKind {
     /// A plain image layer: texture uploaded once, never changes.
     Image,
@@ -2440,11 +2472,14 @@ fn bloom_now(published: bloom::Settings, scene: &Scene, scripted: Option<&Script
 /// Returns `true` when the caller should close the window (the debug dump hook
 /// asks for this after writing its frame).
 fn redraw(app: &mut App, time: f32) -> Result<bool> {
-    let App { static_scene, state, scripted, scene, pointer, sounds, .. } = app;
+    let App { static_scene, state, scripted, scene, pointer, ear, sounds, .. } = app;
     let (Some(state), Some(static_scene)) = (state.as_mut(), static_scene.as_ref()) else {
         return Ok(false);
     };
     pointer.follow(scene, static_scene, &mut state.layers, time);
+    if let Some(ear) = ear {
+        listen(ear, &mut state.layers, scripted.as_ref(), time);
+    }
     if let Some(scripted) = scripted.as_mut() {
         scripted.focus = pointer.cursor.focus;
         // `SIMULATE_CLICK`: a press of the pinned pointer at that moment, so that what it brings up can be dumped.
@@ -2936,7 +2971,10 @@ impl ApplicationHandler for App<'_> {
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         match self.open_window(event_loop) {
-            Ok(state) => self.state = Some(state),
+            Ok(state) => {
+                self.ear = listens(self.scene, &state.layers).then(Ear::open).flatten();
+                self.state = Some(state);
+            }
             Err(error) => {
                 eprintln!("Error: opening the simulator window\nCaused by: {error:#}");
                 event_loop.exit();

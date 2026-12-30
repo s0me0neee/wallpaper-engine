@@ -89,6 +89,12 @@ pub fn uses_uniform(program: &Program, name: &str) -> bool {
     program.float_widths.contains_key(name)
 }
 
+/// The spectra a program reads: which uniform, of which side and in how many bands.
+pub fn spectra(program: &Program) -> impl Iterator<Item = (&str, usize, usize)> {
+    let found = |name: &'_ String| crate::audio::spectrum_uniform(name);
+    program.float_widths.keys().filter_map(move |name| found(name).map(|(side, count)| (name.trim_end_matches("[0]"), side, count)))
+}
+
 /// Component count per active float-typed uniform, by name.
 fn float_widths(gl: &glow::Context, program: glow::Program) -> HashMap<String, usize> {
     let count = unsafe { gl.get_active_uniforms(program) };
@@ -1082,7 +1088,7 @@ fn set_uniform_matrix4(gl: &glow::Context, program: glow::Program, name: &str, v
 }
 
 /// Set a uniform whose GLSL type is inferred from how many floats it got:
-/// 1 -> float, 2 -> vec2, 3 -> vec3, 4 -> vec4.
+/// 1 -> float, 2 -> vec2, 3 -> vec3, 4 -> vec4, more -> an array of floats.
 fn set_uniform_floats(gl: &glow::Context, program: glow::Program, name: &str, values: &[f32]) {
     let Some(location) = (unsafe { gl.get_uniform_location(program, name) }) else {
         return;
@@ -1094,7 +1100,8 @@ fn set_uniform_floats(gl: &glow::Context, program: glow::Program, name: &str, va
             [x, y] => gl.uniform_2_f32(location, *x, *y),
             [x, y, z] => gl.uniform_3_f32(location, *x, *y, *z),
             [x, y, z, w] => gl.uniform_4_f32(location, *x, *y, *z, *w),
-            _ => {}
+            [] => {}
+            _ => gl.uniform_1_f32_slice(location, values),
         }
     }
 }

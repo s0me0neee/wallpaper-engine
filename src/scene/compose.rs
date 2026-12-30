@@ -1988,6 +1988,7 @@ fn static_particle<'a>(
         seed: object.id.unsigned_abs(),
         max_sim_steps: particle::EXACT_SIM_STEPS,
         pointer: None,
+        heard: None,
     };
 
     let blend = particle::layer_blend(archive, &preset_path);

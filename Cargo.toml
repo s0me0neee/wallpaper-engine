@@ -66,6 +66,8 @@ fontdb = "0.24.0"
 serde_json_lenient = "0.2"
 glsl-lang-pp = { version = "0.8", features = ["full"] }
 rustybuzz = "0.20"
+# The spectrum of what is playing, for audio-reactive wallpapers. Any length will do, so WE's 1/23 s needs no resampling.
+rustfft = "6.4"
 
 # CGL has no true surfaceless or pbuffer surface, only a window's; these three
 # build the one never-shown NSWindow the headless GL context attaches to

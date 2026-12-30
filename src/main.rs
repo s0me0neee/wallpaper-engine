@@ -6,6 +6,7 @@
 //! rendering and are not built yet. `unpack` and `tex` remain as the debugging
 //! tools the container work was built with.
 
+mod audio;
 mod desktop;
 mod export;
 mod json;

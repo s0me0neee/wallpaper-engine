@@ -245,6 +245,12 @@ impl ScriptHost {
         self.eval(&format!("__we.media('{name}', {event});")).map_err(|error| anyhow!("telling the scripts of the song: {error}"))
     }
 
+    /// Tell the scripts what the machine is playing now: what `registerAudioBuffers` gave them changes by itself.
+    pub fn listen(&self, heard: &crate::audio::Levels) -> Result<()> {
+        let [left, right] = &heard.sides;
+        self.eval(&format!("__we.listen({left:?}, {right:?});")).map_err(|error| anyhow!("telling the scripts of the sound: {error}"))
+    }
+
     /// Give the host `__weSample(track, frame)`, so a keyframed value a script also drives bends along the same
     /// curves as one it does not.
     fn share_tracks(&self, tracks: Vec<Track>) -> rquickjs::Result<()> {

@@ -11,6 +11,7 @@
 
 use super::compose::{self, Composite};
 use super::model::{self, Effect, EffectBind, EffectDefinition, Material, Object, Scene};
+use crate::audio::Levels;
 use crate::export::Resolution;
 use crate::pkg::Archive;
 use crate::render::{capture, gpu::Gpu, pass};
@@ -25,7 +26,7 @@ use serde_json::Value;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 /// No transform: the fixed fullscreen quad already spans clip space, so the
 /// vertex shader's `g_ModelViewProjectionMatrix * a_Position` is a no-op.
@@ -414,6 +415,8 @@ pub struct EffectChain {
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
     pub cursor: Cell<compose::Cursor>,
+    /// What the machine is playing, for the shaders that move with it.
+    pub heard: RefCell<Option<Arc<Levels>>>,
     /// From the canvas to the layer (`pass::DrawCall::unproject`), which is where `xray` and an iris that follows the
     /// pointer look for it: as though the layer were the canvas, 3640882040's patch sat a tenth of the picture off.
     pub unproject: Cell<[f32; 16]>,
@@ -448,6 +451,11 @@ impl EffectChain {
     pub fn follows_pointer(&self) -> bool {
         let asks = |pass: &CompiledPass, name| pass::uses_uniform(&pass.program, name);
         self.passes.iter().any(|pass| ["g_PointerPosition", "g_PointerPositionLast", "g_ParallaxPosition"].iter().any(|name| asks(pass, name)))
+    }
+
+    /// Whether any pass moves with what the machine is playing.
+    pub fn listens(&self) -> bool {
+        self.passes.iter().any(|pass| pass::spectra(&pass.program).next().is_some())
     }
 
     /// Whether any pass reads `g_Time`: of what `render_with` feeds a pass, the only input that moves on
@@ -566,6 +574,9 @@ impl EffectChain {
             floats.push(("g_PointerPositionLast".to_string(), cursor.last.to_vec()));
             // Camera parallax's focus point (`depthparallax` reads it).
             floats.push(("g_ParallaxPosition".to_string(), cursor.focus.to_vec()));
+            if let Some(heard) = &*self.heard.borrow() {
+                floats.extend(pass::spectra(&pass.program).map(|(name, side, count)| (name.to_string(), heard.bands(side, count))));
+            }
             let (width, height) = self.screen;
             floats.push(("g_Screen".to_string(), vec![width, height, width / height]));
             floats.push(("g_TexelSize".to_string(), vec![1.0 / width, 1.0 / height]));
@@ -799,7 +810,7 @@ pub fn prepare_effect_chain(
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
     let cursor = Cell::new(compose::Cursor::default());
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, heard: RefCell::default(), unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
 }
 
 /// Where a pass's two stages are, without their extensions. The one that lights a picture is ours (`scene::light`).

@@ -132,9 +132,14 @@
     };
     const cancel = (stop) => { if (typeof stop === 'function') stop(); };
 
+    const audioBuffers = [];
     const audio = (resolution) => {
-        const n = resolution || 16;
-        return { left: new Float32Array(n), right: new Float32Array(n), average: new Float32Array(n), resolution: n };
+        // Three sizes there are, and whatever else a script asks for it gets the first with room for.
+        const n = [16, 32, 64].find((size) => size >= (Number(resolution) || 16)) || 64;
+        const side = () => new Float32Array(n);
+        const buffers = { left: side(), right: side(), average: side(), resolution: n };
+        audioBuffers.push(buffers);
+        return buffers;
     };
 
     const engine = {
@@ -671,6 +676,17 @@
                 // helpers a later layer's init has not finished preparing yet.
                 else if (this.stage === 'apply') call(script, 'apply', 'applyUserProperties', engine.userProperties);
                 else call(script, 'update', 'update', get(script));
+            }
+        },
+        listen(left, right) {
+            for (const buffers of audioBuffers) {
+                const each = left.length / buffers.resolution;
+                for (let band = 0; band < buffers.resolution; band += 1) {
+                    const loudest = (side) => Math.max(...side.slice(band * each, (band + 1) * each));
+                    buffers.left[band] = loudest(left);
+                    buffers.right[band] = loudest(right);
+                    buffers.average[band] = (buffers.left[band] + buffers.right[band]) / 2;
+                }
             }
         },
         interrupted() {
