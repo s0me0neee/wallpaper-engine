@@ -148,6 +148,7 @@
         userProperties: {},
         AUDIO_RESOLUTION_16: 16, AUDIO_RESOLUTION_32: 32, AUDIO_RESOLUTION_64: 64,
         registerAudioBuffers: audio,
+        registerAsset: (file) => file,
         setTimeout: (f, ms) => schedule(f, ms, false), setInterval: (f, ms) => schedule(f, ms, true),
         clearTimeout: cancel, clearInterval: cancel,
         isDesktopDevice: () => true, isMobileDevice: () => false, isWallpaper: () => true, isScreensaver: () => false,
@@ -358,8 +359,13 @@
         _advance(dt) { if (this.#playing) this.#seconds += dt * (Number(this.rate) || 0); }
     }
     class Layer {
-        constructor({ imageLayer, particles, sounds, effects, clips, animationLayers, tracks, sheet, ...state }) {
+        constructor({ made, published: initial, imageLayer, particles, sounds, effects, clips, animationLayers, tracks, sheet, ...state }) {
             const hidden = (name, value) => Object.defineProperty(this, name, { value, enumerable: false, writable: true });
+            hidden('_made', made ?? null);
+            // Not in the scene: one a script is yet to make, or has destroyed.
+            hidden('_gone', this._made !== null);
+            hidden('_initial', initial ?? null);
+            for (const name of ['_kind', '_config', '_by']) hidden(name, undefined);
             hidden('imageLayer', imageLayer);
             hidden('_particles', particles);
             hidden('_stopped', false);
@@ -382,12 +388,16 @@
             hidden('_sheet', sheet ? new TextureAnimation(sheet) : null);
             hidden('_holders', new Map());
             Object.assign(this, state);
-            for (const field of vectorFields) this[field] = new Vec3(state[field]);
+            // Recorded: WE hands out a copy and keeps a copy, so 2258972713 moves one vector along to place 64 bars.
+            for (const field of vectorFields) {
+                let held = new Vec3(state[field]);
+                Object.defineProperty(this, field, { enumerable: true, get: () => copy(held), set: (value) => { held = copy(value); } });
+            }
             this.parallaxDepth = new Vec2(...state.parallaxDepth);
         }
         getParent() { return this.parentId === null ? null : byId.get(this.parentId) || null; }
         setParent(layer) { this.parentId = layer ? layer.id : null; }
-        getChildren() { return layers.filter((l) => l.parentId === this.id); }
+        getChildren() { return layers.filter((l) => l.parentId === this.id && !l._gone); }
         getTextureAnimation() { return this._sheet; }
         getAnimation(name) { return findAnimation(this, name); }
         getAnimationLayer(key) {
@@ -433,16 +443,69 @@
         emitParticles() {}
         getTransformMatrix() { return { m: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }; }
     }
+    const structured = (value) => JSON.parse(JSON.stringify(value));
     let publishedBloom = [];
+    // Layers a script makes. All of them were found in a rehearsal and are among `layers`, unmade (`scene::made`).
+    let rehearsal = false;
+    let originals = [];
+    const plain = (v) => (isVector(v) ? v.toArray().join(' ') : Array.isArray(v) ? v.map(plain)
+        : v && typeof v === 'object' ? Object.fromEntries(Object.entries(v).map(([k, x]) => [k, plain(x)])) : v);
+    const still = (v) => (v && typeof v === 'object' && 'value' in v ? v.value : v);
+    const vector = (v, usual) => new Vec3(published(plain(still(v))) ?? usual);
+    const fresh = (config) => {
+        const count = layers.filter((l) => l._made !== null).length;
+        if (!rehearsal || count >= 2000) return null;
+        const layer = new Layer({
+            made: count, id: -1 - count, name: config.name ?? '', parentId: config.parent ?? null,
+            origin: [0, 0, 0], scale: [1, 1, 1], angles: [0, 0, 0], color: [1, 1, 1], size: vector(config.size, 0).toArray(),
+            visible: true, alpha: 1, brightness: 1, text: still(config.text) ?? null, horizontalalign: config.horizontalalign, verticalalign: config.verticalalign, parallaxDepth: [1, 1], alignment: config.alignment,
+            imageLayer: !!config.image, particles: !!config.particle, clips: [], animationLayers: [], tracks: [],
+            effects: (config.effects ?? []).map((effect) => ({
+                name: effect.name, visible: true, passes: (effect.passes ?? []).map((pass) => pass.constantshadervalues ?? {}),
+            })),
+        });
+        layer._config = config;
+        layer._by = current ? current.layer : null;
+        layers.push(layer);
+        byId.set(layer.id, layer);
+        return layer;
+    };
+    const createLayer = (wanted) => {
+        const config = typeof wanted === 'string' ? { image: wanted } : plain(wanted);
+        if (!config) return null;
+        const kind = `${config.image}|${config.particle}|${still(config.text)}`;
+        const free = layers.filter((l) => l._made !== null && l._gone).sort((a, b) => a._made - b._made);
+        const layer = free.find((l) => l._kind === kind) ?? free.find((l) => l._kind === undefined) ?? fresh(config);
+        if (!layer) return null;
+        layer._kind = kind;
+        layer._gone = false;
+        layer.visible = still(config.visible) ?? true;
+        layer.alpha = still(config.alpha) ?? 1;
+        layer.origin = vector(config.origin, 0);
+        layer.scale = vector(config.scale, 1);
+        layer.color = vector(config.color, 1);
+        layer.angles = vector(config.angles, 0).multiply(180 / Math.PI);
+        return layer;
+    };
+    const present = () => layers.filter((l) => !l._gone);
+    const layerOf = (key) => (key instanceof Layer ? key : thisScene.getLayer(key));
     const thisScene = {
-        getLayer: (key) => (typeof key === 'number' ? byId.get(key) : layers.find((l) => l.name === key)) || null,
+        getLayer: (key) => (typeof key === 'number' ? byId.get(key) : (layers.find((l) => l.name === key && l._made === null) || present().find((l) => l.name === key))) || null,
         getLayerByID: (id) => byId.get(Number(id)) || null,
-        getLayerCount: () => layers.length,
+        getLayerCount: () => present().length,
         getAnimation: (name) => layers.reduce((found, layer) => found || findAnimation(layer, name), null),
         getLayerIndex: (layer) => layers.indexOf(layer),
-        enumerateLayers: () => layers.slice(),
-        getInitialLayerConfig: () => null,
-        createLayer: () => null, destroyLayer() {}, sortLayer() {},
+        enumerateLayers: present,
+        getInitialLayerConfig: (key) => structured(layerOf(key)?._initial ?? null),
+        createLayer,
+        destroyLayer(key) { const layer = layerOf(key); if (layer) layer._gone = true; return !!layer; },
+        // The rehearsal has put the new layers where they belong; the scene's own stay where they are.
+        sortLayer(key, index) {
+            const layer = layerOf(key);
+            if (!rehearsal || !layer || layer._made === null) return;
+            layers.splice(layers.indexOf(layer), 1);
+            layers.splice(Math.max(0, Math.min(Number(index) || 0, layers.length)), 0, layer);
+        },
         bloom: false, bloomstrength: 1, bloomthreshold: 1,
     };
 
@@ -640,11 +703,13 @@
                 Math.random = () => { roll = (roll * 48271) % 2147483647; return roll / 2147483647; };
             }
             [thisScene.bloom, thisScene.bloomstrength, thisScene.bloomthreshold] = publishedBloom = config.bloom;
+            rehearsal = config.rehearsal;
             for (const state of config.layers) {
                 const layer = new Layer(state);
                 layers.push(layer);
                 byId.set(layer.id, layer);
             }
+            originals = layers.slice();
         },
         register(index, path, factory, properties, initial) {
             const layer = layers[index];
@@ -662,6 +727,13 @@
             } catch (error) {
                 fail(script, 'loading', error);
             }
+        },
+        made: () => layers.filter((l) => l._made !== null).length,
+        rehearsed() {
+            return JSON.stringify(layers.map((l) => {
+                const made = l._made !== null;
+                return { index: made ? null : originals.indexOf(l), made: l._made, config: made ? l._config : null, by: made && l._by !== null ? originals.indexOf(l._by) : null, alignment: l.alignment ?? null };
+            }));
         },
         // A script QuickJS interrupts cannot catch that itself, so the pass keeps a cursor: `run` goes on from
         // the script after the one being called, and `interrupted` marks that one failed.
@@ -727,7 +799,7 @@
             return JSON.stringify({
                 layers: layers.map((l) => ({
                     depth: depth(l.parallaxDepth),
-                    visible: !!l.visible && !(l._particles && l._stopped), alpha: Number(l.alpha), origin: vector(l.origin), scale: vector(l.scale),
+                    visible: !!l.visible && !l._gone && !(l._particles && l._stopped), alpha: Number(l.alpha), origin: vector(l.origin), scale: vector(l.scale),
                     angles: vector(l.angles), color: vector(l.color), text: typeof l.text === 'string' ? l.text : null,
                     clips: l._animationLayers.map((a) => a._pose()).filter((pose) => pose),
                     tracks: l._tracks.map((t) => t.playback.getFrame()),

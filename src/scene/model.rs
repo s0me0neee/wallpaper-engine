@@ -240,7 +240,7 @@ fn hoist_property_scripts(node: &mut Value) {
                     return;
                 }
                 for (key, value) in map {
-                    if key != HOISTED_SCRIPT && key != HOISTED_SCRIPT_PROPERTIES {
+                    if key != HOISTED_SCRIPT && key != HOISTED_SCRIPT_PROPERTIES && !(path.is_empty() && key == "published") {
                         collect(value, &if path.is_empty() { key.clone() } else { format!("{path}.{key}") }, out, tracks);
                     }
                 }
@@ -586,6 +586,13 @@ pub struct Object {
     /// `origin`/`scale`/`angles` below are relative to this parent.
     #[serde(default)]
     pub parent: Option<i64>,
+
+    /// The object is one a script makes, the how manieth, and `published` what `getInitialLayerConfig` says of any object, for a
+    /// scene that asks (`scene::made`).
+    #[serde(default)]
+    pub made: Option<i64>,
+    #[serde(default)]
+    pub published: Option<Value>,
 
     /// Path to a model JSON, for image layers.
     #[serde(default)]

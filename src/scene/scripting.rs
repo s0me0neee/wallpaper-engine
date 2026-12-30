@@ -115,6 +115,10 @@ pub struct ScriptHost {
 /// `epoch_ms` pins the scripts' clock (`Date`, `engine.timeOfDay`) to a moment, for comparing against a
 /// capture taken then — `None` is the real clock.
 pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32), epoch_ms: Option<f64>) -> Result<Option<ScriptHost>> {
+    begin(scene, properties, canvas, epoch_ms, false)
+}
+
+fn begin(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32), epoch_ms: Option<f64>, rehearsal: bool) -> Result<Option<ScriptHost>> {
     if scene.objects.iter().all(|object| object.scripts.is_empty()) {
         return Ok(None);
     }
@@ -139,6 +143,7 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
         "epoch": epoch_ms,
         "bloom": [scene.general.bloom, scene.general.bloomstrength, scene.general.bloomthreshold],
         "layers": layers,
+        "rehearsal": rehearsal,
     });
     host.share_tracks(sampled).map_err(|error| anyhow!("sharing the keyframe tracks: {error}"))?;
     host.eval(HOST).map_err(|error| anyhow!("the script host: {error}"))?;
@@ -166,19 +171,59 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
     Ok(Some(host))
 }
 
+/// The size a scene's scripts are told the canvas has.
+pub fn canvas(scene: &Scene) -> (u32, u32) {
+    scene.general.orthographic.map_or((1920, 1080), |ortho| (ortho.width, ortho.height))
+}
+
+/// One layer as a rehearsal of the scripts left it, from the bottom of the scene to the top.
+#[derive(Debug, Deserialize)]
+pub struct Rehearsed {
+    /// Which of the scene's objects it is, or `None` for one a script made.
+    pub index: Option<usize>,
+    /// For one that was made: the how manieth, what the script asked for, and the object whose script it was.
+    pub made: Option<i64>,
+    pub config: Option<Value>,
+    pub by: Option<usize>,
+    pub alignment: Option<String>,
+}
+
+/// Run the scene's scripts as if it had just opened, to see what layers they make: until none came for a second, or for twenty.
+pub fn rehearse(scene: &Scene, properties: &Map<String, Value>) -> Result<Vec<Rehearsed>> {
+    const STEP: f32 = 1.0 / 30.0;
+    let Some(host) = begin(scene, properties, canvas(scene), Some(0.0), true)? else { return Ok(Vec::new()) };
+    let count = || host.eval_string("String(__we.made())").map_err(|error| anyhow!("counting the new layers: {error}"));
+    let (mut made, mut since) = (count()?, 0);
+    for at in 1..600_u16 {
+        advance(&host, f32::from(at) * STEP, STEP)?;
+        let now = count()?;
+        since = if now == made { since + 1 } else { 0 };
+        made = now;
+        if since == 30 {
+            break;
+        }
+    }
+    let layers = host.eval_string("__we.rehearsed()").map_err(|error| anyhow!("reading the new layers: {error}"))?;
+    serde_json::from_str(&layers).context("parsing the new layers")
+}
+
 /// Advance every script to `time` seconds, `dt` after the last step, and read the layers back.
 pub fn step(host: &ScriptHost, time: f32, dt: f32) -> Result<Frame> {
-    if host.eval(&format!("__we.begin({time}, {dt});")).is_err() {
-        // A timer that would not finish; timers are few, so all of them go rather than a guess at which.
-        host.eval("__we.dropTimers();").map_err(|error| anyhow!("dropping the timers: {error}"))?;
-    }
-    host.run_scripts()?;
+    advance(host, time, dt)?;
     let state = host.eval_string("__we.state()").map_err(|error| anyhow!("reading the scripts' state: {error}"))?;
     let mut frame: Frame = serde_json::from_str(&state).context("parsing the scripts' state")?;
     for layer in &mut frame.layers {
         layer.angles = layer.angles.map(f32::to_radians);
     }
     Ok(frame)
+}
+
+fn advance(host: &ScriptHost, time: f32, dt: f32) -> Result<()> {
+    if host.eval(&format!("__we.begin({time}, {dt});")).is_err() {
+        // A timer that would not finish; timers are few, so all of them go rather than a guess at which.
+        host.eval("__we.dropTimers();").map_err(|error| anyhow!("dropping the timers: {error}"))?;
+    }
+    host.run_scripts()
 }
 
 /// A script's value as uniform components: a number, a bool, a `"r g b"` string, an array or a vector.
@@ -208,7 +253,7 @@ pub fn pressable(scene: &Scene) -> Vec<usize> {
 /// after `start`, which hands the scripts the published values.
 pub fn unbake_scripted(scene: &mut Scene) {
     for object in &mut scene.objects {
-        if object.scripts.iter().any(|script| script.path == "alpha") {
+        if object.scripts.iter().any(|script| script.path == "alpha") || object.made.is_some() {
             object.alpha = 1.0;
         }
         if tinted(object) {
@@ -224,7 +269,7 @@ pub fn tinted(object: &Object) -> bool {
         Some(_) => !model::text_buffered(object),
         None => object.image.is_some() && object.puppet.is_none(),
     };
-    shown && object.scripts.iter().any(|script| script.path == "color")
+    shown && (object.made.is_some() || object.scripts.iter().any(|script| script.path == "color"))
 }
 
 impl ScriptHost {
@@ -331,6 +376,9 @@ fn layer_config(object: &Object, sampled: &mut Vec<Track>) -> Value {
         "angles": [object.angles.x.to_degrees(), object.angles.y.to_degrees(), object.angles.z.to_degrees()],
         "color": vector(object.color),
         "size": object.size.map_or(json!([0, 0, 0]), vector),
+        "alignment": object.alignment,
+        "made": object.made,
+        "published": object.published,
         "visible": object.visible,
         "alpha": object.alpha,
         "brightness": object.brightness,
@@ -418,6 +466,15 @@ mod tests {
         assert_eq!(film("export function update() {}"), None);
         assert_eq!(film("export function init() { thisLayer.getVideoTexture().rate = 2; }"), Some(3.0));
         assert_eq!(film("export function update() { if (engine.runtime > 1) return; thisLayer.getVideoTexture().pause(); }"), Some(0.5));
+    }
+
+    /// Recorded: a square stayed at 200 when its script wrote `thisLayer.origin.x = 900`, and at 500 when what it had been
+    /// given as its origin moved on.
+    #[test]
+    fn a_layer_keeps_its_own_vectors() {
+        let place = |script: &str| run(&format!(r#"{{"objects":[{{"id":1,"origin":"200 0 0","visible":{{"value":true,"script":"{script}"}}}}]}}"#), &[0.5, 1.0]).layers[0].origin[0];
+        assert_eq!(place("export function update() { thisLayer.origin.x = 900; }"), 200.0);
+        assert_eq!(place("const o = new Vec3(500, 0, 0); export function init() { thisLayer.origin = o; } export function update() { o.x = 900; }"), 500.0);
     }
 
     #[test]

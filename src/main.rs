@@ -655,12 +655,11 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
     let mut archive = pkg::Archive::open(package)?;
     let assets = we_assets(args.we_assets.as_ref());
     archive.set_fallback(assets.clone());
-    let mut scene = scene::load(&mut archive, &project.properties)?;
+    let mut scene = scene::made::load(&mut archive, &project.properties)?;
 
     // `SIMULATE_CLOCK` (Unix seconds) pins the scripts' wall clock, to match a capture taken then.
     let epoch_ms = std::env::var("SIMULATE_CLOCK").ok().and_then(|value| value.parse::<f64>().ok()).map(|seconds| seconds * 1000.0);
-    let canvas = scene.general.orthographic.map_or((1920, 1080), |ortho| (ortho.width, ortho.height));
-    let scripts = scene::scripting::start(&scene, &project.properties, canvas, epoch_ms).unwrap_or_else(|error| {
+    let scripts = scene::scripting::start(&scene, &project.properties, scene::scripting::canvas(&scene), epoch_ms).unwrap_or_else(|error| {
         println!("  scripts not run: {error:#}");
         None
     });
