@@ -124,7 +124,7 @@ pub struct Frame {
     pub flip: (bool, bool),
     /// The roll the raster will be drawn at about its own centre, though the layer turns about its origin.
     pub roll: f32,
-    /// For a layer with effects, layer units per canvas pixel (`StaticImage::texel_scale`).
+    /// For a layer drawn by way of a buffer (`model::text_buffered`), layer units per canvas pixel (`StaticImage::texel_scale`).
     pub texel_scale: Option<(f32, f32)>,
 }
 
@@ -475,7 +475,8 @@ fn tint(color: Vec3, alpha: f32) -> Rgba<u8> {
         clippy::cast_sign_loss,
         reason = "clamped to 0.0..=1.0 before the cast"
     )]
-    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    // Down to a whole step, as recorded: 0.7 draws as 178 of 255.
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0) as u8;
     Rgba([channel(color.x), channel(color.y), channel(color.z), alpha])
 }
 

@@ -717,6 +717,9 @@ pub struct Object {
     /// object but four, all in `scene_example8`.
     #[serde(default, rename = "colorBlendMode")]
     pub color_blend_mode: i32,
+    /// Light the machine's LEDs with this layer. A text that does is drawn by way of a buffer (`text_buffered`).
+    #[serde(default)]
+    pub ledsource: bool,
 
     /// Whether a composition layer starts from the frame beneath it. False starts it transparent, holding only
     /// its own children: 3497488774's notice, which another layer samples and crops. Absent means it copies.
@@ -1060,6 +1063,12 @@ pub fn label(object: &Object) -> String {
 }
 
 /// Effects that would actually be drawn.
+/// Whether WE draws this text into a buffer that starts from the frame beneath it (`LiveLayer::ink` in `simulate`), as it does
+/// for effects, a blend mode or `ledsource`; what is translucent comes out of it fainter (plan.md §4.45).
+pub fn text_buffered(object: &Object) -> bool {
+    object.ledsource || object.color_blend_mode != 0 || visible_effects(object).next().is_some()
+}
+
 pub fn visible_effects(object: &Object) -> impl Iterator<Item = &Effect> {
     object.effects.iter().filter(|effect| effect.visible)
 }
@@ -1264,6 +1273,16 @@ mod tests {
     /// `track`'s first channel, `seconds` in.
     fn sample(track: &Track, seconds: f32) -> Option<f32> {
         sample_channel(track, 0, frame_at(track, seconds))
+    }
+
+    /// Recorded: such a text at 0.4 shows at 0.064, and one of its own at 0.4 (plan.md §4.45).
+    #[test]
+    fn a_text_that_lights_leds_or_blends_is_buffered() {
+        let buffered = |fields: &str| {
+            let object: Object = crate::json::from_slice(format!(r#"{{"text":"a"{fields}}}"#).as_bytes()).unwrap();
+            text_buffered(&object)
+        };
+        assert_eq!(["", r#","ledsource":true"#, r#","colorBlendMode":7"#, r#","ledsource":false"#].map(buffered), [false, true, true, false]);
     }
 
     #[test]

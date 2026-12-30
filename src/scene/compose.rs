@@ -903,7 +903,7 @@ fn text_frame(canvas: &Canvas, object: &Object, anchor: &Anchor) -> text::Frame 
         unit: ((anchor.scale.x * canvas.scale).abs(), (anchor.scale.y * canvas.scale).abs()),
         flip: (anchor.scale.x < 0.0, anchor.scale.y < 0.0),
         roll: anchor.roll,
-        texel_scale: model::visible_effects(object).next().map(|_| texel_scale),
+        texel_scale: model::text_buffered(object).then_some(texel_scale),
     }
 }
 

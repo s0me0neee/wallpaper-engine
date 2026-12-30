@@ -546,7 +546,8 @@ struct LiveLayer {
     additive: bool,
     /// The layer's own effect chain, compiled once. `None` if it has no effects.
     chain: Option<EffectChain>,
-    /// What the effects of a text start from: the frame beneath it with the glyphs on it, and none of the frame in its alpha.
+    /// What a text's effects start from, or without them what is drawn (`model::text_buffered`): the frame beneath it with the
+    /// glyphs on it, and none of the frame in its alpha.
     /// An effect that adds to a colour or parts its channels shows it (3354366708's date, 2582765611's clock).
     ink: Option<pass::Target>,
     /// `chain`'s output has been drawn, and so stays as it is when `still_chain`.
@@ -1371,7 +1372,7 @@ impl App<'_> {
                 references: compose::layer_references(object).collect(),
                 source: static_scene.sources.contains(&object.id),
                 additive: blend == Blend::Add,
-                ink: ink_region(gl, item, chain.as_ref(), static_scene.hdr)?,
+                ink: ink_region(gl, item, static_scene.hdr)?,
                 chain,
                 drawn: Cell::new(false),
                 textures,
@@ -1434,17 +1435,16 @@ fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i Rgb
     }
 }
 
-/// What a text's effects start from (`LiveLayer::ink`), if it has a chain of them.
-fn ink_region(gl: &glow::Context, item: &StaticItem, chain: Option<&EffectChain>, hdr: bool) -> Result<Option<pass::Target>> {
+/// The buffer a text is drawn by way of (`LiveLayer::ink`), if it is.
+fn ink_region(gl: &glow::Context, item: &StaticItem, hdr: bool) -> Result<Option<pass::Target>> {
     let StaticItem::Image(compose::StaticImage { text: Some(_), effect: Some((image, _)), .. }) = item else { return Ok(None) };
-    let region = || pass::Target::with_format(gl, image.width(), image.height(), target_format(hdr));
-    chain.map(|_| region()).transpose()
+    pass::Target::with_format(gl, image.width(), image.height(), target_format(hdr)).map(Some)
 }
 
 /// What a layer without a chain draws: its full-size pixels, not the ones a chain would have run on.
 fn drawn_image(item: &StaticItem, image: Option<RgbaImage>) -> Option<RgbaImage> {
     match item {
-        StaticItem::Image(layer) if layer.effect.is_some() => Some(layer.image.clone()),
+        StaticItem::Image(layer) if layer.effect.is_some() && layer.text.is_none() => Some(layer.image.clone()),
         _ => image,
     }
 }
@@ -1834,7 +1834,7 @@ fn layer_output(
         return Ok(Some(match &layer.kind {
             // Nothing processed it, so it is what was stacked into it.
             LiveKind::Composition { region, isolated: true, .. } => region.texture,
-            _ => textures.current(),
+            _ => layer.ink.as_ref().map_or(textures.current(), |ink| ink.texture),
         }));
     };
     let still = still_chain(layer, chain);
