@@ -766,10 +766,12 @@ const COMPOSITE_VERTEX: &str = "#version 330 core\n\
     uniform vec4 u_Rect;\n\
     uniform vec2 u_Target;\n\
     uniform vec2 u_Roll;\n\
+    uniform float u_Slant;\n\
     out vec2 v_TexCoord;\n\
     out vec2 v_Backdrop;\n\
     void main() {\n\
         vec2 local = (a_TexCoord - 0.5) * u_Rect.zw;\n\
+        local.x -= u_Slant * local.y;\n\
         vec2 rolled = vec2(local.x * u_Roll.x + local.y * u_Roll.y,\n\
                            -local.x * u_Roll.y + local.y * u_Roll.x);\n\
         vec2 pixel = u_Rect.xy + u_Rect.zw * 0.5 + rolled;\n\
@@ -796,14 +798,14 @@ pub type Area = (f32, f32, f32, f32);
 /// same layer's backdrop from being a 19-megatexel copy of a 8-megatexel canvas.
 pub fn backdrop_rect(
     (left, top, width, height): Area,
-    roll: f32,
+    (roll, slant): (f32, f32),
     (canvas_width, canvas_height): (u32, u32),
 ) -> (i32, i32, i32, i32) {
-    let (half_w, half_h) = (width / 2.0, height / 2.0);
+    let (half_w, half_h) = (width / 2.0 + (slant * height / 2.0).abs(), height / 2.0);
     // Half-extent of the rotated rect's own bounding box, the standard form.
     let (cos, sin) = (roll.cos().abs(), roll.sin().abs());
     let (bound_w, bound_h) = (half_w * cos + half_h * sin, half_w * sin + half_h * cos);
-    let (centre_x, centre_y) = (left + half_w, top + half_h);
+    let (centre_x, centre_y) = (left + width / 2.0, top + half_h);
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -867,7 +869,7 @@ const COMPOSITE_MAIN: &str = "\n\
     uniform sampler2D u_Backdrop;\n\
     uniform int u_Mode;\n\
     uniform float u_Alpha;\n\
-    uniform float u_Gain;\n\
+    uniform vec3 u_Gain;\n\
     uniform int u_Premultiplied;\n\
     void main() {\n\
         vec4 src = texture(u_Texture, v_TexCoord);\n\
@@ -970,8 +972,8 @@ pub fn composite_layer_blended(
     additive: bool,
     mode: i32,
     backdrop: Option<glow::Texture>,
-    roll: f32,
-    (alpha, gain): (f32, f32),
+    (roll, slant): (f32, f32),
+    (alpha, gain): (f32, [f32; 3]),
     premultiplied: bool,
 ) {
     let blended = mode != 0 && backdrop.is_some();
@@ -1022,11 +1024,14 @@ pub fn composite_layer_blended(
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Roll") {
             gl.uniform_2_f32_slice(Some(&location), &[roll.cos(), roll.sin()]);
         }
+        if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Slant") {
+            gl.uniform_1_f32(Some(&location), slant);
+        }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Alpha") {
             gl.uniform_1_f32(Some(&location), alpha.clamp(0.0, 1.0));
         }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Gain") {
-            gl.uniform_1_f32(Some(&location), gain);
+            gl.uniform_3_f32_slice(Some(&location), &gain);
         }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Premultiplied") {
             gl.uniform_1_i32(Some(&location), i32::from(premultiplied));

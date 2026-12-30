@@ -221,6 +221,10 @@ fn plain_tracks(object: &model::Object) -> impl Iterator<Item = (usize, &model::
 struct Placement {
     rect: pass::Area,
     roll: f32,
+    /// `compose::Anchor::slant`; not for a text, which draws its own glyphs turned, nor for what shows the frame.
+    slant: f32,
+    /// `LiveLayer::flip`, turned over again for each scale that a script has given the other sign.
+    flip: (bool, bool),
     alpha: f32,
 }
 
@@ -568,6 +572,7 @@ struct LiveLayer {
     /// the entire field about the canvas centre instead of about the emitter —
     /// that rotation belongs in the placement and is applied there.
     roll: f32,
+    slant: f32,
     /// See `compose::StaticImage::flip`.
     flip: (bool, bool),
     /// A keyframe track on the layer's alpha (and its place in `Object::tracks`), and the static value already
@@ -634,7 +639,8 @@ fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: co
 /// its anchor (parents included), rolled by the change in roll, and faded by its scripted alpha over the
 /// alpha baked into its pixels.
 fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: compose::View) -> Placement {
-    let mut place = Placement { rect: layer.rect, roll: layer.roll, alpha: track_alpha(layer, time, scripted.map_or(&[], |scripted| scripted.layers.as_slice())) };
+    let states = scripted.map_or(&[][..], |scripted| scripted.layers.as_slice());
+    let mut place = Placement { rect: layer.rect, roll: layer.roll, slant: layer.slant, flip: layer.flip, alpha: track_alpha(layer, time, states) };
     let Some(scripted) = scripted else { return place };
     let (Some(base), Some(now)) = (scripted.base.get(layer.object_index), scripted.now.get(layer.object_index)) else {
         return place;
@@ -650,7 +656,12 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
     let (left, top, width, height) = layer.rect;
     let (center_x, center_y) = (left + width / 2.0, top + height / 2.0);
     let scale = (ratio(now.scale.x, base.scale.x), ratio(now.scale.y, base.scale.y));
-    let (center_x, center_y) = view.follow((center_x, center_y), base, now, scale);
+    let texted = matches!(layer.kind, LiveKind::Text { .. });
+    let turned = |now: f32, base: f32| !texted && base != 0.0 && (now < 0.0) != (base < 0.0);
+    let over = (turned(now.scale.x, base.scale.x), turned(now.scale.y, base.scale.y));
+    place.flip = (layer.flip.0 != over.0, layer.flip.1 != over.1);
+    let signed = |over: bool, scale: f32| if over { -scale } else { scale };
+    let (center_x, center_y) = view.follow((center_x, center_y), base, now, (signed(over.0, scale.0), signed(over.1, scale.1)));
     // Not rounded to whole pixels: WE does not, and a slow layer would go in steps.
     let (new_width, new_height) = ((width * scale.0).max(1.0), (height * scale.1).max(1.0));
     place.rect = (center_x - new_width / 2.0, center_y - new_height / 2.0, new_width, new_height);
@@ -660,6 +671,7 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
         place.alpha = 0.0;
     }
     place.roll = layer.roll + (now.roll - base.roll);
+    place.slant = layer.slant + if matches!(layer.kind, LiveKind::Text { .. } | LiveKind::Composition { .. }) { 0.0 } else { now.slant - base.slant };
     place
 }
 
@@ -1379,6 +1391,7 @@ impl App<'_> {
                 rect,
                 blend_mode: object.color_blend_mode,
                 roll: item_roll(item),
+                slant: if leans(item) { static_scene.slants[object_index] } else { 0.0 },
                 flip: if let StaticItem::Image(layer) = item { layer.flip } else { (false, false) },
                 alpha_track: alpha_track(object),
                 alpha_static: object.alpha,
@@ -1391,9 +1404,9 @@ impl App<'_> {
     }
 }
 
-/// `omissions` without the effects the static pass did not apply, which the live layers do.
+/// `omissions` without the effects and the slants the static pass did not apply, which the live layers have.
 fn settled_notes(omissions: &[String]) -> Vec<String> {
-    omissions.iter().filter(|note| !note.ends_with("effect(s) not applied")).cloned().collect()
+    omissions.iter().filter(|note| !(note.ends_with("effect(s) not applied") || note.ends_with(compose::UPRIGHT))).cloned().collect()
 }
 
 /// The keyframe track that fades an object, and its place in `Object::tracks`.
@@ -1699,19 +1712,19 @@ fn composite_one(
     // own bounding box, not the layer rect — see `pass::backdrop_rect`.
     let backdrop = state.backdrop.as_ref().filter(|_| layer.blend_mode != 0);
     if let Some(backdrop) = backdrop {
-        pass::copy_area(&state.gl, target, backdrop, pass::backdrop_rect(place.rect, place.roll, state.content_size));
+        pass::copy_area(&state.gl, target, backdrop, pass::backdrop_rect(place.rect, (place.roll, place.slant), state.content_size));
     }
     pass::composite_layer_blended(
         &state.gl,
         &state.compositor,
         target,
         source,
-        mirrored(place.rect, layer.flip),
+        mirrored(place.rect, place.flip),
         layer.additive,
         layer.blend_mode,
         backdrop.map(|target| target.texture),
-        place.roll,
-        (place.alpha, layer.gain),
+        (place.roll, place.slant),
+        (place.alpha, [layer.gain; 3]),
         premultiplied,
     );
 }
@@ -1788,6 +1801,15 @@ fn item_roll(item: &StaticItem) -> f32 {
         StaticItem::Image(layer) => layer.roll,
         StaticItem::Puppet(puppet) => puppet.roll,
         StaticItem::Particle(_) | StaticItem::Model(_) => 0.0,
+    }
+}
+
+/// Whether a layer is drawn slanted when its group is (`Placement::slant`).
+fn leans(item: &StaticItem) -> bool {
+    match item {
+        StaticItem::Image(layer) => layer.text.is_none() && !layer.composition,
+        StaticItem::Puppet(_) => true,
+        StaticItem::Particle(_) | StaticItem::Model(_) => false,
     }
 }
 
@@ -1875,7 +1897,7 @@ fn layer_output(
         .filter_map(|(binding, pass, uniform)| Some((*pass, uniform.clone(), scripting::floats(values.get(*binding)?)?)));
     let uniforms: Vec<(usize, String, Vec<f32>)> = tracked.chain(scripted).collect();
     if let Some(place) = place {
-        chain.unproject.set(from_canvas(Placement { rect: mirrored(place.rect, layer.flip), ..place }, chain.spread, state.content_size));
+        chain.unproject.set(from_canvas(Placement { rect: mirrored(place.rect, place.flip), ..place }, chain.spread, state.content_size));
     }
     let target = chain.render_with(&state.gl, base, finished, &uniforms, time)?;
     layer.drawn.set(true);
@@ -1953,7 +1975,8 @@ fn on_canvas(place: Placement, content: (u32, u32)) -> Mat4 {
     Mat4::from_scale(1.0 / half) * {
         let (left, top, width, height) = place.rect;
         let middle = glam::Vec3::new(left + width / 2.0 - half.x, half.y - top - height / 2.0, 0.0);
-        Mat4::from_translation(middle) * Mat4::from_rotation_z(place.roll) * Mat4::from_scale(glam::Vec3::new(width, height, 1.0))
+        let lean = Mat4::from_cols(glam::Vec4::X, glam::Vec4::new(place.slant, 1.0, 0.0, 0.0), glam::Vec4::Z, glam::Vec4::W);
+        Mat4::from_translation(middle) * Mat4::from_rotation_z(place.roll) * lean * Mat4::from_scale(glam::Vec3::new(width, height, 1.0))
     }
 }
 
@@ -2149,7 +2172,7 @@ impl Stack<'_> {
         }
         mark(state, || format!("{} copy", layer.name));
         // Read as mirrored as it will be drawn: the frame comes back the right way round, and only the effects are turned.
-        let rect = mirrored(place.rect, layer.flip);
+        let rect = mirrored(place.rect, place.flip);
         pass::copy_region(gl, &state.region_copy, region, content.texture, state.content_size, rect, place.roll, *isolated);
         Ok(())
     }
@@ -2162,7 +2185,7 @@ fn ink(state: &State, layer: &LiveLayer, place: Placement, beneath: Option<&pass
     match beneath {
         Some(beneath) => {
             let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
-            let rect = mirrored(spread_rect(place.rect, 1.0 / spread), layer.flip);
+            let rect = mirrored(spread_rect(place.rect, 1.0 / spread), place.flip);
             pass::copy_region(gl, &state.region_copy, region, beneath.texture, state.content_size, rect, place.roll, false);
         }
         None => pass::clear_target(gl, region, [0.0; 4]),
@@ -2809,7 +2832,7 @@ mod tests {
     /// A layer half the canvas wide, a quarter turned, about a point right of the middle.
     #[test]
     fn a_click_lands_on_the_layer_drawn_there() {
-        let place = super::Placement { rect: (1200.0, 440.0, 400.0, 200.0), roll: std::f32::consts::FRAC_PI_2, alpha: 1.0 };
+        let place = super::Placement { rect: (1200.0, 440.0, 400.0, 200.0), roll: std::f32::consts::FRAC_PI_2, slant: 0.0, flip: (false, false), alpha: 1.0 };
         let on = |x: f32, y: f32| super::covers(super::on_canvas(place, (1920, 1080)), (x / 1920.0, y / 1080.0));
         assert!(on(1400.0, 540.0) && on(1400.0, 730.0) && on(1310.0, 540.0));
         assert!(!on(1250.0, 540.0) && !on(1400.0, 750.0));
@@ -2822,7 +2845,7 @@ mod tests {
     fn an_effect_finds_the_pointer_on_its_layer() {
         // The layer covers the canvas's right half; mirrored, its own left is on the canvas's right.
         let seen = |rect, (x, y): (f32, f32), on_layer: (f32, f32)| {
-            let place = super::Placement { rect, roll: 0.0, alpha: 1.0 };
+            let place = super::Placement { rect, roll: 0.0, slant: 0.0, flip: (false, false), alpha: 1.0 };
             let at = super::Mat4::from_cols_array(&super::from_canvas(place, 1.0, (1920, 1080))) * glam::Vec4::new(x, y, 0.0, 1.0);
             at.abs_diff_eq(glam::Vec4::new(on_layer.0, on_layer.1, 0.0, 1.0), 1e-5)
         };

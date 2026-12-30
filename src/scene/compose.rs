@@ -16,7 +16,7 @@ use super::puppet::ClipPose;
 use super::{particle, puppet, text, video};
 use crate::{export::Resolution, pkg::Archive, render::bloom, tex};
 use anyhow::{Context, Result, bail};
-use glam::{Mat4, Vec2, Vec3 as GVec3};
+use glam::{Mat3, Mat4, Vec2, Vec3 as GVec3};
 use rayon::prelude::*;
 use image::{Rgba, RgbaImage, imageops};
 use std::borrow::Cow;
@@ -115,6 +115,8 @@ pub struct StaticScene<'a> {
     /// The scene is laid out in space: every layer but the full-screen ones is a rectangle about the middle of the canvas,
     /// in its own units, that stands wherever its object does.
     pub spatial: bool,
+    /// `Anchor::slant` of each object, for a compositor that can lean a layer.
+    pub slants: Vec<f32>,
     pub view: View,
 }
 
@@ -345,6 +347,7 @@ fn aligned_corner(canvas: &Canvas, object: &Object, anchor: &Anchor, (width, hei
     let x = side("left", "right") * width * anchor.scale.x.signum();
     let y = side("bottom", "top") * height * anchor.scale.y.signum();
     let (sin, cos) = anchor.roll.sin_cos();
+    let x = x + anchor.slant * y;
     let (center_x, center_y) = (anchor.origin.x + x * cos - y * sin, anchor.origin.y + x * sin + y * cos);
     // The top edge is the one with the larger scene Y.
     to_pixels(canvas, center_x - width / 2.0, center_y + height / 2.0)
@@ -455,6 +458,9 @@ pub fn apply_tint(layer: &mut RgbaImage, color: Vec3, brightness: f32, alpha: f3
     }
 }
 
+/// The note on a layer turned out of the plane, for a compositor that cannot lean it.
+pub const UPRIGHT: &str = "tilted, but drawn without its slant";
+
 /// Which axes the object's accumulated scale is negative on, and so mirrors it along.
 ///
 /// 32 wallpapers in a real Workshop library mirror 101 layers that way, often through a parent group (`组件镜像`,
@@ -500,9 +506,11 @@ pub struct Anchor {
     pub origin: Vec3,
     pub scale: Vec3,
     /// Roll about the view axis, in radians, accumulated down the chain — a
-    /// parent's rotation swings its children too. This is `angles.z`; the other
-    /// two axes tilt a layer out of the plane and are not applied.
+    /// parent's rotation swings its children too. This is `angles.z`, but in a
+    /// group tilted out of the plane, where it is what the tilt leaves (`settle`).
     pub roll: f32,
+    /// How far the layer leans: what each unit up it moves along its own width, before it is rolled.
+    pub slant: f32,
     /// Hiding a group hides everything under it: ⟦Horror⟧ (3450697231) keeps a media widget under a hidden
     /// `Media Info` node whose own layers never say `visible: false`.
     pub visible: bool,
@@ -510,7 +518,7 @@ pub struct Anchor {
 
 impl Default for Anchor {
     fn default() -> Self {
-        Anchor { origin: Vec3::default(), scale: Vec3::splat(1.0), roll: 0.0, visible: true }
+        Anchor { origin: Vec3::default(), scale: Vec3::splat(1.0), roll: 0.0, slant: 0.0, visible: true }
     }
 }
 
@@ -520,7 +528,7 @@ pub struct Node {
     pub origin: Vec3,
     pub scale: Vec3,
     pub roll: f32,
-    /// Its angles about x and y, which only a scene laid out in space and its models are turned by.
+    /// Its angles about x and y. A flat scene sees what they leave of a layer from straight ahead (`anchor_of`).
     pub tilt: (f32, f32),
     pub visible: bool,
     /// The parent bone this node hangs from (`Object::attached`), applied before its own origin.
@@ -667,45 +675,29 @@ pub fn camera_gains(scene: &Scene) -> Vec<(f32, f32)> {
         .collect()
 }
 
-/// The turning and scaling a parent chain adds up to, as the columns of a 2×2 matrix.
+/// Correct `anchor`, whose scales are products and whose roll is a sum, to what the matrix its parent chain adds up to does,
+/// seen from straight ahead.
 ///
 /// Scales alone do not multiply once a child is turned inside a parent scaled unevenly: 3438699689's panel border is
 /// lines turned a quarter under a parent of 0.135 × 0.01, and along the wrong axis they came out 13 times too long.
-#[derive(Debug, Clone, Copy)]
-struct Linear {
-    x: (f32, f32),
-    y: (f32, f32),
-}
-
-impl Default for Linear {
-    fn default() -> Self {
-        Linear { x: (1.0, 0.0), y: (0.0, 1.0) }
+/// 3483456356's halo lies almost flat, in a group turned 70° about x. A flip across stays one, not half a turn.
+fn settle(anchor: &mut Anchor, linear: Mat3, tilted: bool) {
+    let (x, y) = (linear.x_axis.truncate(), linear.y_axis.truncate());
+    let width = x.length();
+    if !tilted && anchor.roll.sin().abs() < 1e-6 && x.y.abs() < 1e-6 && y.x.abs() < 1e-6 {
+        return;
     }
-}
-
-impl Linear {
-    fn apply(self, x: f32, y: f32) -> (f32, f32) {
-        (self.x.0 * x + self.y.0 * y, self.x.1 * x + self.y.1 * y)
+    // Seen edge on, there is nothing of it.
+    if width < 1e-6 {
+        anchor.scale.x = if tilted { 0.0 } else { anchor.scale.x };
+        return;
     }
-
-    /// With something turned by `roll` and scaled by `scale` inside it.
-    fn then(self, roll: f32, scale: (f32, f32)) -> Self {
-        let (sin, cos) = roll.sin_cos();
-        Linear { x: self.apply(cos * scale.0, sin * scale.0), y: self.apply(-sin * scale.1, cos * scale.1) }
-    }
-
-    /// Correct `anchor`, whose scales are products and whose roll is a sum, to what the matrix does. Any slant is
-    /// dropped, keeping the area: a layer is a turned rectangle. A flip across stays one, not half a turn.
-    fn settle(self, anchor: &mut Anchor) {
-        let width = self.x.0.hypot(self.x.1);
-        if anchor.roll.sin().abs() < 1e-6 && self.x.1.abs() < 1e-6 && self.y.0.abs() < 1e-6 || width < 1e-6 {
-            return;
-        }
-        let across = width.copysign(anchor.scale.x);
-        anchor.scale.x = across;
-        anchor.scale.y = (self.x.0 * self.y.1 - self.x.1 * self.y.0) / across;
-        anchor.roll = (self.x.1 / across).atan2(self.x.0 / across);
-    }
+    let across = width.copysign(anchor.scale.x);
+    let along = x / across;
+    anchor.scale.x = across;
+    anchor.scale.y = along.perp_dot(y);
+    anchor.roll = along.y.atan2(along.x);
+    anchor.slant = if anchor.scale.y.abs() < 1e-6 { 0.0 } else { along.dot(y) / anchor.scale.y };
 }
 
 /// Resolve every object's parent chain, index-aligned with `scene.objects`.
@@ -719,7 +711,11 @@ pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
 /// Indices rather than ids because `id` is `#[serde(default)]` and a scene that
 /// omits it would collide every such object onto id 0.
 pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Anchor> {
-    let chains = chains(objects, parallax, node);
+    let mut chains = chains(objects, parallax, node);
+    // A particle system and a lamp turn by their own angles themselves.
+    for (chain, _) in chains.iter_mut().zip(objects).filter(|(_, object)| !(is_image(object) || is_text(object))) {
+        chain[0].tilt = (0.0, 0.0);
+    }
     chains.iter().map(|chain| anchor_of(chain)).collect()
 }
 
@@ -768,23 +764,21 @@ fn chains(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &
 
 fn anchor_of(chain: &[Node]) -> Anchor {
     let mut anchor = Anchor::default();
-    let mut linear = Linear::default();
+    let mut linear = Mat3::IDENTITY;
+    let vector = |v: Vec3| GVec3::new(v.x, v.y, v.z);
+    let mut origin = GVec3::ZERO;
     for node in chain.iter().rev() {
         // The bone point sits in the parent's frame, so it turns with the parent like any offset.
         if let Some((x, y, roll)) = node.bone {
-            let (dx, dy) = linear.apply(x, y);
-            anchor.origin.x += dx;
-            anchor.origin.y += dy;
-            linear = linear.then(roll, (1.0, 1.0));
+            origin += linear * GVec3::new(x, y, 0.0);
+            linear *= Mat3::from_rotation_z(roll);
             anchor.roll += roll;
         }
         // A child's offset is scaled, then turned by everything above it (WE's translate · rotate ·
         // scale): 3470764447's text group, rolled −15°, lays its lines out along the tilt.
-        let (dx, dy) = linear.apply(node.origin.x, node.origin.y);
-        anchor.origin.x += dx;
-        anchor.origin.y += dy;
-        anchor.origin.z += anchor.scale.z * node.origin.z;
-        linear = linear.then(node.roll, (node.scale.x, node.scale.y));
+        origin += linear * vector(node.origin);
+        let turned = Mat3::from_rotation_z(node.roll) * Mat3::from_rotation_y(node.tilt.1) * Mat3::from_rotation_x(node.tilt.0);
+        linear = linear * turned * Mat3::from_diagonal(vector(node.scale));
         anchor.scale = Vec3 {
             x: anchor.scale.x * node.scale.x,
             y: anchor.scale.y * node.scale.y,
@@ -793,7 +787,8 @@ fn anchor_of(chain: &[Node]) -> Anchor {
         anchor.roll += node.roll;
         anchor.visible &= node.visible;
     }
-    linear.settle(&mut anchor);
+    anchor.origin = Vec3 { x: origin.x, y: origin.y, z: origin.z };
+    settle(&mut anchor, linear, chain.iter().any(|node| node.tilt != (0.0, 0.0)));
     anchor
 }
 
@@ -1024,10 +1019,9 @@ fn omissions_for(object: &Object) -> Vec<String> {
         if effects > 0 {
             notes.push(format!("{name}: {effects} effect(s) not applied"));
         }
-        // Only an out-of-plane tilt is unrepresentable now; `roll` is applied
-        // by the compositor.
+        // A tilt flattens the layer; only the live compositor leans it too.
         if object.angles.x != 0.0 || object.angles.y != 0.0 {
-            notes.push(format!("{name}: out-of-plane rotation not applied"));
+            notes.push(format!("{name}: {UPRIGHT}"));
         }
     }
     notes
@@ -1311,7 +1305,7 @@ fn static_image_or_puppet<'a>(
     let place = (rect_left, rect_top, extent_x * canvas.scale, extent_y * canvas.scale);
     // Anything that will be drawn over again, or turned, is drawn from a raster of the whole picture.
     let plain = model::visible_effects(object).next().is_none() && object.sheet.is_none() && video.is_none();
-    let (image, left, top, place) = if plain && anchor.roll == 0.0 && flips(anchor) == (false, false) {
+    let (image, left, top, place) = if plain && (anchor.roll, anchor.slant) == (0.0, 0.0) && flips(anchor) == (false, false) {
         let (image, left, top) = placed_tinted(object, texture, place);
         let place = whole_place((left, top), image.dimensions());
         (image, left, top, place)
@@ -1729,6 +1723,7 @@ pub fn prepare_static<'a>(
     }
 
     Ok(StaticScene {
+        slants: anchors.iter().map(|anchor| if spatial { 0.0 } else { anchor.slant }).collect(),
         width: canvas.width,
         height: canvas.height,
         background: background_pixel(scene),
@@ -2111,7 +2106,7 @@ mod tests {
         Anchor {
             origin: object.origin,
             scale: object.scale,
-            roll: object.angles.z,
+            slant: 0.0, roll: object.angles.z,
             visible: object.visible,
         }
     }
@@ -2121,6 +2116,34 @@ mod tests {
             r#"{{"general":{{"orthogonalprojection":{{"width":1920,"height":1080}}}},"objects":{objects}}}"#
         ))
         .unwrap()
+    }
+
+    #[test]
+    fn a_tilted_group_leans_and_flattens_what_is_in_it() {
+        // 3483456356's halo: turned in its own plane, in a group turned 70° about x.
+        let node = |tilt, roll, (x, y)| super::Node {
+            origin: Vec3::default(),
+            scale: Vec3 { x, y, z: 1.0 },
+            roll,
+            tilt,
+            visible: true,
+            bone: None,
+            depth: Vec3::default(),
+        };
+        let chain = [node((0.0, 0.0), -0.26, (5.0, -3.0)), node((-1.22, 0.0), -0.33, (1.3, 1.0))];
+        let anchor = super::anchor_of(&chain);
+        let whole = super::Mat4::from_rotation_z(-0.33)
+            * super::Mat4::from_rotation_x(-1.22)
+            * super::Mat4::from_scale(super::GVec3::new(1.3, 1.0, 1.0))
+            * super::Mat4::from_rotation_z(-0.26)
+            * super::Mat4::from_scale(super::GVec3::new(5.0, -3.0, 1.0));
+        let corner = whole.transform_point3(super::GVec3::new(1.0, 1.0, 0.0));
+        let (x, y) = (anchor.scale.x + anchor.slant * anchor.scale.y, anchor.scale.y);
+        let (sin, cos) = anchor.roll.sin_cos();
+        assert!((x * cos - y * sin - corner.x).abs() < 1e-4 && (x * sin + y * cos - corner.y).abs() < 1e-4);
+        assert!(anchor.scale.y.abs() < 1.1, "flattened to a third: {}", anchor.scale.y);
+        let square_on = super::anchor_of(&[node((0.0, 0.0), 0.4, (2.0, -2.0))]);
+        assert!(square_on.slant.abs() < 1e-6 && (square_on.scale.y + 2.0).abs() < 1e-5);
     }
 
     #[test]
@@ -2322,14 +2345,14 @@ mod tests {
 
     #[test]
     fn only_an_out_of_plane_tilt_is_still_reported() {
-        // Roll is applied by the compositor now; a tilt about x or y is not.
+        // Every compositor rolls a layer; only the live one leans it.
         let flat: Object =
             serde_json::from_str(r#"{"name":"a","image":"models/a.json","angles":"0.0 0.0 0.5"}"#).unwrap();
         assert_eq!(omissions_for(&flat), Vec::<String>::new());
 
         let tilted: Object =
             serde_json::from_str(r#"{"name":"b","image":"models/a.json","angles":"0.3 0.0 0.0"}"#).unwrap();
-        assert_eq!(omissions_for(&tilted), vec!["b: out-of-plane rotation not applied"]);
+        assert_eq!(omissions_for(&tilted), vec![format!("b: {}", super::UPRIGHT)]);
     }
 
     #[test]
