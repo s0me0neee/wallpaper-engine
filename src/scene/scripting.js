@@ -369,6 +369,8 @@
             hidden('imageLayer', imageLayer);
             hidden('_particles', particles);
             hidden('_stopped', false);
+            // What a script had it emit: when, how many there had been before, and how many.
+            hidden('_released', []);
             // Whether a sound layer plays (0), waits (1) or has stopped (2), and how often it was started.
             hidden('_sounds', sounds ?? null);
             hidden('_starts', 0);
@@ -435,12 +437,19 @@
             this._stopped = true;
             if (this._sounds !== null) this._sounds = 2;
         }
+        emitParticles(count) {
+            // Recorded: one for anything but a whole number.
+            const many = Math.max(0, Math.min(Number.isInteger(count) ? count : 1, 10000));
+            if (!this._particles || !many) return;
+            const last = this._released.at(-1);
+            this._released.push([runtime, last ? last[1] + last[2] : 0, many]);
+            if (this._released.length > 64) this._released.shift();
+        }
         pause() { if (this._sounds === 0) this._sounds = 1; }
         isPlaying() { return this._sounds !== null ? this._sounds === 0 : !!this._particles && !this._stopped; }
         getEffectCount() { return this._effects.length; }
         getParticleSystem() { return null; }
         getVideoTexture() { return this.imageLayer ? (this._video ??= new VideoTexture()) : null; }
-        emitParticles() {}
         // From its own units to the scene's, a column after the other: 3450697231's clock asks `m[13]` which half it is in.
         getTransformMatrix() {
             const [x, y, z] = this.angles.toArray().map((a) => a * Math.PI / 180);
@@ -822,6 +831,7 @@
                     tracks: l._tracks.map((t) => t.playback.getFrame()),
                     sheet: l._sheet ? l._sheet.getFrame() : null,
                     video: l._video ? l._video.getCurrentTime() : null,
+                    released: l._released,
                     sound: l._sounds !== null ? [l._sounds, l._starts, Number(l.volume) || 0] : null,
                 })),
                 values: scripts.map((s) => (s.field ? null : s.holder[s.key] ?? null)),

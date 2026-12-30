@@ -2000,6 +2000,7 @@ fn static_particle<'a>(
         max_sim_steps: particle::EXACT_SIM_STEPS,
         pointer: None,
         heard: None,
+        released: std::sync::Arc::default(),
     };
 
     let blend = particle::layer_blend(archive, &preset_path);

@@ -2810,6 +2810,13 @@ fn place_emitter(
     }
 }
 
+/// Have a particle system emit what a script asked it to.
+fn release(placement: &mut particle::Placement, state: Option<&scripting::LayerState>) {
+    if let Some(state) = state.filter(|state| state.released.as_slice() != &*placement.released) {
+        placement.released = Arc::from(state.released.as_slice());
+    }
+}
+
 /// One layer's per-frame CPU work: what it needs uploaded or drawn this frame, if anything.
 fn refresh_one(
     layer: &mut LiveLayer,
@@ -2875,6 +2882,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
+            release(placement, texts.get(layer.object_index));
             place_emitter(placement, emitter, moved, camera, time);
             let list = particle::build_draw_list(presets, table, preset_path, placement, time, Some(cache))
                 .with_context(|| format!("simulating {preset_path}"))?;
@@ -2884,6 +2892,7 @@ fn refresh_one(
             if let Some(overrides) = overrides {
                 placement.overrides = *overrides;
             }
+            release(placement, texts.get(layer.object_index));
             place_emitter(placement, emitter, moved, camera, time);
             let image = particle::render_system_from(presets, preset_path, placement, time, tints)
                 .with_context(|| format!("simulating {preset_path}"))?

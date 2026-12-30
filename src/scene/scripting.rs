@@ -72,6 +72,8 @@ pub struct LayerState {
     pub sheet: Option<usize>,
     /// How many seconds its video has played, once a script has taken hold of it.
     pub video: Option<f32>,
+    /// What it had a particle system emit (`particle::Placement::released`).
+    pub released: Vec<(f32, u64, u32)>,
     /// A sound layer's: whether it plays (0), waits (1) or has stopped (2), how often it was started, and its volume.
     pub sound: Option<(u8, u32, f32)>,
 }
@@ -461,6 +463,17 @@ mod tests {
         said(&[0], true, false);
         assert_eq!(said(&[], false, true), "enter down up click down leave up ");
         assert_eq!(said(&[], true, true), "enter down up click down leave up ");
+    }
+
+    /// 3497488774's petals.
+    #[test]
+    fn a_script_says_when_particles_are_to_come_out() {
+        let petals = scene(
+            r#"{"objects":[{"id":1,"particle":"p.json","visible":{"value":true,"script":"export function init(v) { thisLayer.emitParticles(5); return v; } export function update(v) { if (engine.runtime > 1.5) thisLayer.emitParticles(); return v; }"}}]}"#,
+        );
+        let host = start(&petals, &Map::new(), (100, 100), None).unwrap().unwrap();
+        let frames: Vec<_> = [1.0, 2.0].map(|time| step(&host, time, 1.0).unwrap().layers[0].released.clone()).into();
+        assert_eq!(frames, [vec![(0.0, 0, 5)], vec![(0.0, 0, 5), (2.0, 5, 1)]]);
     }
 
     /// 3497488774's close button stops being solid with its panel shut.

@@ -1058,6 +1058,9 @@ pub struct Placement {
     pub pointer: Option<Vec2>,
     /// What the machine is playing, for particles that move with it; `None` in silence.
     pub heard: Option<Arc<Levels>>,
+    /// What a script has had it emit beside its own (`emitParticles`): when in the scene's time, how many had been asked for
+    /// before, and how many more.
+    pub released: Arc<[(f32, u64, u32)]>,
 }
 
 /// The exact-integration step ceiling (`MAX_STEPS`), for the still exporter.
@@ -2160,6 +2163,38 @@ fn emitted(em: &Emission, time: f32, window: f32, longest: f32, life: impl Fn(u6
         .collect()
 }
 
+/// What is alive now of all that `emitter` has emitted: by itself, for the sound, or because a script asked.
+fn births(all: &Collect, run: &Run, preset: &Preset, emitter: &Emitter, span: (f32, f32), cache: Option<&mut SimCache>) -> Vec<Born> {
+    let Run { ref place, salt, depth, .. } = *run;
+    let time = all.time;
+    let life = |n| lifetime(preset, &place.overrides, salt, n);
+    let mut births = if let (Some(sound), Some(cache)) = (emitter.reacts(), cache) {
+        cache.react(salt, time, asked(emitter, &place.overrides) * sound.strength(place.heard.as_deref()), preset, life)
+    } else {
+        let longest = longest_lifetime(preset, &place.overrides);
+        emitted(&emission(preset, emitter, &place.overrides, span), time, 0.0, longest, life)
+    };
+    if depth == 0 {
+        let after = |then: f32| time - (all.scene.0 - then) * all.scene.1;
+        let room = (preset.maxcount.round() as usize).saturating_sub(births.len());
+        births.extend(released(&place.released, after, room, life).into_iter().filter(|born| born.birth <= time && born.death() > time));
+    }
+    births
+}
+
+/// Everything a script has had a system emit (`Placement::released`), each if there was room for it. `after` turns the
+/// scene's time into the system's. They are numbered far past those it emits by itself.
+fn released(asked: &[(f32, u64, u32)], after: impl Fn(f32) -> f32, room: usize, life: impl Fn(u64) -> f32) -> Vec<Born> {
+    let mut born: Vec<Born> = Vec::new();
+    for &(then, before, count) in asked {
+        let birth = after(then);
+        let alive = born.iter().filter(|born| born.death() > birth).count();
+        let numbers = (before..before + u64::from(count)).map(|n| n + (1 << 40));
+        born.extend(numbers.take(room.saturating_sub(alive)).map(|n| Born { n, birth, lifetime: life(n) }));
+    }
+    born
+}
+
 /// `emitted` for one slot of a full system, which refills an interval after each occupant dies: the emitter starts to count
 /// anew when there is room.
 fn slot_lives(em: &Emission, slot: u32, time: f32, window: f32, life: impl Fn(u64) -> f32) -> Vec<Born> {
@@ -2644,7 +2679,9 @@ fn plain_sprites() -> Vec<Renderer> {
 struct Collect<'a> {
     presets: &'a HashMap<String, Preset>,
     table: &'a SpriteTable,
+    /// The system's own, and the scene's with how fast the system goes by it.
     time: f32,
+    scene: (f32, f32),
 }
 
 /// One system to collect: a preset, where it is, from when it is there and until when it emits, and its random stream.
@@ -2703,7 +2740,6 @@ fn collect_emitter(
     // Its own head start, whatever its parent's is.
     let began = opened - preset.starttime;
     let time = all.time;
-    let em = emission(preset, emitter, &place.overrides, (began, ended));
     let worn = place.worn(preset);
     let points = control_points(preset, place, birth);
     if emitter.stands(&points).is_none() {
@@ -2724,12 +2760,8 @@ fn collect_emitter(
         level,
         heard: place.heard.clone(),
     };
-    let longest = longest_lifetime(preset, &place.overrides);
     let life = |n| lifetime(preset, &place.overrides, salt, n);
-    let births = match (emitter.reacts(), cache.as_deref_mut()) {
-        (Some(sound), Some(cache)) => cache.react(salt, time, asked(emitter, &place.overrides) * sound.strength(place.heard.as_deref()), preset, life),
-        _ => emitted(&em, time, 0.0, longest, life),
-    };
+    let births = births(all, run, preset, emitter, (began, ended), cache.as_deref_mut());
     let known = cache.as_deref();
     let rolled = |born: &Born| roll_born(preset, emitter, &points, salt, born, began, birth, &worn.dye, place.heard.as_deref());
     let mut alive: Vec<Alive> = births
@@ -2768,6 +2800,10 @@ fn collect_emitter(
     if depth + 1 >= MAX_DEPTH {
         return;
     }
+    let within = |window: f32| {
+        let em = emission(preset, emitter, &place.overrides, (began, ended));
+        emitted(&em, time, window, longest_lifetime(preset, &place.overrides), life)
+    };
     for (at, child) in preset.children.iter().flatten().enumerate() {
         let (Some(event), Some(body)) = (child.event(), all.presets.get(&child.name)) else { continue };
         let salt = child_salt(salt, at, child);
@@ -2787,7 +2823,7 @@ fn collect_emitter(
         let running = if let Some(most) = most {
             let kept = cache.as_deref_mut().and_then(|cache| cache.running.remove(&salt)).map(|(running, _)| running);
             let mut running = kept.filter(|kept| kept.upto.is_some_and(|upto| upto <= time)).unwrap_or_default();
-            running.follow(time, most, seen(emitted(&em, time, time - running.upto.unwrap_or(em.began), longest, life)), lasts);
+            running.follow(time, most, seen(within(time - running.upto.unwrap_or(began))), lasts);
             if let Some(cache) = cache.as_deref_mut() {
                 cache.running.insert(salt, (running.clone(), cache.frame));
             }
@@ -2795,7 +2831,7 @@ fn collect_emitter(
         } else {
             // What it set off outlives the particle.
             let window = longest_lifetime(body, &place.overrides);
-            seen(emitted(&em, time, window, longest, life)).into_iter().filter(|born| (lasts(born).0..lasts(born).1).contains(&time)).collect()
+            seen(within(window)).into_iter().filter(|born| (lasts(born).0..lasts(born).1).contains(&time)).collect()
         };
         for born in running {
             let salt = own(born.n);
@@ -2961,12 +2997,13 @@ pub fn build_draw_list(
     // An object's `rate` is how fast its whole system plays, children and all, and not how often it emits. 3460097090's embers,
     // at 0.37 and 0.45, climb 44 px a second in WE, 14 in view at once; taken as an emission rate it made that 88, and 5.
     let rate = place.overrides.rate.max(0.0);
+    let scene = (time, rate);
     let time = cache.as_deref_mut().map_or(time * rate, |cache| {
         cache.frame += 1;
         cache.played(time, rate)
     });
     let run = Run { key: preset_path, place: place.clone(), span: (0.0, f32::INFINITY), salt, depth: 0 };
-    collect_preset(&Collect { presets, table, time }, &run, &mut list, cache.as_deref_mut());
+    collect_preset(&Collect { presets, table, time, scene }, &run, &mut list, cache.as_deref_mut());
     // A particle not seen this frame has died, or its slot has moved on.
     if let Some(cache) = cache {
         let frame = cache.frame;
@@ -2985,9 +3022,6 @@ pub fn build_draw_list(
 /// entry per system and is never invalidated.
 pub type TintCache = HashMap<(u64, u32), Pixmap>;
 
-/// Read and parse a preset and every child it names — the file work, done once
-/// so a live redraw can call `render_system_from` each frame without touching
-/// the archive.
 /// Whether any of these presets has something that moves with sound.
 pub fn listens(presets: &HashMap<String, Preset>) -> bool {
     let emits = |emitter: &Emitter| emitter.reacts().is_some();
@@ -2995,6 +3029,9 @@ pub fn listens(presets: &HashMap<String, Preset>) -> bool {
     presets.values().any(|preset| preset.emitter.iter().any(emits) || preset.operator.iter().any(moves))
 }
 
+/// Read and parse a preset and every child it names — the file work, done once
+/// so a live redraw can call `render_system_from` each frame without touching
+/// the archive.
 pub fn collect_system(
     archive: &mut Archive,
     assets: Option<&Path>,
@@ -3712,6 +3749,7 @@ mod tests {
             max_sim_steps: MAX_STEPS,
             pointer: None,
             heard: None,
+            released: Arc::default(),
         }
     }
 
@@ -3969,6 +4007,20 @@ mod tests {
         let r = roll(&p, &p.emitter[0], seed(0, 0), 0.0, &Dye::NONE);
         let live = simulate(&p, &r, &Forces::of(1, 0.18), 2.0, MAX_STEPS, BARE);
         assert!((live.rotation.z.abs() - 2.5 * 0.18 * 2.0).abs() < 1e-3, "{}", live.rotation);
+    }
+
+    /// 3497488774's petals: its emitter has a rate of 0, and a click has a script ask for five.
+    #[test]
+    fn a_script_has_particles_come_out() {
+        let petals = r#"{"emitter":[{"name":"sphererandom","rate":0}],"maxcount":8,"renderer":[{"name":"sprite"}],
+            "initializer":[{"name":"lifetimerandom","min":6,"max":6},{"name":"sizerandom","min":8,"max":8}]}"#;
+        let presets = HashMap::from([("root".to_string(), sheeted(petals, 1))]);
+        let table = sprite_table(&presets);
+        let count = |time| {
+            let place = Placement { released: Arc::from([(1.0, 0, 5), (2.0, 5, 5), (8.0, 10, 5)]), ..test_placement() };
+            build_draw_list(&presets, &table, "root", &place, time, None).unwrap().items.len()
+        };
+        assert_eq!([0.9, 1.5, 2.5, 7.5, 8.5].map(count), [0, 5, 8, 3, 5], "no more at once than the system may have");
     }
 
     /// 3450697231's `reactive Stars`: none in silence, as in a muted capture, and as many as the sound asks for.
