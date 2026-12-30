@@ -37,6 +37,7 @@ interface Library {
 interface Settings {
   fps: string;
   scale: string;
+  volume: string;
   weAssets: boolean;
   allAccounts: boolean;
 }
@@ -62,7 +63,7 @@ const state = {
 };
 
 function loadSettings(): Settings {
-  const fallback = { fps: "", scale: "", weAssets: true, allAccounts: false };
+  const fallback = { fps: "", scale: "", volume: "", weAssets: true, allAccounts: false };
   try {
     return { ...fallback, ...JSON.parse(localStorage.getItem("simulate-settings") ?? "{}") };
   } catch {
@@ -270,7 +271,7 @@ function renderDetails() {
   panel.append(hero, element("h2", "title", wallpaper.title), meta);
   if (wallpaper.tags.length) panel.append(tags);
   panel.append(actions);
-  if (wallpaper.kind === "scene" && !wallpaper.blocked) panel.append(renderOptions());
+  if (!wallpaper.blocked) panel.append(renderOptions());
 
   const links = element("div", "links");
   const reveal = element("button", "link-button", "Show in folder");
@@ -322,6 +323,19 @@ function renderOptions(): HTMLElement {
     saveSettings();
   });
 
+  const volume = element("select", "select");
+  volume.append(
+    option("0", "Muted", state.settings.volume),
+    option("0.25", "25%", state.settings.volume),
+    option("", "50%", state.settings.volume),
+    option("0.75", "75%", state.settings.volume),
+    option("1", "100%", state.settings.volume),
+  );
+  volume.addEventListener("change", () => {
+    state.settings.volume = volume.value;
+    saveSettings();
+  });
+
   const assets = state.library?.install.assets;
   const weAssets = element("input");
   weAssets.type = "checkbox";
@@ -340,6 +354,7 @@ function renderOptions(): HTMLElement {
   section.append(
     field("Frame rate", fps),
     field("Render scale", scale, "Lower scale trades sharpness for frames on a GPU-bound scene."),
+    field("Volume", volume, "Of the wallpaper's own music and sounds."),
     assetsRow,
     element("span", "field-hint", assetsHint),
   );
@@ -435,10 +450,11 @@ async function refresh() {
 
 async function simulate(wallpaper: Wallpaper) {
   if (state.running) state.expectedExits.add(state.running);
-  const { fps, scale } = state.settings;
+  const { fps, scale, volume } = state.settings;
   const options = {
     fps: fps === "" ? null : Number(fps),
     scale: scale === "" ? null : Number(scale),
+    volume: volume === "" ? null : Number(volume),
     we_assets: state.settings.weAssets,
   };
   state.log = [`$ simulate ${wallpaper.dir}`];

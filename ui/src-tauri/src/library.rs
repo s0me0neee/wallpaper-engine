@@ -77,6 +77,8 @@ struct Manifest {
     #[serde(rename = "type", default)]
     kind: String,
     #[serde(default)]
+    file: Option<String>,
+    #[serde(default)]
     preview: Option<String>,
     #[serde(default)]
     tags: Vec<String>,
@@ -266,7 +268,7 @@ fn read_wallpaper(dir: &Path, source: Source) -> Option<Wallpaper> {
         .map(|name| dir.join(name))
         .filter(|path| path.is_file());
     let kind = manifest.kind.trim().to_ascii_lowercase();
-    let blocked = unreadable.or_else(|| blocked_reason(&kind, dir));
+    let blocked = unreadable.or_else(|| blocked_reason(&kind, dir, manifest.file.as_deref()));
     let title = if manifest.title.trim().is_empty() { id.clone() } else { manifest.title };
 
     Some(Wallpaper {
@@ -286,11 +288,12 @@ fn read_wallpaper(dir: &Path, source: Source) -> Option<Wallpaper> {
 }
 
 /// Mirrors the checks `wallpaper-engine simulate` makes before opening a window, so the button is honest.
-fn blocked_reason(kind: &str, dir: &Path) -> Option<String> {
+fn blocked_reason(kind: &str, dir: &Path, file: Option<&str>) -> Option<String> {
     let reason = match kind {
         "scene" if dir.join("scene.pkg").is_file() => return None,
         "scene" => "unpacked scenes (no scene.pkg) are not supported yet",
-        "video" => "video wallpapers have no live playback yet",
+        "video" if file.is_some_and(|file| dir.join(file).is_file()) => return None,
+        "video" => "its video file is missing",
         "web" => "web wallpapers are not rendered",
         "application" => "application wallpapers are Windows executables",
         "" => "project.json names no type",
@@ -326,6 +329,14 @@ mod tests {
         let dir = wallpaper_dir(r#"{"type":"scene","file":"scene.json"}"#, &["scene.json"]);
         let wallpaper = read_wallpaper(dir.path(), Source::Default).expect("a wallpaper");
         assert!(wallpaper.blocked.is_some_and(|reason| reason.contains("scene.pkg")));
+    }
+
+    #[test]
+    fn a_video_can_be_simulated_while_its_file_is_there() {
+        let manifest = r#"{"type":"video","file":"loop.mp4"}"#;
+        let blocked = |files: &[&str]| read_wallpaper(wallpaper_dir(manifest, files).path(), Source::Workshop).expect("a wallpaper").blocked;
+        assert_eq!(blocked(&["loop.mp4"]), None);
+        assert!(blocked(&[]).is_some_and(|reason| reason.contains("missing")));
     }
 
     #[test]

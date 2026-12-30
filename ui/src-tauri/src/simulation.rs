@@ -29,6 +29,8 @@ pub struct Options {
     /// `None` is the display's refresh rate; `0` is uncapped.
     pub fps: Option<f32>,
     pub scale: Option<f32>,
+    /// `None` is the engine's own, half; `0` is silent.
+    pub volume: Option<f32>,
     /// Off runs the engine on its own stand-ins even when WE's assets were found.
     pub we_assets: bool,
 }
@@ -77,6 +79,9 @@ fn arguments(dir: &Path, options: &Options, assets: Option<&Path>) -> Vec<std::f
     }
     if let Some(scale) = options.scale {
         args.extend(["--scale".into(), scale.to_string().into()]);
+    }
+    if let Some(volume) = options.volume {
+        args.extend(["--volume".into(), volume.to_string().into()]);
     }
     if let Some(assets) = assets {
         args.extend(["--we-assets".into(), assets.as_os_str().to_owned()]);
@@ -140,16 +145,16 @@ mod tests {
 
     #[test]
     fn defaults_pass_nothing_but_the_wallpaper() {
-        let options = Options { fps: None, scale: None, we_assets: true };
+        let options = Options { fps: None, scale: None, volume: None, we_assets: true };
         assert_eq!(arguments(Path::new("/w"), &options, None), ["simulate", "/w"]);
     }
 
     #[test]
     fn every_option_becomes_its_flag() {
-        let options = Options { fps: Some(0.0), scale: Some(0.5), we_assets: true };
+        let options = Options { fps: Some(0.0), scale: Some(0.5), volume: Some(0.25), we_assets: true };
         assert_eq!(
             arguments(Path::new("/w"), &options, Some(Path::new("/we/assets"))),
-            ["simulate", "/w", "--fps", "0", "--scale", "0.5", "--we-assets", "/we/assets"]
+            ["simulate", "/w", "--fps", "0", "--scale", "0.5", "--volume", "0.25", "--we-assets", "/we/assets"]
         );
     }
 }
