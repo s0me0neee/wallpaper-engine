@@ -607,8 +607,9 @@ enum Operator {
         #[serde(default = "one")]
         scalemax: f32,
     },
-    /// A push of `speed` units/s² in the direction a flow field has where the particle is. `phase` sets particles
-    /// apart in the field, `timescale` scrolls it.
+    /// A push of up to `speed` units/s² along each axis, as a flow field has it where the particle is (`simplex::flow`). It is
+    /// one field for every system: in the system's own units, or the scene's for one in world space. `timescale` scrolls it
+    /// by so many units a second, and each particle is up to `phasemax - phasemin` units further along it.
     Turbulence {
         #[serde(default = "vec3_one")]
         mask: model::Vec3,
@@ -870,7 +871,7 @@ fn default_trail_max() -> f32 {
 }
 
 // What the two turbulences do with a value left out. 3778592720's embers name no launch speed and no flow scale, and
-// climb as high and as many as in its capture with these; the flow's speeds and timescale are assumed.
+// climb as high and as many as in its capture with these; the flow's are recorded (plan.md §4.44).
 fn launch_min() -> f32 {
     100.0
 }
@@ -924,10 +925,6 @@ fn one() -> f32 {
 
 fn vec3_one() -> model::Vec3 {
     model::Vec3::splat(1.0)
-}
-
-fn xy(v: model::Vec3) -> Vec2 {
-    Vec2::new(v.x, v.y)
 }
 
 fn xyz(v: model::Vec3) -> Vec3 {
@@ -1321,7 +1318,7 @@ fn roll_operators(preset: &Preset, rng: &mut Pcg64Mcg, r: &mut Rolled) {
         match op {
             Operator::Turbulence { speedmin, speedmax, phasemin, phasemax, .. } => {
                 r.turb_speed = rrange(rng, *speedmin, *speedmax);
-                r.turb_phase = rrange(rng, *phasemin, phasemax.max(*phasemin));
+                r.turb_phase = rrange(rng, 0.0, (phasemax - phasemin).max(0.0));
             }
             Operator::OscillateAlpha { frequencymin, frequencymax, phasemin, phasemax, .. } => {
                 r.osc_alpha_freq = rrange(rng, *frequencymin, frequencymax.max(*frequencymin));
@@ -1392,13 +1389,6 @@ fn arrange(preset: &Preset, points: &ControlPoints, n: u64, r: &mut Rolled, mut 
     }
 }
 
-/// The flow field's direction at `(x, y)`, in noise units: a unit vector in space, of which the screen sees two parts.
-fn flow_at(flow: &Perlin, x: f64, y: f64) -> Vec2 {
-    let part = |from: f64| flow.get([x + from, y - from]) as f32;
-    let (across, up, away) = (part(0.0), part(41.7), part(83.1));
-    Vec2::new(across, up) / (across * across + up * up + away * away).sqrt().max(1e-6)
-}
-
 // ---------------------------------------------------------------------------
 // Simulation
 // ---------------------------------------------------------------------------
@@ -1458,7 +1448,10 @@ fn control_points(preset: &Preset, place: &Placement) -> ControlPoints {
 
 /// What moves a system's particles besides their own velocity.
 struct Forces {
+    /// The noises of `remapvalue`.
     flow: Perlin,
+    /// Where the system stands in the field of `turbulence`.
+    home: Vec3,
     points: ControlPoints,
     /// The object's `speed`.
     speed: f32,
@@ -1469,7 +1462,7 @@ struct Forces {
 impl Forces {
     #[cfg(test)]
     fn of(number: u32, speed: f32) -> Self {
-        Forces { flow: Perlin::new(number), points: AT_ORIGIN, speed, level: Mat3::IDENTITY }
+        Forces { flow: Perlin::new(number), home: Vec3::ZERO, points: AT_ORIGIN, speed, level: Mat3::IDENTITY }
     }
 }
 
@@ -1666,7 +1659,7 @@ struct Motion {
 
 /// One integration step of `dt`: forces on velocity, velocity on position, torque on roll.
 fn advance(preset: &Preset, r: &Rolled, forces: &Forces, motion: &mut Motion, dt: f32) {
-    let Forces { flow, points, speed, level } = forces;
+    let Forces { flow, home, points, speed, level } = forces;
     let Motion { mut pos, mut vel, mut rotation, mut spin, age } = *motion;
     for op in &preset.operator {
         match op {
@@ -1676,10 +1669,8 @@ fn advance(preset: &Preset, r: &Rolled, forces: &Forces, motion: &mut Motion, dt
                 vel *= (-drag * dt).exp();
             }
             Operator::Turbulence { mask, scale, timescale, audioprocessingmode: 0, .. } => {
-                let scroll = f64::from(r.turb_phase) + f64::from(*timescale) * f64::from(r.birth + age);
-                let scale = f64::from(*scale) * 2.0;
-                let force = flow_at(flow, (f64::from(pos.x) + scroll) * scale, f64::from(pos.y) * scale);
-                vel += (force * xy(*mask) * (r.turb_speed * speed) * dt).extend(0.0);
+                let scroll = r.turb_phase + timescale * (r.birth + age);
+                vel += simplex::flow((*home + pos + scroll) * *scale) * xyz(*mask) * (r.turb_speed * speed * dt);
             }
             Operator::ControlPointAttract { controlpoint, origin, scale, threshold } => {
                 // A pull that grows evenly from nothing at `threshold` to `scale` at the point; a negative `scale` pushes.
@@ -2616,6 +2607,7 @@ fn collect_emitter(
     // their draw order.
     let forces = Forces {
         flow: Perlin::new((salt & 0xFFFF_FFFF) as u32),
+        home: birth.map_or(Vec3::ZERO, |_| -place.within(Vec3::ZERO)),
         points: points.map(|point| point.map(|at| birth.map_or(at, |birth| birth * at))),
         speed: place.overrides.speed.max(0.0),
         level,
@@ -3709,6 +3701,30 @@ mod tests {
         assert_eq!(died.len(), 2);
         assert!(near(died[0].center, Vec2::new(60.0, 0.0)), "{:?}", died[0]);
         assert!(splashes("eventdeath", 1.7).is_empty());
+    }
+
+    /// Squares recorded in WE a second after they were let go in its turbulence, still or scrolled by 10 units a second.
+    #[test]
+    fn turbulence_pushes_as_wallpaper_engine_does() {
+        for (timescale, from, moved) in [
+            (0, (-627.0, 140.0), (28.0, 22.0)),
+            (0, (-639.0, 407.0), (-27.0, 3.0)),
+            (0, (632.0, -176.0), (12.0, -18.0)),
+            (0, (501.0, 213.0), (12.0, 13.0)),
+            (0, (-761.0, -367.0), (-14.0, -1.0)),
+            (10, (67.0, -129.0), (-22.0, -23.0)),
+            (10, (-328.0, 69.0), (2.0, -22.0)),
+            (10, (-93.0, -18.0), (-18.0, 0.0)),
+        ] {
+            let p = preset(&format!(
+                r#"{{"emitter":[{{"name":"boxrandom","distancemax":"0 0 0","origin":"{} {} 0"}}],
+                    "operator":[{{"name":"movement"}},{{"name":"turbulence","scale":0.005,"speedmin":60,"speedmax":60,"timescale":{timescale}}}]}}"#,
+                from.0, from.1
+            ));
+            let r = Rolled { start: Vec3::new(from.0, from.1, 0.0), velocity: Vec3::ZERO, ..roll(&p, &p.emitter[0], seed(1, 0), 0.0, &Dye::NONE) };
+            let gone = simulate(&p, &r, &Forces::of(1, 1.0), 1.025, MAX_STEPS, BARE).pos - r.start;
+            assert!(gone.truncate().distance(Vec2::new(moved.0, moved.1)) < 1.6, "from {from:?} it went {gone}, not {moved:?}");
+        }
     }
 
     #[test]
