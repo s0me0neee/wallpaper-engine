@@ -14,6 +14,7 @@ use super::model::{
 };
 use super::puppet::ClipPose;
 use super::{particle, puppet, text, video};
+use crate::export::ffmpeg::Source;
 use crate::{export::Resolution, pkg::Archive, render::bloom, tex};
 use anyhow::{Context, Result, bail};
 use glam::{Mat3, Mat4, Vec2, Vec3 as GVec3};
@@ -185,7 +186,7 @@ pub struct StaticImage<'a> {
     /// build coordinates from `g_TextureNResolution`, so a chain reports that size.
     pub texel_scale: (f32, f32),
     /// The mp4 of a video texture, which the live simulator plays in place of `image`.
-    pub video: Option<Vec<u8>>,
+    pub video: Option<Source>,
     /// Roll about the layer's own centre, in radians — `Anchor::roll`.
     pub roll: f32,
     /// Whether the finished layer is drawn mirrored, across and down (`flips`). `image` is not: effects run before it.
@@ -371,7 +372,11 @@ struct LayerTexture {
     puppet: Option<String>,
     blend: Blend,
     /// The mp4 behind a video texture, whose first frame is `image`.
-    video: Option<Vec<u8>>,
+    video: Option<Source>,
+}
+
+fn first_frame(source: &Source, size: (u32, u32)) -> Result<RgbaImage> {
+    video::frame_at(&mut video::open(source, size)?, 0.0)?.context("the video has no first frame")
 }
 
 /// Resolve an object's texture through the model and material indirection.
@@ -403,10 +408,9 @@ fn layer_texture(archive: &mut Archive, object: &Object) -> Result<Option<LayerT
 
     let texture = tex::parse_bytes(&bytes).with_context(|| format!("parsing {texture_path}"))?;
     if tex::is_video(&texture) {
-        let mp4 = tex::video_bytes(&texture).with_context(|| format!("reading the video in {texture_path}"))?;
+        let mp4 = Source::Held(tex::video_bytes(&texture).with_context(|| format!("reading the video in {texture_path}"))?.into());
         let size = (texture.image_width.unsigned_abs().max(1), texture.image_height.unsigned_abs().max(1));
-        let mut playing = video::open(mp4.clone(), size).with_context(|| format!("opening the video in {texture_path}"))?;
-        let first = video::frame_at(&mut playing, 0.0)?.with_context(|| format!("{texture_path} has no first frame"))?;
+        let first = first_frame(&mp4, size).with_context(|| format!("playing the video in {texture_path}"))?;
         return Ok(Some(LayerTexture { image: first, puppet: model.puppet, blend: base_blend(&material), video: Some(mp4) }));
     }
     let mipmap = tex::largest_mipmap(&texture)?;

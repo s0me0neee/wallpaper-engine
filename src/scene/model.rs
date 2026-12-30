@@ -622,9 +622,20 @@ pub struct Object {
     /// speed and an optional flat colour.
     #[serde(default)]
     pub instanceoverride: Option<InstanceOverride>,
-    /// Audio tracks. Never rendered.
+    /// Audio tracks (`sound.rs`), and how they are played: `loop`, `random` or `single`, `random` with a pause of `mintime` to
+    /// `maxtime` seconds between two of them. `startsilent` leaves it to a script to start.
     #[serde(default)]
     pub sound: Option<Vec<String>>,
+    #[serde(default)]
+    pub playbackmode: Option<String>,
+    #[serde(default)]
+    pub mintime: f32,
+    #[serde(default)]
+    pub maxtime: f32,
+    #[serde(default)]
+    pub startsilent: bool,
+    #[serde(default = "one")]
+    pub volume: f32,
 
     /// A text layer's string. Usually the design-time preview of a script — see
     /// `scene::text`.

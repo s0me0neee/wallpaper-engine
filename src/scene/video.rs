@@ -7,12 +7,11 @@
 //! filter graph turns each frame into the layer's pixels at the layer's size,
 //! so nothing larger than the layer is ever copied off the decoder.
 
-use crate::export::ffmpeg as ff;
+use crate::export::ffmpeg::{self as ff, Source};
 use anyhow::{Context, Result, bail};
 use ffmpeg::{Packet, filter, format, frame, media::Type};
 use ffmpeg_next as ffmpeg;
 use image::RgbaImage;
-use std::io::Cursor;
 
 /// Closer than this, two timestamps are the same frame.
 const TOLERANCE: f64 = 1e-4;
@@ -38,11 +37,9 @@ pub struct VideoTexture {
     drained: bool,
 }
 
-/// Open an embedded video whose frames come out at `size`.
-pub fn open(bytes: Vec<u8>, size: (u32, u32)) -> Result<VideoTexture> {
-    ff::init()?;
-    let io = format::context::StreamIo::from_read_seek(Cursor::new(bytes)).context("wrapping the embedded video")?;
-    let input = format::input_from_stream(io, Some("mp4"), None).context("opening the embedded video")?;
+/// Open a video whose frames come out at `size`.
+pub fn open(source: &Source, size: (u32, u32)) -> Result<VideoTexture> {
+    let input = source.open(matches!(source, Source::Held(_)).then_some("mp4")).context("opening the video")?;
     let stream = input.streams().best(Type::Video).context("the embedded video has no video stream")?;
     let (index, time_base) = (stream.index(), stream.time_base());
     let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())

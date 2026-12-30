@@ -70,6 +70,8 @@ pub struct LayerState {
     pub sheet: Option<usize>,
     /// How many seconds its video has played, once a script has taken hold of it.
     pub video: Option<f32>,
+    /// A sound layer's: whether it plays (0), waits (1) or has stopped (2), how often it was started, and its volume.
+    pub sound: Option<(u8, u32, f32)>,
 }
 
 /// The scene's bloom as the scripts left it.
@@ -331,6 +333,8 @@ fn layer_config(object: &Object, sampled: &mut Vec<Track>) -> Value {
         // Whether `getVideoTexture` answers: only an image layer can hold a video.
         "imageLayer": object.image.is_some(),
         "particles": object.particle.is_some(),
+        "sounds": object.sound.as_ref().map(|_| if object.startsilent { 2 } else { 0 }),
+        "volume": object.volume,
         "effects": object.effects.iter().map(|effect| json!({
             "name": effect.name,
             "visible": effect.visible,

@@ -353,11 +353,14 @@
         _advance(dt) { if (this.#playing) this.#seconds += dt * (Number(this.rate) || 0); }
     }
     class Layer {
-        constructor({ imageLayer, particles, effects, clips, animationLayers, tracks, sheet, ...state }) {
+        constructor({ imageLayer, particles, sounds, effects, clips, animationLayers, tracks, sheet, ...state }) {
             const hidden = (name, value) => Object.defineProperty(this, name, { value, enumerable: false, writable: true });
             hidden('imageLayer', imageLayer);
             hidden('_particles', particles);
             hidden('_stopped', false);
+            // Whether a sound layer plays (0), waits (1) or has stopped (2), and how often it was started.
+            hidden('_sounds', sounds ?? null);
+            hidden('_starts', 0);
             hidden('_video', null);
             hidden('_effects', effects.map((effect) => new Effect(this, effect)));
             hidden('_clips', clips);
@@ -406,12 +409,19 @@
         }
         getEffect(key) { return (typeof key === 'number' ? this._effects[key] : this._effects.find((e) => e.name === key)) || null; }
         getMaterial() { return new Material(this, {}); }
-        // A particle system's or a sound layer's; no sound plays here. A stopped system is not drawn: 3448877775's
-        // `zzz` over the pointer goes while the mouse moves.
-        play() { this._stopped = false; }
-        stop() { this._stopped = true; }
-        pause() {}
-        isPlaying() { return !!this._particles && !this._stopped; }
+        // A particle system's or a sound layer's. A stopped system is not drawn: 3448877775's `zzz` over the pointer goes
+        // while the mouse moves.
+        play() {
+            this._stopped = false;
+            if (this._sounds === 2) this._starts += 1;
+            if (this._sounds !== null) this._sounds = 0;
+        }
+        stop() {
+            this._stopped = true;
+            if (this._sounds !== null) this._sounds = 2;
+        }
+        pause() { if (this._sounds === 0) this._sounds = 1; }
+        isPlaying() { return this._sounds !== null ? this._sounds === 0 : !!this._particles && !this._stopped; }
         getEffectCount() { return this._effects.length; }
         getParticleSystem() { return null; }
         getVideoTexture() { return this.imageLayer ? (this._video ??= new VideoTexture()) : null; }
@@ -707,6 +717,7 @@
                     tracks: l._tracks.map((t) => t.playback.getFrame()),
                     sheet: l._sheet ? l._sheet.getFrame() : null,
                     video: l._video ? l._video.getCurrentTime() : null,
+                    sound: l._sounds !== null ? [l._sounds, l._starts, Number(l.volume) || 0] : null,
                 })),
                 values: scripts.map((s) => (s.field ? null : s.holder[s.key] ?? null)),
                 failures: scripts.map((s) => s.failed),

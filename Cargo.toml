@@ -111,11 +111,17 @@ glutin-winit = { version = "0.5", default-features = false, features = [
 # is EGL, which Windows does not ship, so only `simulate` runs there.
 [target.'cfg(windows)'.dependencies]
 glutin-winit = { version = "0.5", default-features = false, features = ["wgl"] }
-# What the media player is playing, for the wallpapers that show it (`media.rs`).
+# What the media player is playing, for the wallpapers that show it (`media.rs`), and the machine's sound: heard for the
+# ones that move with it, and played for the ones with music of their own (`audio.rs`, `sound.rs`).
 windows = { version = "0.62", features = [
 	"Foundation_Collections",
 	"Media_Control",
 	"Storage_Streams",
+	"Win32_Media_Audio",
+	"Win32_Media_KernelStreaming",
+	"Win32_System_Com",
+	"Win32_System_Com_StructuredStorage",
+	"Win32_System_Variant",
 ] }
 
 [lints.clippy]

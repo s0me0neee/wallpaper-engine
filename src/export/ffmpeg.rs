@@ -9,7 +9,7 @@
 use anyhow::{Context, Result, anyhow};
 use ffmpeg::media::Type;
 use ffmpeg_next as ffmpeg;
-use std::{path::Path, sync::OnceLock};
+use std::{io::Cursor, path::{Path, PathBuf}, sync::{Arc, OnceLock}};
 
 /// libav's global setup, run at most once per process.
 pub fn init() -> Result<()> {
@@ -24,6 +24,29 @@ pub fn init() -> Result<()> {
         })
         .clone()
         .map_err(|error| anyhow!("initialising libav: {error}"))
+}
+
+/// Where a film or a sound is read from as it plays.
+#[derive(Clone, Debug)]
+pub enum Source {
+    /// A file that came out of a package.
+    Held(Arc<[u8]>),
+    /// One on disk, which can be too large to hold: a library's largest video wallpaper is 2.5 GB.
+    File(PathBuf),
+}
+
+impl Source {
+    /// `kind` is what libav is to take it for, when that is known.
+    pub fn open(&self, kind: Option<&str>) -> Result<ffmpeg::format::context::Input> {
+        init()?;
+        match self {
+            Source::Held(bytes) => {
+                let io = ffmpeg::format::context::StreamIo::from_read_seek(Cursor::new(Arc::clone(bytes))).context("wrapping the file")?;
+                ffmpeg::format::input_from_stream(io, kind, None).context("opening the file")
+            }
+            Source::File(path) => ffmpeg::format::input(path).with_context(|| format!("opening {}", path.display())),
+        }
+    }
 }
 
 /// What we need to know about a source video before re-encoding it.

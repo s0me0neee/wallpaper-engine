@@ -16,6 +16,7 @@
 //! mouse position, system audio, time of day, now-playing media — is wired up
 //! yet; see plan.md.
 
+use crate::export::ffmpeg::Source;
 use crate::desktop::{self, Presentation};
 use crate::export::Resolution;
 use crate::media::Media;
@@ -28,6 +29,7 @@ use crate::scene::puppet::ClipPose;
 use crate::scene::{light, particle, scripting, text, video};
 use crate::scene::render::{self, EffectChain};
 use crate::shader::shim;
+use crate::sound::{self, Order, Player, Track, Wish};
 use anyhow::{Context, Result, anyhow};
 use glutin::config::ConfigTemplateBuilder;
 use glutin::context::{ContextApi, ContextAttributesBuilder, NotCurrentGlContext, PossiblyCurrentContext, Version};
@@ -60,6 +62,8 @@ pub struct Pacing {
     pub fps: Option<f32>,
     pub scale: Option<f32>,
     pub resolution: Option<Resolution>,
+    /// How loud the scene's own sounds are, 0 to 1; none are read at 0.
+    pub volume: f32,
 }
 
 /// Open a window and play `scene` in it until it is closed.
@@ -80,6 +84,7 @@ pub fn run(
     // one. So does the unsimulated report, which depends on which layer chains
     // compile — both happen in `open_window`.
     let event_loop = desktop::event_loop(presentation)?;
+    let sounds = Sounds::open(archive, scene, pacing.volume);
     let mut app = App {
         title: title.to_string(),
         archive,
@@ -95,6 +100,7 @@ pub fn run(
         state: None,
         scripted: Scripted::new(scripts, scene),
         pointer: Pointer::new(scene),
+        sounds,
     };
     event_loop.run_app(&mut app).context("running the simulator window")
 }
@@ -118,6 +124,61 @@ struct App<'a> {
     state: Option<State>,
     scripted: Option<Scripted>,
     pointer: Pointer,
+    sounds: Option<Sounds>,
+}
+
+/// The scene's own music and ambience.
+struct Sounds {
+    player: Player,
+    /// The objects they are, in the player's order.
+    objects: Vec<usize>,
+    volume: f32,
+}
+
+impl Sounds {
+    /// `None` when there are none, nothing plays them here, or this is a dump.
+    fn open(archive: &mut Archive, scene: &Scene, volume: f32) -> Option<Self> {
+        if volume <= 0.0 || std::env::var_os("SIMULATE_DUMP").is_some() {
+            return None;
+        }
+        let mut objects = Vec::new();
+        let mut tracks = Vec::new();
+        for (index, object) in scene.objects.iter().enumerate() {
+            let Some(files) = &object.sound else { continue };
+            let files = files.iter().filter_map(|file| Some(Source::Held(archive.read(file).ok()?.into()))).collect();
+            let order = match object.playbackmode.as_deref() {
+                Some("random") => Order::Random(object.mintime, object.maxtime),
+                Some("single") => Order::Single,
+                _ => Order::Loop,
+            };
+            objects.push(index);
+            tracks.push(Track { files, order, period: None });
+        }
+        if objects.is_empty() {
+            return None;
+        }
+        let quiet = vec![Wish { volume: 0.0, state: sound::State::Waits, starts: 0 }; objects.len()];
+        Player::new(tracks, quiet).map(|player| Sounds { player, objects, volume })
+    }
+
+    /// Play them as the scripts have them now, or none while `paused`.
+    fn play(&self, scene: &Scene, scripted: Option<&Scripted>, paused: bool) {
+        let wish = |&index: &usize| {
+            let object = &scene.objects[index];
+            let layer = scripted.and_then(|scripted| scripted.layers.get(index));
+            let (state, starts, volume) =
+                layer.and_then(|layer| layer.sound).unwrap_or((if object.startsilent { 2 } else { 0 }, 0, object.volume));
+            let seen = scripted.and_then(|scripted| scripted.now.get(index)).map_or(object.visible, |anchor| anchor.visible);
+            let state = match state {
+                2 => sound::State::Stopped,
+                0 if seen && !paused => sound::State::Plays,
+                _ => sound::State::Waits,
+            };
+            let volume = volume * self.volume;
+            Wish { volume, state, starts }
+        };
+        self.player.wish(self.objects.iter().map(wish).collect());
+    }
 }
 
 /// Where the pointer is.
@@ -1651,7 +1712,7 @@ fn image_kind(
         return Ok(LiveKind::Composition { region, isolated, members: Vec::new() });
     }
     let Some(mp4) = &layer.video else { return Ok(LiveKind::Image) };
-    let video = video::open(mp4.clone(), layer.image.dimensions()).with_context(|| format!("opening {label}'s video"))?;
+    let video = video::open(mp4, layer.image.dimensions()).with_context(|| format!("opening {label}'s video"))?;
     let tint = (layer.object.color, layer.object.brightness, layer.object.alpha);
     let gpu = match video::source(&video) {
         (source, Some(planar)) => Some(Box::new(yuv::build(gl, source, layer.image.dimensions(), planar)?)),
@@ -2379,7 +2440,7 @@ fn bloom_now(published: bloom::Settings, scene: &Scene, scripted: Option<&Script
 /// Returns `true` when the caller should close the window (the debug dump hook
 /// asks for this after writing its frame).
 fn redraw(app: &mut App, time: f32) -> Result<bool> {
-    let App { static_scene, state, scripted, scene, pointer, .. } = app;
+    let App { static_scene, state, scripted, scene, pointer, sounds, .. } = app;
     let (Some(state), Some(static_scene)) = (state.as_mut(), static_scene.as_ref()) else {
         return Ok(false);
     };
@@ -2397,6 +2458,9 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         show_covers(state, scripted)?;
         repaint(state, scripted, static_scene)?;
         switch_effects(state, scripted);
+    }
+    if let Some(sounds) = sounds {
+        sounds.play(scene, scripted.as_ref(), false);
     }
 
     let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.view)).collect();
@@ -2897,6 +2961,9 @@ impl ApplicationHandler for App<'_> {
                     // The fps line stops while paused, so say why rather than
                     // leaving it looking hung.
                     println!("  {}", if occluded { "hidden — paused" } else { "visible — resumed" });
+                }
+                if let Some(sounds) = &self.sounds {
+                    sounds.play(self.scene, self.scripted.as_ref(), occluded);
                 }
             }
             WindowEvent::CursorMoved { position, .. } if compose::pinned_cursor().is_none() => {

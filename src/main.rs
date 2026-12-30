@@ -18,6 +18,7 @@ mod render;
 mod scene;
 mod shader;
 mod simulate;
+mod sound;
 mod tex;
 
 use anyhow::{Context, Result, bail};
@@ -84,6 +85,14 @@ struct SimulateArgs {
     /// canvas inside it (never past the canvas's own size), the desktop background fills it exactly.
     #[arg(long, value_name = "WxH")]
     resolution: Option<Resolution>,
+
+    /// How loud the wallpaper's own music and sounds are, from 0 to 1. Half is where Wallpaper Engine starts.
+    #[arg(long, value_name = "LEVEL", default_value_t = 0.5)]
+    volume: f32,
+
+    /// Play none of the wallpaper's own sounds.
+    #[arg(long, conflicts_with = "volume")]
+    mute: bool,
 }
 
 #[derive(Args)]
@@ -668,7 +677,7 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
         // window, so the terminal that launched it is the only way to stop it.
         println!("  playing as the desktop background — Ctrl-C to stop");
     }
-    let pacing = simulate::Pacing { fps: args.fps, scale: args.scale, resolution: args.resolution };
+    let pacing = simulate::Pacing { fps: args.fps, scale: args.scale, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume } };
     simulate::run(&mut archive, &scene, scripts, assets.as_deref(), title, presentation, pacing)
 }
 
