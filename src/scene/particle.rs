@@ -3352,7 +3352,7 @@ mod tests {
     fn a_burst_is_all_born_at_once_and_only_once() {
         let em = Emission { rate: 1e-9, maxcount: 8, burst: 8, began: 1.0, ended: f32::INFINITY, full: false };
         assert_eq!(alive_at(&em, 1.0, 0.5), (0..8).collect::<Vec<_>>());
-        assert!(alive_at(&em, 1.6, 0.5).is_empty());
+        assert_eq!(alive_at(&em, 1.6, 0.5).len(), 0);
         // A second after they died they still answer to a window that long.
         assert_eq!(emitted(&em, 2.4, 1.0, 0.5, |_| 0.5).len(), 8);
         // With a rate as well, the rate goes on from the burst.
