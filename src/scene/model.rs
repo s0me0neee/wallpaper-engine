@@ -495,6 +495,9 @@ pub struct General {
     /// How far the cursor drags the focus point off the canvas centre; negative drags it the other way.
     #[serde(default)]
     pub cameraparallaxmouseinfluence: f32,
+    /// How long the parallax takes to follow the pointer, in seconds (`compose::Cursor::follow`).
+    #[serde(default)]
+    pub cameraparallaxdelay: f32,
     /// Camera shake (`compose::Shake`): on in 8 of a 153-item library, and in ex8.
     #[serde(default)]
     pub camerashake: bool,

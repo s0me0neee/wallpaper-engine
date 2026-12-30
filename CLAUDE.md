@@ -347,6 +347,8 @@ evidence.
   font files, and `outline`, `spacing` and `opaquebackground` are in layer units (plan.md §4.44).
 - **A text with `ledsource` or a `colorBlendMode` goes by that same buffer without any effect**, so at alpha 0.4 it shows at
   0.064 (`model::text_buffered`, plan.md §4.45). An image does not.
+- **A particle control point with `flags & 1` is the pointer**: an emitter there is a mouse trail, and `simulate` moves particles, shaders and
+  parallax with the live pointer (`simulate::Pointer`, plan.md §4.47).
 - **An album cover is cut to the shape of the texture it replaces** (`usertextures`, `$mediaThumbnail`), never stretched; scripts hear of the song
   once a second (`media.rs`, plan.md §4.46).
 - **A layer turned about x or y is flattened and slanted**, `Rz · Ry · Rx`, parents first (`Anchor::slant`), and a script's single number for a

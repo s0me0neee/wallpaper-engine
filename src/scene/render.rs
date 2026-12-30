@@ -413,7 +413,7 @@ pub struct EffectChain {
     /// The output covers this many times the layer's rectangle on each axis, about its centre.
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
-    pub cursor: crate::scene::compose::Cursor,
+    pub cursor: Cell<compose::Cursor>,
     /// From the canvas to the layer (`pass::DrawCall::unproject`), which is where `xray` and an iris that follows the
     /// pointer look for it: as though the layer were the canvas, 3640882040's patch sat a tenth of the picture off.
     pub unproject: Cell<[f32; 16]>,
@@ -440,8 +440,14 @@ impl EffectChain {
 
     /// Give the shaders `scene`'s canvas and pointer.
     pub fn show_in(&mut self, scene: &Scene) {
-        self.cursor = compose::Cursor::of(scene);
+        self.cursor.set(compose::Cursor::of(scene));
         self.screen = model::screen(scene);
+    }
+
+    /// Whether any pass asks where the pointer is.
+    pub fn follows_pointer(&self) -> bool {
+        let asks = |pass: &CompiledPass, name| pass::uses_uniform(&pass.program, name);
+        self.passes.iter().any(|pass| ["g_PointerPosition", "g_PointerPositionLast", "g_ParallaxPosition"].iter().any(|name| asks(pass, name)))
     }
 
     /// Whether any pass reads `g_Time`: of what `render_with` feeds a pass, the only input that moves on
@@ -547,18 +553,19 @@ impl EffectChain {
             }
             let mut floats = pass.floats.clone();
             floats.push(("g_Time".to_string(), vec![time]));
+            let cursor = self.cursor.get();
             // The cursor, normalised over the canvas. Shaders that use it
             // declare it themselves with no annotation default, so nothing
             // binds it and GL leaves it at (0, 0) — the corner — which throws
             // anything positioned by it a full screen out.
             // `scene_example8`'s `lens_flare_sun` puts its sun there.
-            // We do not track a real pointer yet (plan.md §14); unless one is
-            // pinned it is the centre, where a flare belongs by default.
-            floats.push(("g_PointerPosition".to_string(), self.cursor.pointer.to_vec()));
-            // It is not moving: unset, `cursorripple` saw a stroke from the corner every frame.
-            floats.push(("g_PointerPositionLast".to_string(), self.cursor.pointer.to_vec()));
+            // Until there is a pointer it is the centre, where a flare belongs
+            // by default.
+            floats.push(("g_PointerPosition".to_string(), cursor.pointer.to_vec()));
+            // Unset, `cursorripple` saw a stroke from the corner every frame.
+            floats.push(("g_PointerPositionLast".to_string(), cursor.last.to_vec()));
             // Camera parallax's focus point (`depthparallax` reads it).
-            floats.push(("g_ParallaxPosition".to_string(), self.cursor.focus.to_vec()));
+            floats.push(("g_ParallaxPosition".to_string(), cursor.focus.to_vec()));
             let (width, height) = self.screen;
             floats.push(("g_Screen".to_string(), vec![width, height, width / height]));
             floats.push(("g_TexelSize".to_string(), vec![1.0 / width, 1.0 / height]));
@@ -791,7 +798,7 @@ pub fn prepare_effect_chain(
         bail!("{}", skipped.join("; "));
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
-    let cursor = compose::Cursor::default();
+    let cursor = Cell::new(compose::Cursor::default());
     Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
 }
 

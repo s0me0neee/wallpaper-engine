@@ -94,6 +94,7 @@ pub fn run(
         start: Instant::now(),
         state: None,
         scripted: Scripted::new(scripts, scene),
+        pointer: Pointer::new(scene),
     };
     event_loop.run_app(&mut app).context("running the simulator window")
 }
@@ -116,6 +117,48 @@ struct App<'a> {
     start: Instant,
     state: Option<State>,
     scripted: Option<Scripted>,
+    pointer: Pointer,
+}
+
+/// Where the pointer is.
+struct Pointer {
+    /// In fractions of the canvas from its top left, once it has been over the window.
+    at: Option<(f32, f32)>,
+    /// What shaders and the camera's parallax make of it, and when that was last worked out.
+    cursor: compose::Cursor,
+    clock: f32,
+}
+
+impl Pointer {
+    fn new(scene: &Scene) -> Self {
+        Pointer { at: compose::pinned_cursor(), cursor: compose::Cursor::of(scene), clock: 0.0 }
+    }
+
+    /// Let the parallax follow it until `time`, and tell the chains and the particles where it is.
+    fn follow(&mut self, scene: &Scene, static_scene: &compose::StaticScene<'_>, layers: &mut [LiveLayer], time: f32) {
+        let pointer = self.at.map_or(self.cursor.pointer, |(x, y)| [x, y]);
+        let cursor = self.cursor.follow(&scene.general, pointer, time - self.clock);
+        self.clock = time;
+        let moved = cursor != std::mem::replace(&mut self.cursor, cursor);
+        let place = self.at.zip(scene.general.orthographic).map(|((x, y), canvas)| {
+            // The camera magnifies the finished frame about its middle.
+            let [x, y] = [x, y].map(|at| (at - 0.5) / static_scene.zoom + 0.5);
+            #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
+            let (width, height) = (canvas.width as f32, canvas.height as f32);
+            glam::Vec2::new(x * width, (1.0 - y) * height)
+        });
+        for layer in layers {
+            if let LiveKind::Particle { placement, .. } | LiveKind::ParticleGpu { placement, .. } = &mut layer.kind {
+                placement.pointer = place;
+            }
+            if let Some(chain) = layer.chain.as_ref().filter(|_| moved) {
+                chain.cursor.set(cursor);
+                if chain.follows_pointer() {
+                    layer.drawn.set(false);
+                }
+            }
+        }
+    }
 }
 
 /// What the pointer's button did since the scripts last heard of it.
@@ -146,6 +189,8 @@ struct Scripted {
     /// its button has done since they last heard.
     pressable: Vec<usize>,
     pointer: Option<(f32, f32)>,
+    /// `compose::Cursor::focus`, for the camera's parallax.
+    focus: [f32; 2],
     button: Button,
     /// What the media player plays, when the scene asks.
     media: Option<Media>,
@@ -154,7 +199,7 @@ struct Scripted {
 }
 
 impl Scripted {
-    /// `None` when nothing in the scene moves by script or by a track `simulate` does not already play.
+    /// `None` when nothing in the scene moves by script, with the pointer, or by a track `simulate` does not already play.
     fn new(host: Option<scripting::ScriptHost>, scene: &Scene) -> Option<Self> {
         let tracked = scene.objects.iter().flat_map(|object| &object.tracks).any(|track| track.path != "alpha");
         let hung = compose::attachments(&scene.objects);
@@ -162,7 +207,8 @@ impl Scripted {
             point_scripts(host, pinned);
         }
         let media = Media::open(scene);
-        (host.is_some() || tracked || !hung.is_empty() || media.is_some()).then(|| Scripted {
+        let leans = compose::Parallax::of(scene).is_some() && scene.general.cameraparallaxmouseinfluence != 0.0;
+        (host.is_some() || tracked || !hung.is_empty() || media.is_some() || leans).then(|| Scripted {
             host,
             clock: 0.0,
             layers: Vec::new(),
@@ -174,6 +220,7 @@ impl Scripted {
             hung,
             pressable: scripting::pressable(scene),
             pointer: compose::pinned_cursor(),
+            focus: compose::Cursor::of(scene).focus,
             button: Button::default(),
             media,
             reported: false,
@@ -884,7 +931,7 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
         apply_tracks(&mut node, object, |track, keys| track_frame(layers, index, track, keys, time));
         node
     };
-    let parallax = compose::Parallax::of(scene);
+    let parallax = compose::Parallax::toward(scene, scripted.focus);
     let stands = if has_depth(scene) { compose::stands_from(&scene.objects, parallax, node) } else { Vec::new() };
     scripted.now = compose::anchors_from(&scene.objects, parallax, node);
     scripted.stands = stands;
@@ -2332,11 +2379,13 @@ fn bloom_now(published: bloom::Settings, scene: &Scene, scripted: Option<&Script
 /// Returns `true` when the caller should close the window (the debug dump hook
 /// asks for this after writing its frame).
 fn redraw(app: &mut App, time: f32) -> Result<bool> {
-    let App { static_scene, state, scripted, scene, .. } = app;
+    let App { static_scene, state, scripted, scene, pointer, .. } = app;
     let (Some(state), Some(static_scene)) = (state.as_mut(), static_scene.as_ref()) else {
         return Ok(false);
     };
+    pointer.follow(scene, static_scene, &mut state.layers, time);
     if let Some(scripted) = scripted.as_mut() {
+        scripted.focus = pointer.cursor.focus;
         // `SIMULATE_CLICK`: a press of the pinned pointer at that moment, so that what it brings up can be dumped.
         let click = std::env::var("SIMULATE_CLICK").ok().and_then(|value| value.parse::<f32>().ok());
         if let Some(at) = click.filter(|&at| scripted.clock < at && at <= time) {
@@ -2851,14 +2900,17 @@ impl ApplicationHandler for App<'_> {
                 }
             }
             WindowEvent::CursorMoved { position, .. } if compose::pinned_cursor().is_none() => {
-                if let (Some(state), Some(host)) = (&self.state, self.scripted.as_ref().and_then(|scripted| scripted.host.as_ref())) {
+                if let Some(state) = &self.state {
                     let size = state.window.inner_size();
                     #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
                     let window = (size.width as i32, size.height as i32);
                     let at = over_canvas((position.x, position.y), state.content_size, window, state.fit);
-                    point_scripts(host, at);
+                    self.pointer.at = Some(at);
                     if let Some(scripted) = &mut self.scripted {
                         scripted.pointer = Some(at);
+                        if let Some(host) = &scripted.host {
+                            point_scripts(host, at);
+                        }
                     }
                 }
             }

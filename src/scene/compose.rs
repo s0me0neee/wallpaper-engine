@@ -552,7 +552,7 @@ impl Node {
 /// is centred — that is where ex3's unexplained per-layer offsets (§4.25) came from. Only roots move;
 /// children follow their root, and their own depth is ignored.
 ///
-/// `simulate` has no cursor here yet, so the focus is the centre: what WE draws with the cursor parked there.
+/// Until the pointer comes to `simulate`'s window the focus is the centre: what WE draws with the cursor parked there.
 /// `SIMULATE_CURSOR=x,y`, in fractions of the canvas from its top left, parks it elsewhere, to match a capture.
 #[derive(Debug, Clone, Copy)]
 pub struct Parallax {
@@ -562,11 +562,15 @@ pub struct Parallax {
 
 impl Parallax {
     pub fn of(scene: &Scene) -> Option<Self> {
+        Parallax::toward(scene, Cursor::of(scene).focus)
+    }
+
+    /// With `Cursor::focus` where it is now.
+    pub fn toward(scene: &Scene, [x, y]: [f32; 2]) -> Option<Self> {
         let general = &scene.general;
         let ortho = general.orthographic?;
         #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
         let size = (ortho.width as f32, ortho.height as f32);
-        let [x, y] = Cursor::of(scene).focus;
         (general.cameraparallax && general.cameraparallaxamount != 0.0).then_some(Parallax {
             amount: general.cameraparallaxamount,
             focus: (size.0 * x, size.1 * y),
@@ -590,11 +594,13 @@ pub struct Cursor {
     /// (`depthparallax`), captured with the cursor off centre, match WE at this position alone: 32.4 dB, against 26.3
     /// with the centre and 20.4 with the cursor itself.
     pub focus: [f32; 2],
+    /// `g_PointerPositionLast`: `pointer` a frame ago.
+    pub last: [f32; 2],
 }
 
 impl Default for Cursor {
     fn default() -> Self {
-        Cursor { pointer: [0.5; 2], focus: [0.5; 2] }
+        Cursor { pointer: [0.5; 2], focus: [0.5; 2], last: [0.5; 2] }
     }
 }
 
@@ -607,7 +613,17 @@ impl Cursor {
     fn at(general: &model::General, pointer: [f32; 2]) -> Self {
         let influence = if general.cameraparallax { general.cameraparallaxmouseinfluence } else { 0.0 };
         let [x, y] = pointer;
-        Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)) }
+        Cursor { pointer, focus: [x, 1.0 - y].map(|axis| 0.5 + influence * (axis - 0.5)), last: pointer }
+    }
+
+    /// The cursor `dt` seconds on, with the pointer at `pointer` by now. The parallax comes after it, slower for a longer
+    /// `cameraparallaxdelay`; that it closes in by a like share of the way in every such time is a guess.
+    pub fn follow(self, general: &model::General, pointer: [f32; 2], dt: f32) -> Self {
+        let there = Cursor::at(general, pointer);
+        let share = if general.cameraparallaxdelay > 0.0 { 1.0 - (-dt.max(0.0) / general.cameraparallaxdelay).exp() } else { 1.0 };
+        let near = |from: f32, to: f32| if (to - from).abs() < 1e-5 { to } else { from + (to - from) * share };
+        let focus = [near(self.focus[0], there.focus[0]), near(self.focus[1], there.focus[1])];
+        Cursor { focus, last: self.pointer, ..there }
     }
 }
 
@@ -1967,6 +1983,7 @@ fn static_particle<'a>(
         tints_twice: scene.version < 5,
         seed: object.id.unsigned_abs(),
         max_sim_steps: particle::EXACT_SIM_STEPS,
+        pointer: None,
     };
 
     let blend = particle::layer_blend(archive, &preset_path);
@@ -2360,6 +2377,20 @@ mod tests {
         .unwrap();
         let cursor = Cursor::at(&scene.general, [0.3, 0.3]);
         assert!((cursor.focus[0] - 0.45).abs() < 1e-6 && (cursor.focus[1] - 0.55).abs() < 1e-6, "got {:?}", cursor.focus);
+    }
+
+    #[test]
+    fn the_parallax_comes_after_the_pointer() {
+        let general = |delay: f32| {
+            let text = format!(r#"{{"cameraparallax":true,"cameraparallaxmouseinfluence":0.5,"cameraparallaxdelay":{delay}}}"#);
+            serde_json::from_str::<model::General>(&text).unwrap()
+        };
+        let now = Cursor::default().follow(&general(0.0), [1.0, 0.5], 0.01);
+        assert_eq!((now.focus, now.pointer, now.last), ([0.75, 0.5], [1.0, 0.5], [0.5, 0.5]));
+        let slow = Cursor::default().follow(&general(2.0), [1.0, 0.5], 0.5);
+        assert!(slow.focus[0] > 0.5 && slow.focus[0] < 0.6, "{:?}", slow.focus);
+        let there = (0..2000).fold(slow, |cursor, _| cursor.follow(&general(2.0), [1.0, 0.5], 0.016));
+        assert_eq!((there.focus, there.last), ([0.75, 0.5], [1.0, 0.5]), "and comes to rest");
     }
 
     #[test]

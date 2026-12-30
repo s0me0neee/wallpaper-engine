@@ -219,8 +219,8 @@ impl Child {
 
 /// A named point the operators can steer particles toward.
 ///
-/// `offset` is local to the system. `flags` bit 0 links the point to the cursor, which is not followed, and bit 1 makes the
-/// offset a place in the scene.
+/// `offset` is local to the system. `flags` bit 0 links the point to the pointer, and bit 1 makes the offset a place in the
+/// scene.
 #[derive(Debug, Deserialize)]
 struct ControlPoint {
     #[serde(default)]
@@ -299,13 +299,13 @@ enum Emitter {
 }
 
 impl Emitter {
-    /// Where its control point has it; one the pointer would move is where the system is.
-    fn stands(&self, points: &ControlPoints) -> Vec3 {
+    /// Where its control point has it; nowhere if that is the pointer, and there is none.
+    fn stands(&self, points: &ControlPoints) -> Option<Vec3> {
         match self {
             Emitter::SphereRandom { controlpoint, .. } | Emitter::BoxRandom { controlpoint, .. } => {
-                points.get(*controlpoint).copied().flatten().unwrap_or_default()
+                points.get(*controlpoint).copied().unwrap_or(Some(Vec3::ZERO))
             }
-            Emitter::Unknown => Vec3::ZERO,
+            Emitter::Unknown => Some(Vec3::ZERO),
         }
     }
 }
@@ -1001,6 +1001,9 @@ pub struct Placement {
     /// Per-particle integration-step ceiling. `MAX_STEPS` for an exact still;
     /// the live simulator sets it lower to bound the per-frame cost.
     pub max_sim_steps: u32,
+    /// Where the pointer is in the scene, in its units, y up. 38 of a 124-scene library have particles that come from it or
+    /// keep away from it.
+    pub pointer: Option<Vec2>,
 }
 
 /// The exact-integration step ceiling (`MAX_STEPS`), for the still exporter.
@@ -1428,7 +1431,7 @@ type ControlPoints = [Option<Vec3>; model::CONTROL_POINTS];
 /// Where a preset that says nothing of them has them: at the system's own origin.
 const AT_ORIGIN: ControlPoints = [Some(Vec3::ZERO); model::CONTROL_POINTS];
 
-fn control_points(preset: &Preset, place: &Placement) -> ControlPoints {
+fn control_points(preset: &Preset, place: &Placement, birth: Option<Mat3>) -> ControlPoints {
     let mut points = AT_ORIGIN;
     let mut flags = [0; model::CONTROL_POINTS];
     for point in preset.controlpoint.iter().filter(|point| point.id < model::CONTROL_POINTS) {
@@ -1442,8 +1445,13 @@ fn control_points(preset: &Preset, place: &Placement) -> ControlPoints {
             flags[id] &= !1;
         }
     }
+    // What a world-space system is born by is applied to its points as to all else that is its own; the pointer is not.
+    let pointer = place.pointer.filter(|_| !place.spatial).map(|at| place.within(at.extend(0.0))).and_then(|at| match birth {
+        Some(birth) => (birth.determinant().abs() > 1e-9).then(|| birth.inverse() * at),
+        None => Some(at),
+    });
     for (point, flags) in points.iter_mut().zip(flags) {
-        *point = point.filter(|_| flags & 1 == 0).map(|at| if flags & 2 == 0 { at } else { place.within(at) });
+        *point = if flags & 1 != 0 { pointer } else { point.map(|at| if flags & 2 == 0 { at } else { place.within(at) }) };
     }
     points
 }
@@ -2599,7 +2607,10 @@ fn collect_emitter(
     let time = all.time;
     let em = emission(preset, emitter, &place.overrides, (began, ended));
     let worn = place.worn(preset);
-    let points = control_points(preset, place);
+    let points = control_points(preset, place, birth);
+    if emitter.stands(&points).is_none() {
+        return;
+    }
     let level = if place.turn.space.determinant().abs() < 1e-9 { Mat3::IDENTITY } else { place.turn.space.inverse() };
 
     // Each slot's whole trajectory is re-integrated from birth (the stateless
@@ -2764,7 +2775,7 @@ fn roll_born(
     dye: &Dye,
 ) -> Rolled {
     let mut own = roll(preset, emitter, seed(salt, born.n), born.birth - began, dye);
-    own.start += emitter.stands(points);
+    own.start += emitter.stands(points).unwrap_or_default();
     arrange(preset, points, born.n, &mut own, seed(salt.rotate_left(29), born.n));
     let (start, velocity) = birth.map_or((own.start, own.velocity), |birth| (birth * own.start, birth * own.velocity));
     Rolled { lifetime: born.lifetime, birth: born.birth, start, velocity, ..own }
@@ -3558,7 +3569,7 @@ mod tests {
         );
         let mut place = test_placement();
         place.overrides.controlpoints[1] = Some(model::Vec3 { x: 4118.0, y: 170.0, z: 0.0 });
-        let points = control_points(&p, &place);
+        let points = control_points(&p, &place, None);
         assert_eq!(points[0], Some(Vec3::ZERO));
         assert_eq!(points[1], Some(Vec3::new(4118.0, 170.0, 0.0)), "the override wins");
         assert_eq!(points[2], Some(Vec3::ZERO), "a point the preset never declared is at the origin");
@@ -3584,6 +3595,7 @@ mod tests {
             tints_twice: false,
             seed: 0,
             max_sim_steps: MAX_STEPS,
+            pointer: None,
         }
     }
 
@@ -3658,7 +3670,7 @@ mod tests {
     fn a_sequence_sets_particles_round_a_point_or_along_a_line() {
         let place = |json: &str, n: u64| {
             let p = preset(json);
-            let points = control_points(&p, &test_placement());
+            let points = control_points(&p, &test_placement(), None);
             let r = roll_born(&p, &p.emitter[0], &points, 7, &Born { n, birth: 0.0, lifetime: 1.0 }, 0.0, None, &Dye::NONE);
             (r.start.truncate().round(), r.velocity.truncate().round(), r.size)
         };
@@ -3841,6 +3853,25 @@ mod tests {
         let r = roll(&p, &p.emitter[0], seed(0, 0), 0.0, &Dye::NONE);
         let live = simulate(&p, &r, &Forces::of(1, 0.18), 2.0, MAX_STEPS, BARE);
         assert!((live.rotation.z.abs() - 2.5 * 0.18 * 2.0).abs() < 1e-3, "{}", live.rotation);
+    }
+
+    /// 2992022633's mouse trail: a particle is born where the pointer is and stays there when the pointer goes on.
+    #[test]
+    fn a_trail_stays_where_the_pointer_was() {
+        let trail = r#"{"emitter":[{"name":"sphererandom","rate":10,"distancemax":0}],"renderer":[{"name":"sprite"}],"maxcount":64,
+            "initializer":[{"name":"lifetimerandom","min":9,"max":9},{"name":"sizerandom","min":8,"max":8}],
+            "controlpoint":[{"id":0,"offset":"0 0 0","flags":1}]}"#;
+        let presets = HashMap::from([("root".to_string(), sheeted(trail, 1))]);
+        let table = sprite_table(&presets);
+        let mut cache = SimCache::default();
+        let mut at = |pointer, time| {
+            let place = Placement { pointer, ..test_placement() };
+            let list = build_draw_list(&presets, &table, "root", &place, time, Some(&mut cache)).unwrap();
+            list.items.iter().map(|item| item.shape.center.x.round()).collect::<Vec<_>>()
+        };
+        assert!(at(None, 0.05).is_empty(), "no pointer, no trail");
+        assert_eq!(at(Some(Vec2::new(100.0, 0.0)), 0.15), [100.0]);
+        assert_eq!(at(Some(Vec2::new(300.0, 0.0)), 0.25), [100.0, 300.0]);
     }
 
     /// An object's `rate` plays the whole system faster or slower, and moving it does not make the system jump.

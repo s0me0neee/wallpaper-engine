@@ -2827,6 +2827,20 @@ no slant.
 
 A wallpaper that fades in from black (3047405322) starts our comparison late: compare it after the fade.
 
+### 4.47 The pointer (2026-12-29)
+
+`simulate` now follows the pointer over its window with all that WE does, not its scripts alone (`simulate::Pointer`):
+
+- **Particles.** A control point with `flags` bit 0 is the pointer (`Placement::pointer`): 38 of 124 scenes have one. An emitter that stands on it is a
+  mouse trail, whose particles stay where they were born; `controlpointattract` with a negative `scale` keeps motes and fireflies away
+  from it. Before the pointer has come to the window there is none, and a trail emits nothing. 3219908811's and 3233141951's petals lie
+  where WE's do in recordings that say where the pointer rested (31.0 → 31.5 dB, 31.8 → 32.1).
+- **Shaders**: `g_PointerPosition`, `g_PointerPositionLast` and `g_ParallaxPosition`; a chain that reads one is drawn again when it changes.
+- **Camera parallax** (§4.33), re-resolved each frame. A layer moved there live scores as one prepared there.
+
+Not measured: how the parallax eases after the pointer. `Cursor::follow` closes a like share of the way in each `cameraparallaxdelay`
+seconds, which is a guess; it wants a recording with the pointer moving and logged. Where the pointer is under a `zoom` other than 1 is reasoned, not seen.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
