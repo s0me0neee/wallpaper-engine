@@ -642,6 +642,8 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
 
     let package = project::require_package(&project)?;
     let mut archive = pkg::Archive::open(package)?;
+    let assets = we_assets(args.we_assets.as_ref());
+    archive.set_fallback(assets.clone());
     let mut scene = scene::load(&mut archive, &project.properties)?;
 
     // `SIMULATE_CLOCK` (Unix seconds) pins the scripts' wall clock, to match a capture taken then.
@@ -655,8 +657,6 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
         scene::scripting::unbake_scripted_alpha(&mut scene);
     }
 
-    let assets = we_assets(args.we_assets.as_ref());
-    archive.set_fallback(assets.clone());
     let title = project::display_name(&project);
     println!("{title}");
     if let Some(root) = &assets {
