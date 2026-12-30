@@ -310,9 +310,11 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     // WE draws the glyphs at the layer's own size, runs its effects over that and shrinks the result: 3450697231's
     // lettering, drawn at 0.2 of it, came out of its warp a blur.
     let mut effect = frame.texel_scale.map(|own| {
-        let (size, scale) = super::compose::effect_size((width, height), own).unwrap_or(((width, height), own));
         #[expect(clippy::cast_precision_loss, reason = "layer sides of at most a few thousand px")]
-        let grown = (size.0 as f32 / width as f32, size.1 as f32 / height as f32);
+        let across = |size: (u32, u32)| (size.0 as f32, size.1 as f32);
+        let shown = across((width, height));
+        let (size, scale) = super::compose::effect_size(shown, own).unwrap_or(((width, height), own));
+        let grown = (across(size).0 / shown.0, across(size).1 / shown.1);
         (paint(&glyphs, style, &sheet(grown, size)), scale)
     });
 

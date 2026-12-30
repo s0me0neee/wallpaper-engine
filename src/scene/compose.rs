@@ -198,7 +198,8 @@ pub struct StaticImage<'a> {
 const WIDEST_EFFECT: f32 = 8192.0;
 
 /// The size WE runs a layer's effects at, one texel for each the author drew it with, and the texel scale left at that
-/// size, when it is well away from the layer's `pixels` on screen. A 4K scene on a 1080p display runs them at twice the
+/// size, when it is well away from the layer's `pixels` on screen, parts of them included: rounded, 3494616159's 8192 texels
+/// came to one more than fit. A 4K scene on a 1080p display runs them at twice the
 /// pixels a side: shrunk first, 3307673833 and 3492627662 kept 0.4 to 0.7 of the fine detail WE shows.
 #[expect(
     clippy::cast_possible_truncation,
@@ -206,19 +207,18 @@ const WIDEST_EFFECT: f32 = 8192.0;
     clippy::cast_precision_loss,
     reason = "layer sides of at most a few thousand px, scaled and rounded"
 )]
-pub(super) fn effect_size(pixels: (u32, u32), texel_scale: (f32, f32)) -> Option<((u32, u32), (f32, f32))> {
-    let axis = |side: u32, scale: f32| -> (u32, f32) {
-        let authored = side as f32 * scale;
+pub(super) fn effect_size(pixels: (f32, f32), texel_scale: (f32, f32)) -> Option<((u32, u32), (f32, f32))> {
+    let axis = |side: f32, scale: f32| -> (u32, f32) {
+        let authored = (side * scale).round().max(1.0);
         if authored > WIDEST_EFFECT {
-            return (side, scale);
+            return (side.round().max(1.0) as u32, scale);
         }
-        let authored = (authored.round() as u32).max(1);
-        (authored, side as f32 * scale / authored as f32)
+        (authored as u32, side * scale / authored)
     };
     let ((width, scale_x), (height, scale_y)) = (axis(pixels.0, texel_scale.0), axis(pixels.1, texel_scale.1));
     // A second image is only worth keeping when it changes the chain's pixels by a quarter or more.
-    let (chain, shown) = (u64::from(width) * u64::from(height), u64::from(pixels.0) * u64::from(pixels.1));
-    (chain * 4 <= shown * 3 || chain * 4 >= shown * 5).then_some(((width, height), (scale_x, scale_y)))
+    let (chain, shown) = (width as f32 * height as f32, pixels.0 * pixels.1);
+    (chain <= shown * 0.75 || chain >= shown * 1.25).then_some(((width, height), (scale_x, scale_y)))
 }
 
 /// A puppet-warp layer: the parsed mesh and everything `warp_frame` needs to
@@ -304,12 +304,14 @@ fn canvas_for(ortho: Orthographic, resolution: Option<Resolution>, framing: Fram
 
     let (scale, offset) = match framing {
         // Uniform scale from the width; a request with a different aspect
-        // ratio letterboxes rather than stretching the art.
-        Framing::Whole => (by_width, (0.0, 0.0)),
+        // ratio letterboxes rather than stretching the art. One of the canvas's
+        // own, but for the rounding to whole pixels, is covered instead, as WE
+        // does: 3494616159's 8192x4606 is 1079.5 rows at 1920 across.
+        Framing::Whole if (canvas_h * by_width - target_h).abs() >= 1.0 => (by_width, (0.0, 0.0)),
         // The looser of the two ratios is the one that leaves no edge short.
         // Whatever the scaled canvas then has beyond the target is off-screen,
         // split evenly between the two opposite edges.
-        Framing::Cover => {
+        Framing::Whole | Framing::Cover => {
             let scale = by_width.max(by_height);
             (scale, ((canvas_w * scale - target_w) / 2.0, (canvas_h * scale - target_h) / 2.0))
         }
@@ -858,10 +860,17 @@ fn static_composition<'a>(
     // painted on and showed it as a dark box, which WE's never do. Only the part over the canvas has a
     // frame under it; the rest reads the clamped edge, and draws off-screen.
     let budget = 4 * u64::from(canvas.width) * u64::from(canvas.height);
+    // One the size of the canvas takes the frame pixel for pixel, though the canvas be a fraction of one larger.
+    let snapped = |from: f32, across: u32, target: u32| {
+        let from = round_to_i64(from);
+        let over = from + i64::from(across) - i64::from(target);
+        if from.abs() <= 1 && over.abs() <= 1 { (0, target) } else { (from, across) }
+    };
+    let ((left, width), (top, height)) = (snapped(rect_left, width, canvas.width), snapped(rect_top, height, canvas.height));
     let (left, top, width, height) = if u64::from(width) * u64::from(height) <= budget && width.max(height) <= 16384 {
-        (round_to_i64(rect_left), round_to_i64(rect_top), width, height)
+        (left, top, width, height)
     } else {
-        clip_to_canvas(round_to_i64(rect_left), round_to_i64(rect_top), width, height, canvas.width, canvas.height)
+        clip_to_canvas(left, top, width, height, canvas.width, canvas.height)
     };
 
     Some(StaticImage {
@@ -972,7 +981,7 @@ fn static_solid<'a>(
     let scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
     let effect = model::visible_effects(object)
         .next()
-        .and_then(|_| effect_size((width, height), scale))
+        .and_then(|_| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale))
         .map(|((effect_width, effect_height), effect_scale)| (solid(effect_width, effect_height), effect_scale));
 
     Some(StaticImage {
@@ -1256,7 +1265,7 @@ fn static_image_or_puppet<'a>(
 
     let (pixel_width, pixel_height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
     let scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
-    let effect = model::visible_effects(object).next().and_then(|_| effect_size((pixel_width, pixel_height), scale)).map(
+    let effect = model::visible_effects(object).next().and_then(|_| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale)).map(
         |((width, height), effect_scale)| {
             (scaled_tinted(object, texture.clone(), width, height), effect_scale)
         },
@@ -1449,7 +1458,7 @@ pub fn warp_frame(item: &StaticPuppet, time: f32) -> (RgbaImage, i64, i64) {
 pub fn chain_base(item: &StaticPuppet) -> Option<(RgbaImage, (f32, f32))> {
     model::visible_effects(item.object).next()?;
     let shown = to_pixel_size(item.rect_px.0, item.rect_px.1);
-    let ((width, height), scale) = effect_size(shown, item.texel_scale).unwrap_or((shown, item.texel_scale));
+    let ((width, height), scale) = effect_size(item.rect_px, item.texel_scale).unwrap_or((shown, item.texel_scale));
     Some((scaled_tinted(item.object, item.texture.clone(), width, height), scale))
 }
 
@@ -2415,13 +2424,24 @@ mod tests {
         assert_eq!(layer.get_pixel(0, 0).0, [100, 50, 25, 100]);
     }
 
+    /// Recorded: 3494616159's picture at every place but this one scores 2.5 dB worse or more.
+    #[test]
+    fn a_canvas_not_quite_the_screens_shape_covers_it() {
+        let odd = canvas(8192, 4606, Some(Resolution { width: 1920, height: 1080 }));
+        let (left, top) = to_pixels(&odd, 0.0, 4606.0);
+        assert!((left + 0.417).abs() < 1e-2 && top.abs() < 1e-2, "{left} {top}");
+        assert_eq!(super::effect_size((8192.0 * odd.scale, 4606.0 * odd.scale), (1.0 / odd.scale, 1.0 / odd.scale)).unwrap().0, (8192, 4606));
+        let other = canvas(1920, 1080, Some(Resolution { width: 960, height: 960 }));
+        assert!((other.scale - 0.5).abs() < 1e-6, "another shape is not cropped");
+    }
+
     /// Effects run on the pixels the author drew, whichever way the screen scales them.
     #[test]
     fn effects_run_at_the_authored_size() {
-        assert_eq!(super::effect_size((960, 540), (2.0, 2.0)), Some(((1920, 1080), (1.0, 1.0))));
-        assert_eq!(super::effect_size((3000, 3000), (0.5, 0.5)), Some(((1500, 1500), (1.0, 1.0))));
-        assert_eq!(super::effect_size((1000, 1000), (1.05, 1.05)), None);
-        assert_eq!(super::effect_size((1920, 1080), (5.0, 1.0)), None, "past what every GPU can hold");
+        assert_eq!(super::effect_size((960.0, 540.0), (2.0, 2.0)), Some(((1920, 1080), (1.0, 1.0))));
+        assert_eq!(super::effect_size((3000.0, 3000.0), (0.5, 0.5)), Some(((1500, 1500), (1.0, 1.0))));
+        assert_eq!(super::effect_size((1000.0, 1000.0), (1.05, 1.05)), None);
+        assert_eq!(super::effect_size((1920.0, 1080.0), (5.0, 1.0)), None, "past what every GPU can hold");
     }
 
     #[test]
