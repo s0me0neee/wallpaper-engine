@@ -645,8 +645,10 @@ const REGION_FRAGMENT: &str = "#version 330 core\n\
     out vec4 o_Color;\n\
     uniform sampler2D u_Texture;\n\
     uniform int u_Straighten;\n\
+    uniform float u_Alpha;\n\
     void main() {\n\
         o_Color = texture(u_Texture, v_TexCoord);\n\
+        o_Color.a *= u_Alpha;\n\
         if (u_Straighten != 0) { o_Color.rgb /= max(o_Color.a, 1.0 / 255.0); }\n\
     }\n";
 
@@ -669,9 +671,37 @@ pub fn copy_region(
     region: &Target,
     source: glow::Texture,
     source_size: (u32, u32),
+    rect: (i32, i32, i32, i32),
+    roll: f32,
+    straighten: bool,
+) {
+    unsafe { gl.disable(glow::BLEND) };
+    draw_region(gl, copier, region, source, source_size, rect, roll, straighten, 1.0);
+}
+
+/// Blend a text's `glyphs` over the whole of `region`, `alpha` as opaque as they are, and leave its alpha theirs squared,
+/// wherever it was: WE draws them there with one blend for colour and alpha alike (recorded, plan.md §4.44).
+pub fn ink_region(gl: &glow::Context, copier: &RegionCopy, region: &Target, glyphs: glow::Texture, alpha: f32) {
+    unsafe {
+        gl.enable(glow::BLEND);
+        gl.blend_equation(glow::FUNC_ADD);
+        gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::SRC_ALPHA, glow::ZERO);
+    }
+    draw_region(gl, copier, region, glyphs, (1, 1), (0, 0, 1, 1), 0.0, false, alpha);
+    unsafe { gl.disable(glow::BLEND) };
+}
+
+#[expect(clippy::too_many_arguments, reason = "a rectangle out of one texture into another")]
+fn draw_region(
+    gl: &glow::Context,
+    copier: &RegionCopy,
+    region: &Target,
+    source: glow::Texture,
+    source_size: (u32, u32),
     (left, top, width, height): (i32, i32, i32, i32),
     roll: f32,
     straighten: bool,
+    alpha: f32,
 ) {
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near f32's 2^24 exact range")]
     let (rect, source_size) = ([left as f32, top as f32, width as f32, height as f32], [source_size.0 as f32, source_size.1 as f32]);
@@ -681,7 +711,6 @@ pub fn copy_region(
     unsafe {
         gl.bind_framebuffer(glow::FRAMEBUFFER, Some(region.framebuffer));
         gl.viewport(0, 0, target_w, target_h);
-        gl.disable(glow::BLEND);
         gl.use_program(Some(copier.program.handle));
         gl.bind_vertex_array(Some(copier.quad.vertex_array));
         gl.active_texture(glow::TEXTURE0);
@@ -690,6 +719,9 @@ pub fn copy_region(
         gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_T, gl_enum(glow::CLAMP_TO_EDGE));
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Texture") {
             gl.uniform_1_i32(Some(&location), 0);
+        }
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Alpha") {
+            gl.uniform_1_f32(Some(&location), alpha);
         }
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Straighten") {
             gl.uniform_1_i32(Some(&location), i32::from(straighten));

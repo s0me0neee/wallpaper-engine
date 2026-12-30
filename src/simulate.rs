@@ -546,6 +546,9 @@ struct LiveLayer {
     additive: bool,
     /// The layer's own effect chain, compiled once. `None` if it has no effects.
     chain: Option<EffectChain>,
+    /// What the effects of a text start from: the frame beneath it with the glyphs on it, and none of the frame in its alpha.
+    /// An effect that adds to a colour or parts its channels shows it (3354366708's date, 2582765611's clock).
+    ink: Option<pass::Target>,
     /// `chain`'s output has been drawn, and so stays as it is when `still_chain`.
     drawn: Cell<bool>,
     /// The current image: a single texture for `Image`, a re-uploaded ring for
@@ -1363,7 +1366,6 @@ impl App<'_> {
             let (rect, size) = spread_rect(rect, size, chain.as_ref().map_or(1.0, |chain| chain.spread));
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &mut kind)?;
-            let backdrop = blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?;
             let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index));
             layers.push(LiveLayer {
                 emitter: kind.emitter(),
@@ -1379,12 +1381,13 @@ impl App<'_> {
                 references: compose::layer_references(object).collect(),
                 source: static_scene.sources.contains(&object.id),
                 additive: blend == Blend::Add,
+                ink: ink_region(gl, item, chain.as_ref(), static_scene.hdr)?,
                 chain,
                 drawn: Cell::new(false),
                 textures,
                 rect,
                 blend_mode: object.color_blend_mode,
-                backdrop,
+                backdrop: blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?,
                 roll: item_roll(item),
                 flip: if let StaticItem::Image(layer) = item { layer.flip } else { (false, false) },
                 alpha_track: alpha_track(object),
@@ -1428,7 +1431,7 @@ fn note_warp_error(omissions: &mut [String], layer: &compose::StaticImage) {
     reason = "layer rects are a few thousand pixels"
 )]
 fn spread_rect(rect: (i32, i32, i32, i32), size: (u32, u32), spread: f32) -> ((i32, i32, i32, i32), (u32, u32)) {
-    if spread <= 1.0 {
+    if (spread - 1.0).abs() < 1e-6 {
         return (rect, size);
     }
     let (left, top, width, height) = rect;
@@ -1452,6 +1455,13 @@ fn chain_image<'i>(layer: &'i compose::StaticImage, kind: &LiveKind) -> (&'i Rgb
         Some((image, scale)) if matches!(kind, LiveKind::Image | LiveKind::Sheet { .. } | LiveKind::Text { .. }) => (image, *scale),
         _ => (&layer.image, layer.texel_scale),
     }
+}
+
+/// What a text's effects start from (`LiveLayer::ink`), if it has a chain of them.
+fn ink_region(gl: &glow::Context, item: &StaticItem, chain: Option<&EffectChain>, hdr: bool) -> Result<Option<pass::Target>> {
+    let StaticItem::Image(compose::StaticImage { text: Some(_), effect: Some((image, _)), .. }) = item else { return Ok(None) };
+    let region = || pass::Target::with_format(gl, image.width(), image.height(), target_format(hdr));
+    chain.map(|_| region()).transpose()
 }
 
 /// What a layer without a chain draws: its full-size pixels, not the ones a chain would have run on.
@@ -1904,6 +1914,7 @@ fn layer_output(
     // A static image's chain keeps its baked-in base, and a puppet's the flat texture its mesh draws after;
     // a text or particle layer's image changed this frame, so re-feed it.
     let base = match &layer.kind {
+        _ if layer.ink.is_some() => layer.ink.as_ref().map(|ink| ink.texture),
         LiveKind::Image | LiveKind::Puppet { .. } => None,
         LiveKind::Composition { region, .. } => Some(region.texture),
         LiveKind::Text { .. } | LiveKind::Sheet { .. } => Some(textures.current()),
@@ -1949,6 +1960,7 @@ fn skinned(state: &State, layer: &LiveLayer, processed: glow::Texture) -> glow::
 /// no other layer sampled. Such a chain is drawn once.
 fn still_chain(layer: &LiveLayer, chain: &EffectChain) -> bool {
     matches!(layer.kind, LiveKind::Image | LiveKind::Puppet { .. })
+        && layer.ink.is_none()
         && !chain.animated()
         && layer.uniform_scripts.is_empty()
         && layer.uniform_tracks.is_empty()
@@ -2110,6 +2122,8 @@ impl Stack<'_> {
             }
             mark(state, || format!("{} composite", layer.name));
             let premultiplied = matches!(layer.kind, LiveKind::Puppet { .. });
+            // A text's own alpha is in what its chain made of it.
+            let place = if layer.ink.is_some() { Placement { alpha: 1.0, ..place } } else { place };
             if !self.rectangle(layer, target, source, place.alpha, premultiplied) {
                 composite_one(state, target, layer, source, place, premultiplied);
             }
@@ -2183,8 +2197,12 @@ impl Stack<'_> {
         depth: usize,
         finished: &mut HashMap<i64, glow::Texture>,
     ) -> Result<()> {
-        let LiveKind::Composition { region, isolated, members } = &layer.kind else { return Ok(()) };
         let state = self.state;
+        if layer.ink.is_some() {
+            let flat = self.depth.as_ref().is_none_or(|depth| !depth.spatial);
+            ink(state, layer, place, flat.then_some(beneath));
+        }
+        let LiveKind::Composition { region, isolated, members } = &layer.kind else { return Ok(()) };
         let gl = &state.gl;
         let mut content = beneath;
         if let Some(group) = state.groups.get(depth).filter(|_| *isolated || !members.is_empty()) {
@@ -2204,6 +2222,21 @@ impl Stack<'_> {
         pass::copy_region(gl, &state.region_copy, region, content.texture, state.content_size, rect, place.roll, *isolated);
         Ok(())
     }
+}
+
+/// Fill what a text's effects start from (`LiveLayer::ink`), over nothing when it is finished before the frame `beneath` it.
+fn ink(state: &State, layer: &LiveLayer, place: Placement, beneath: Option<&pass::Target>) {
+    let (Some(region), Some(textures)) = (&layer.ink, &layer.textures) else { return };
+    let gl = &state.gl;
+    match beneath {
+        Some(beneath) => {
+            let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
+            let rect = mirrored(spread_rect(place.rect, (0, 0), 1.0 / spread).0, layer.flip);
+            pass::copy_region(gl, &state.region_copy, region, beneath.texture, state.content_size, rect, place.roll, false);
+        }
+        None => pass::clear_target(gl, region, [0.0; 4]),
+    }
+    pass::ink_region(gl, &state.region_copy, region, textures.current(), place.alpha);
 }
 
 /// Hand every layer to the composition that holds it (`LiveKind::Composition::members`); returns the layers no
@@ -2283,7 +2316,9 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
     for &index in &state.sampled_order {
         let layer = &state.layers[index];
         mark(state, || format!("{} chain", layer.name));
-        let place = (!static_scene.spatial).then(|| placement(layer, time, scripted.as_ref(), static_scene.view));
+        let place = placement(layer, time, scripted.as_ref(), static_scene.view);
+        ink(state, layer, place, None);
+        let place = (!static_scene.spatial).then_some(place);
         if let Some(texture) = layer_output(state, layer, place, &finished, scripted.as_ref(), time)? {
             finished.insert(layer.id, texture);
         }

@@ -70,7 +70,7 @@ pub struct Drawn {
     pub image: RgbaImage,
     pub left: i64,
     pub top: i64,
-    /// The same at WE's effect resolution, for a layer with effects (`StaticImage::effect`).
+    /// The same at WE's effect resolution, for any layer with effects (`StaticImage::effect`).
     pub effect: Option<(RgbaImage, (f32, f32))>,
 }
 
@@ -294,7 +294,8 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     let mut image = paint(&glyphs, style.color, corner, (1.0, 1.0), (width, height));
     // WE draws the glyphs at the layer's own size, runs its effects over that and shrinks the result: 3450697231's
     // lettering, drawn at 0.2 of it, came out of its warp a blur.
-    let mut effect = frame.texel_scale.and_then(|scale| super::compose::effect_size((width, height), scale)).map(|(size, scale)| {
+    let mut effect = frame.texel_scale.map(|own| {
+        let (size, scale) = super::compose::effect_size((width, height), own).unwrap_or(((width, height), own));
         #[expect(clippy::cast_precision_loss, reason = "layer sides of at most a few thousand px")]
         let grown = (size.0 as f32 / width as f32, size.1 as f32 / height as f32);
         (paint(&glyphs, style.color, corner, grown, size), scale)
@@ -324,7 +325,9 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
 
 /// The glyphs on a raster of `size` whose top-left is at `corner`, drawn `grown` times as large as they were placed.
 fn paint(glyphs: &[(&FontVec, Glyph)], color: Rgba<u8>, corner: (f32, f32), grown: (f32, f32), size: (u32, u32)) -> RgbaImage {
-    let mut image = RgbaImage::new(size.0, size.1);
+    // Clear, but of the text's colour, so that sampling between a glyph and nothing darkens no edge.
+    let Rgba([red, green, blue, _]) = color;
+    let mut image = RgbaImage::from_pixel(size.0, size.1, Rgba([red, green, blue, 0]));
     for (font, glyph) in glyphs {
         let scale = PxScale { x: glyph.scale.x * grown.0, y: glyph.scale.y * grown.1 };
         let at = ab_glyph::point((glyph.position.x - corner.0) * grown.0, (glyph.position.y - corner.1) * grown.1);
@@ -705,6 +708,8 @@ mod tests {
         // The same picture, four pixels to one.
         let light = |image: &RgbaImage| image.pixels().map(|pixel| f64::from(pixel.0[3])).sum::<f64>();
         assert!((light(&large) / light(&drawn.image) / 4.0 - 1.0).abs() < 0.03);
+        let same = Frame { texel_scale: Some((1.0, 1.0)), ..frame((false, false)) };
+        assert!(draw(&test_style(Align::Left), "close", &same).effect.is_some(), "whatever its size");
     }
 
     #[test]
