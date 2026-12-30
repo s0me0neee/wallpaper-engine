@@ -2090,6 +2090,8 @@ enum Refreshed {
     /// Fresh pixels and where they sit: a redrawn text or video frame, or a particle system that still
     /// rasterizes on the CPU.
     Image(RgbaImage, pass::Area),
+    /// A text's new words, where they sit, and with a chain how large a pixel of them is in WE.
+    Text(RgbaImage, pass::Area, Option<(f32, f32)>),
     /// A puppet's deformed mesh, for its skin to draw.
     Mesh(compose::WarpMesh),
     /// A video's next decoded frame, for its `yuv` converter to draw.
@@ -2738,6 +2740,19 @@ fn refresh_layers(
                 }
                 shapes.push(None);
             }
+            Some(Refreshed::Text(image, rect, scale)) => {
+                layer.rect = rect;
+                if let Some(textures) = &mut layer.textures {
+                    textures.refresh(&state.gl, &image)?;
+                }
+                if let Some(ink) = &mut layer.ink {
+                    ink.resize(&state.gl, image.dimensions());
+                }
+                if let Some((chain, scale)) = layer.chain.as_mut().zip(scale) {
+                    chain.resize(&state.gl, image.dimensions(), scale);
+                }
+                shapes.push(None);
+            }
             Some(Refreshed::Mesh(mesh)) => {
                 if let LiveKind::Puppet { skin, .. } = &layer.kind {
                     skin::pose(&state.gl, skin, &mesh.positions, mesh.alphas.as_deref());
@@ -2862,9 +2877,8 @@ fn refresh_one(
             let drawn = text::draw(style, wanted, frame);
             shown.clone_from(wanted);
             let rect = compose::whole_place((drawn.left, drawn.top), drawn.image.dimensions());
-            let image = drawn.effect.map_or(drawn.image, |(image, _)| image);
-            let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
-            Ok(Some(Refreshed::Image(image, spread_rect(rect, spread))))
+            let (image, scale) = drawn.effect.map_or((drawn.image, None), |(image, scale)| (image, Some(scale)));
+            Ok(Some(Refreshed::Text(image, rect, scale)))
         }
         LiveKind::Video { video, gpu: Some(_), .. } => {
             let frame = video::next_frame(video, played).with_context(|| format!("playing {}'s video", layer.name))?;

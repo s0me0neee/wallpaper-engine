@@ -231,6 +231,8 @@ fn run_layer_chain(
 struct CompiledPass {
     program: pass::Program,
     target: pass::Target,
+    /// How large that is beside the layer.
+    shrink: Shrink,
     textures: Vec<(String, PassTexture)>,
     /// Every non-sampler uniform except `g_Time`, resolved once.
     floats: Vec<(String, Vec<f32>)>,
@@ -527,6 +529,42 @@ impl EffectChain {
         pass.textures.iter().filter_map(size).collect()
     }
 
+    /// Run from now on over a picture `shown` pixels large, `authored` in WE: a script gave a text other words. 2932157836's
+    /// clock says nothing for its first second, and its glow stayed as coarse as that.
+    pub fn resize(&mut self, gl: &glow::Context, shown: (u32, u32), texel_scale: (f32, f32)) {
+        #[expect(clippy::cast_precision_loss, reason = "layer dimensions, nowhere near f32's 2^24 exact range")]
+        let units = (shown.0 as f32 * texel_scale.0, shown.1 as f32 * texel_scale.1);
+        let authored = whole_size(units);
+        let mut sizes = HashMap::from([(self.base, authored)]);
+        for pass in &mut self.passes {
+            let reported = pass.shrink.applied(Sizes { shown: authored, authored });
+            for target in std::iter::once(&mut pass.target).chain(&mut pass.keep) {
+                target.resize(gl, pass.shrink.applied(Sizes { shown, authored }));
+                sizes.insert(target.texture, reported);
+            }
+            pass.region = None;
+        }
+        for pass in &mut self.passes {
+            for (name, texture) in &pass.textures {
+                let size = match texture {
+                    PassTexture::LayerBase | PassTexture::Layer(_) => Some(&authored),
+                    PassTexture::Fixed(handle) | PassTexture::History(handle) => sizes.get(handle),
+                    PassTexture::Cover(..) => None,
+                };
+                let resolution = pass.floats.iter_mut().rfind(|(uniform, _)| uniform.strip_suffix("Resolution") == Some(name));
+                if let (Some(&(width, height)), Some((_, value))) = (size, resolution) {
+                    #[expect(clippy::cast_precision_loss, reason = "a layer's size in pixels")]
+                    let (width, height) = (width as f32, height as f32);
+                    *value = vec![width, height, width, height];
+                }
+            }
+            if let Some((quad, matrix)) = &mut pass.geometry {
+                *matrix = pass::fit_unit_quad(gl, quad, units, 1.0);
+            }
+        }
+        self.drawn.set(false);
+    }
+
     /// The value compiled pass `pass` sets `uniform` to before any per-frame override.
     pub fn uniform_value(&self, pass: usize, uniform: &str) -> Option<Vec<f32>> {
         self.passes.get(pass)?.floats.iter().find(|(name, _)| name == uniform).map(|(_, value)| value.clone())
@@ -683,11 +721,14 @@ impl ChainBase<'_> {
 
     /// The size of its image in WE.
     fn authored(&self) -> (u32, u32) {
-        let (width, height) = self.units();
-        #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a layer's size in pixels")]
-        let whole = |size: f32| (size.round() as u32).max(1);
-        (whole(width), whole(height))
+        whole_size(self.units())
     }
+}
+
+fn whole_size((width, height): (f32, f32)) -> (u32, u32) {
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "a layer's size in pixels")]
+    let whole = |size: f32| (size.round() as u32).max(1);
+    (whole(width), whole(height))
 }
 
 /// What WE sets for every pass and no material names. First in a pass's list, so a shader that does annotate one
@@ -774,7 +815,8 @@ pub fn prepare_effect_chain(
             if !definition_pass.runs(&effect.passes) {
                 continue;
             }
-            let (target_width, target_height) = target_size(definition, definition_pass.target.as_deref(), sizes);
+            let shrink = Shrink::of(definition, definition_pass.target.as_deref());
+            let (target_width, target_height) = shrink.applied(sizes);
             let material = read_material(archive, material_path)?;
 
             for material_pass in &material.passes {
@@ -819,7 +861,7 @@ pub fn prepare_effect_chain(
                 let materials = material_uniforms(&vertex_declarations, &fragment_declarations);
                 let source = (effect_index, pass_index);
                 let geometry = moves_corners(&vertex_glsl).then(|| pass::build_unit_quad(gl, layer_units, 1.0)).transpose()?;
-                passes.push(CompiledPass { program, target, textures, floats, ints, label: stem, source, materials, region, geometry, keep: None });
+                passes.push(CompiledPass { program, target, shrink, textures, floats, ints, label: stem, source, materials, region, geometry, keep: None });
             }
         }
         for (_, from, target) in carried {
@@ -920,31 +962,47 @@ struct Sizes {
     authored: (u32, u32),
 }
 
-/// The pixel size a pass renders at: its `fbos` entry's scale divides the
-/// layer, and a pass with no named target draws at full size.
+/// How a pass's target is sized from the layer: its `fbos` entry's scale divides it, and a pass with no named target
+/// draws at full size.
 ///
 /// `fit` shrinks the layer until its longer side is no more than that, and rounds down: nine layers recorded in WE gave
 /// 256x85 for 600x200 and 225x256 for 300x340, and one of 200x100 kept its size.
+#[derive(Clone, Copy)]
+struct Shrink {
+    scale: f32,
+    fit: Option<u32>,
+}
+
+impl Shrink {
+    fn of(definition: &EffectDefinition, target: Option<&str>) -> Self {
+        let fbo = target.and_then(|name| definition.fbos.iter().find(|fbo| fbo.name == name));
+        Shrink { scale: fbo.map_or(1.0, |fbo| fbo.scale), fit: fbo.and_then(|fbo| fbo.fit).filter(|&fit| fit > 0) }
+    }
+
+    fn applied(self, sizes: Sizes) -> (u32, u32) {
+        let (width, height) = sizes.shown;
+        if let Some(fit) = self.fit {
+            let (width, height) = sizes.authored;
+            let longer = width.max(height).max(fit);
+            return ((width * fit / longer).max(1), (height * fit / longer).max(1));
+        }
+        if !self.scale.is_finite() || self.scale <= 1.0 {
+            return (width, height);
+        }
+        #[expect(
+            clippy::cast_possible_truncation,
+            clippy::cast_sign_loss,
+            clippy::cast_precision_loss,
+            reason = "canvas dimensions divided by a scale of 2 or 4, floored at 1"
+        )]
+        let divide = |size: u32| ((size as f32 / self.scale).round() as u32).max(1);
+        (divide(width), divide(height))
+    }
+}
+
+/// The pixel size a pass renders at.
 fn target_size(definition: &EffectDefinition, target: Option<&str>, sizes: Sizes) -> (u32, u32) {
-    let (width, height) = sizes.shown;
-    let fbo = target.and_then(|name| definition.fbos.iter().find(|fbo| fbo.name == name));
-    if let Some(fit) = fbo.and_then(|fbo| fbo.fit).filter(|&fit| fit > 0) {
-        let (width, height) = sizes.authored;
-        let longer = width.max(height).max(fit);
-        return ((width * fit / longer).max(1), (height * fit / longer).max(1));
-    }
-    let scale = fbo.map_or(1.0, |fbo| fbo.scale);
-    if !scale.is_finite() || scale <= 1.0 {
-        return (width, height);
-    }
-    #[expect(
-        clippy::cast_possible_truncation,
-        clippy::cast_sign_loss,
-        clippy::cast_precision_loss,
-        reason = "canvas dimensions divided by a scale of 2 or 4, floored at 1"
-    )]
-    let divide = |size: u32| ((size as f32 / scale).round() as u32).max(1);
-    (divide(width), divide(height))
+    Shrink::of(definition, target).applied(sizes)
 }
 
 /// What a pass's target holds. `cursorripple` counts on 8 bits: they stop its waves at 0. A fluid's speeds are signed, and

@@ -2909,6 +2909,10 @@ No scene here has a spot lamp's haze, and it is not drawn. Neither is a shadow i
 **`emitParticles(n)`** (3497488774's petals at a click) has every emitter of the system bring out `n` more at once, or one for anything but a whole number,
 as far as `maxcount` has room. The object's `count` and `rate` do not matter. Twelve cases recorded, and all twelve counts are WE's.
 
+**A text's effect buffers follow its words** (`EffectChain::resize`). They were as large as what the script said first, and 2932157836's clock says
+nothing for a second: its glow stayed a few pixels wide. The same scene's `instance.textures` is the picture a solid layer shows until there is a
+cover, a music note, where ours was white. With both, 29.9 to 44.2 dB.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing

@@ -133,6 +133,7 @@ pub struct Target {
     pub framebuffer: glow::Framebuffer,
     pub width: u32,
     pub height: u32,
+    format: Format,
 }
 
 /// Colour format for a render target.
@@ -171,26 +172,10 @@ impl Target {
     }
 
     pub fn with_format(gl: &glow::Context, width: u32, height: u32, format: Format) -> Result<Target> {
-        // Wallpaper-sized canvases stay far under i32::MAX; the driver takes
-        // signed dimensions because it also accepts negative border sizes we
-        // never use.
-        #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
-        let (signed_width, signed_height) = (width as i32, height as i32);
-
         let texture = unsafe { gl.create_texture() }.map_err(|error| anyhow::anyhow!(error))?;
         unsafe {
             gl.bind_texture(glow::TEXTURE_2D, Some(texture));
-            gl.tex_image_2d(
-                glow::TEXTURE_2D,
-                0,
-                gl_enum(format.internal()),
-                signed_width,
-                signed_height,
-                0,
-                glow::RGBA,
-                format.component(),
-                glow::PixelUnpackData::Slice(None),
-            );
+            allot(gl, width, height, format);
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MIN_FILTER, gl_enum(glow::LINEAR));
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_MAG_FILTER, gl_enum(glow::LINEAR));
             gl.tex_parameter_i32(glow::TEXTURE_2D, glow::TEXTURE_WRAP_S, gl_enum(glow::CLAMP_TO_EDGE));
@@ -213,8 +198,32 @@ impl Target {
             }
         }
 
-        Ok(Target { texture, framebuffer, width, height })
+        Ok(Target { texture, framebuffer, width, height, format })
     }
+
+    /// Make it another size, and empty: the same texture, so that whoever reads it still does.
+    pub fn resize(&mut self, gl: &glow::Context, (width, height): (u32, u32)) {
+        if (width, height) == (self.width, self.height) {
+            return;
+        }
+        unsafe {
+            gl.bind_texture(glow::TEXTURE_2D, Some(self.texture));
+            allot(gl, width, height, self.format);
+        }
+        (self.width, self.height) = (width, height);
+        clear_target(gl, self, [0.0; 4]);
+    }
+}
+
+/// Room for this many pixels in the texture bound.
+unsafe fn allot(gl: &glow::Context, width: u32, height: u32, format: Format) {
+    // Wallpaper-sized canvases stay far under i32::MAX; the driver takes
+    // signed dimensions because it also accepts negative border sizes we
+    // never use.
+    #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
+    let (width, height) = (width as i32, height as i32);
+    let nothing = glow::PixelUnpackData::Slice(None);
+    unsafe { gl.tex_image_2d(glow::TEXTURE_2D, 0, gl_enum(format.internal()), width, height, 0, glow::RGBA, format.component(), nothing) };
 }
 
 /// Upload an RGBA image as a `CLAMP_TO_EDGE`, linearly filtered texture.
@@ -349,7 +358,7 @@ pub fn solid_texture(gl: &glow::Context, rgba: [u8; 4]) -> Result<glow::Texture>
 /// (clip-space xyz) interleaved with `a_TexCoord` (0..1).
 pub struct Quad {
     pub vertex_array: glow::VertexArray,
-    _buffer: glow::Buffer,
+    buffer: glow::Buffer,
 }
 
 /// The quad every effect pass uses to resample the previous result: V is
@@ -387,7 +396,22 @@ pub fn build_wide_quad(gl: &glow::Context, spread: f32) -> Result<Quad> {
 /// own units about its centre, y up, and such shaders count on it — `transform` adds an offset of 120 units,
 /// `foliagesway` 100 times its strength, `perspective` and `skew` a share of the texture's size. `spread` times as
 /// much of the plane as the layer covers fits in the target.
-pub fn build_unit_quad(gl: &glow::Context, (width, height): (f32, f32), spread: f32) -> Result<(Quad, [f32; 16])> {
+pub fn build_unit_quad(gl: &glow::Context, units: (f32, f32), spread: f32) -> Result<(Quad, [f32; 16])> {
+    let (vertices, matrix) = unit_quad(units, spread);
+    Ok((build_quad_from(gl, &vertices)?, matrix))
+}
+
+/// Have a quad of `build_unit_quad` cover a layer of another size; returns its new matrix.
+pub fn fit_unit_quad(gl: &glow::Context, quad: &Quad, units: (f32, f32), spread: f32) -> [f32; 16] {
+    let (vertices, matrix) = unit_quad(units, spread);
+    unsafe {
+        gl.bind_buffer(glow::ARRAY_BUFFER, Some(quad.buffer));
+        gl.buffer_data_u8_slice(glow::ARRAY_BUFFER, bytes_of(&vertices), glow::STATIC_DRAW);
+    }
+    matrix
+}
+
+fn unit_quad((width, height): (f32, f32), spread: f32) -> ([f32; 20], [f32; 16]) {
     let (x, y) = (width.max(1.0) / 2.0, height.max(1.0) / 2.0);
     #[rustfmt::skip]
     let vertices: [f32; 20] = [
@@ -399,7 +423,7 @@ pub fn build_unit_quad(gl: &glow::Context, (width, height): (f32, f32), spread: 
     let mut matrix = IDENTITY;
     // Texel row 0, the visual top, is the bottom of NDC.
     (matrix[0], matrix[5]) = (1.0 / (x * spread), -1.0 / (y * spread));
-    Ok((build_quad_from(gl, &vertices)?, matrix))
+    (vertices, matrix)
 }
 
 /// The quad `blit_to_screen` uses instead: going from texel-row-0-is-top
@@ -441,7 +465,7 @@ fn build_quad_from(gl: &glow::Context, vertices: &[f32; 20]) -> Result<Quad> {
         gl.bind_vertex_array(None);
     }
 
-    Ok(Quad { vertex_array, _buffer: buffer })
+    Ok(Quad { vertex_array, buffer })
 }
 
 pub fn bytes_of(values: &[f32]) -> &[u8] {
