@@ -1380,7 +1380,9 @@ fn arrange(preset: &Preset, points: &ControlPoints, n: u64, r: &mut Rolled, mut 
                     Limit::Mirror => in_sequence(n, 1.0 / gaps, Limit::Mirror),
                 };
                 let dwindle = |bit: u32| if flags & bit == 0 { 1.0 } else { 4.0 * along * (1.0 - along) };
-                r.start = at(*controlpointstart).lerp(at(*controlpointend), along) + r.start * dwindle(1);
+                let first = at(*controlpointstart);
+                // As far from its place as it was born from the first point, where an emitter stands unless told.
+                r.start = first.lerp(at(*controlpointend), along) + (r.start - first) * dwindle(1);
                 r.velocity *= dwindle(2);
                 r.size *= dwindle(4);
             }
@@ -1957,16 +1959,15 @@ fn emission(preset: &Preset, emitter: &Emitter, over: &InstanceOverride, (began,
         }
         Emitter::Unknown => (0.0, 0.0),
     };
-    let count = over.count.max(0.0);
-    let asked = base_rate * count;
-    let whole = |number: f32| (number * count).round() as u32;
+    // The object's `count` is how often, and says nothing of how many: 3035951916's fireflies stay ten under one of 2.
+    let asked = base_rate * over.count.max(0.0);
     let idle = emitter.is_silent() || (asked <= 0.0 && instantaneous <= 0.0);
-    let maxcount = if idle { 0 } else { whole(preset.maxcount).max(1) };
+    let maxcount = if idle { 0 } else { (preset.maxcount.round() as u32).max(1) };
     Emission {
         // A burst alone never comes again: a rate this low is after the last frame.
         rate: asked.max(1e-9),
         maxcount,
-        burst: if instantaneous > 0.0 { whole(instantaneous).clamp(1, maxcount.max(1)) } else { 0 },
+        burst: if instantaneous > 0.0 { (instantaneous.round() as u32).clamp(1, maxcount.max(1)) } else { 0 },
         began,
         ended,
         full: asked * nominal_lifetime(preset) * over.lifetime.max(0.0) >= maxcount_f32(maxcount),
@@ -2053,14 +2054,15 @@ fn emitted(em: &Emission, time: f32, window: f32, longest: f32, life: impl Fn(u6
         .collect()
 }
 
-/// `emitted` for one slot of a full system, which refills as each occupant dies.
+/// `emitted` for one slot of a full system, which refills an interval after each occupant dies: the emitter starts to count
+/// anew when there is room.
 fn slot_lives(em: &Emission, slot: u32, time: f32, window: f32, life: impl Fn(u64) -> f32) -> Vec<Born> {
     let first = em.began + maxcount_f32((slot + 1).saturating_sub(em.burst)) / em.rate;
     if time.min(em.ended) < first {
         return Vec::new();
     }
     let lives: [f32; LIVES] = std::array::from_fn(|turn| life(u64::from(slot) + turn as u64 * u64::from(em.maxcount)));
-    let round: f32 = lives.iter().sum();
+    let round = lives.iter().sum::<f32>() + LIVES as f32 / em.rate;
     let skipped = ((time - window - first) / round).floor().max(0.0);
     let mut born = Born { n: 0, birth: first + skipped * round, lifetime: 0.0 };
     let mut held = Vec::new();
@@ -2073,7 +2075,7 @@ fn slot_lives(em: &Emission, slot: u32, time: f32, window: f32, life: impl Fn(u6
         if born.death() > time - window {
             held.push(born);
         }
-        born.birth = born.death();
+        born.birth = born.death() + 1.0 / em.rate;
     }
     held
 }
@@ -3634,6 +3636,23 @@ mod tests {
         assert_eq!((seen(5, 0, "eventspawn"), seen(0, 5, "eventspawn")), ((8, 3), (3, 18)));
     }
 
+    /// Counted in recordings: an object's `count` is how often particles come, not how many there may be nor a burst's size.
+    #[test]
+    fn count_is_how_often_and_not_how_many() {
+        let alive = |emitter: &str, maxcount: u32, count: f32, time: f32| {
+            let p = preset(&format!(r#"{{"emitter":[{{"name":"boxrandom",{emitter}}}],"maxcount":{maxcount}}}"#));
+            let over = InstanceOverride { count, ..InstanceOverride::default() };
+            emitted(&emission(&p, &p.emitter[0], &over, (0.0, f32::INFINITY)), time, 0.0, 5.0, |_| 5.0)
+        };
+        let burst = r#""rate":0,"instantaneous":20"#;
+        assert_eq!([0.5, 1.0, 2.0].map(|count| alive(burst, 64, count, 1.0).len()), [20; 3]);
+        assert_eq!([0.5, 1.0, 2.0].map(|count| alive(r#""rate":2"#, 64, count, 4.1).len()), [4, 8, 16]);
+        assert_eq!(alive(r#""rate":4"#, 10, 2.0, 4.9).len(), 10);
+        // Ten that live 5 s, four a second: the first one's place is filled an interval after it is gone, at 5.5 and 10.75.
+        let first = |time: f32| alive(r#""rate":4"#, 10, 1.0, time).iter().map(|born| born.birth).fold(f32::INFINITY, f32::min);
+        assert_eq!((first(4.0), first(10.4), first(15.7)), (0.25, 5.5, 10.75));
+    }
+
     /// The places of recorded squares, five of eight round a point and eight of five along a line (plan.md §4.43).
     #[test]
     fn a_sequence_sets_particles_round_a_point_or_along_a_line() {
@@ -3668,6 +3687,9 @@ mod tests {
         assert_eq!(along(r#","count":5,"limitbehavior":"mirror""#), [0.0, 50.0, 100.0, 150.0, 200.0, 150.0, 100.0, 50.0]);
         let (at, _, size) = place(&line(r#","count":10,"flags":5"#), 1);
         assert!((at.y - 20.0).abs() < 0.1 && (size - 16.0 * 0.395).abs() < 0.01, "{at} {size}");
+        let moved = r#"{"controlpoint":[{"id":0,"offset":"-220 0 0"},{"id":1,"offset":"220 0 0"}],"emitter":[{"name":"boxrandom","distancemax":"0 0 0"}],
+            "initializer":[{"name":"mapsequencebetweencontrolpoints","count":60}]}"#;
+        assert_eq!((place(moved, 0).0.x, place(moved, 19).0.x), (-220.0, -78.0), "from the first point, wherever that is");
     }
 
     /// A splash lands where its drop did, and a firework bursts where its rocket died.
