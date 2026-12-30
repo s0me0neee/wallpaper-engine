@@ -519,11 +519,10 @@ fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage:
 
 fn load_font(archive: &mut Archive, assets: Option<&Path>, name: &str) -> Option<(FontVec, u32)> {
     if name.is_empty() {
-        return system_font(None);
+        return system_font(&[]);
     }
-    // `systemfont_arial` names a family, not a file.
-    if let Some(family) = name.strip_prefix("systemfont_") {
-        return system_font(Some(family));
+    if let Some(short) = name.strip_prefix("systemfont_") {
+        return system_font(windows_families(short));
     }
     if let Ok(bytes) = archive.read(name)
         && let Ok(font) = FontVec::try_from_vec(bytes)
@@ -538,7 +537,23 @@ fn load_font(archive: &mut Archive, assets: Option<&Path>, name: &str) -> Option
     }
     // A Wallpaper Engine font we do not have: fall back on a system face of a
     // similar shape rather than dropping the layer entirely.
-    system_font(family_hint(name))
+    system_font(family_hint(name).as_slice())
+}
+
+/// The families behind the eight `systemfont_` names, which WE opens by their files' names (`comic.ttf`, `micross.ttf`),
+/// each with a free one of the same widths. By their short names none was found, and 3354366708's Calibri was in Arial.
+fn windows_families(short: &str) -> &'static [&'static str] {
+    match short {
+        "arial" => &["Arial", "Liberation Sans"],
+        "calibri" => &["Calibri", "Carlito"],
+        "cambria" => &["Cambria", "Caladea"],
+        "comicsans" => &["Comic Sans MS", "Comic Neue"],
+        "consolas" => &["Consolas", "Inconsolata"],
+        "sansserif" => &["Microsoft Sans Serif", "Liberation Sans"],
+        "segoe" => &["Segoe UI", "Selawik"],
+        "verdana" => &["Verdana", "DejaVu Sans"],
+        _ => &[],
+    }
 }
 
 /// The family a bundled font's filename suggests, for the system fallback.
@@ -603,14 +618,11 @@ fn fallback_font(character: char) -> Option<&'static Fallback> {
     font
 }
 
-/// The face, and which one of its file it is.
-fn system_font(family: Option<&str>) -> Option<(FontVec, u32)> {
+/// The face, and which one of its file it is: the first of these families there is, or else any.
+fn system_font(names: &[&str]) -> Option<(FontVec, u32)> {
     let db = system_fonts();
 
-    let mut families: Vec<fontdb::Family> = Vec::new();
-    if let Some(name) = family {
-        families.push(fontdb::Family::Name(name));
-    }
+    let mut families: Vec<fontdb::Family> = names.iter().map(|&name| fontdb::Family::Name(name)).collect();
     // Monospaced clocks are the common case; then anything at all.
     families.extend([fontdb::Family::SansSerif, fontdb::Family::Monospace, fontdb::Family::Serif]);
 
@@ -635,6 +647,18 @@ mod tests {
         assert!(!is_placeholder("12:34"));
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn each_system_font_is_its_own() {
+        let widths = |short: &str| {
+            let (font, _) = system_font(windows_families(short)).expect("a system face");
+            "WMil".chars().map(|c| font.h_advance_unscaled(font.glyph_id(c)) / font.height_unscaled()).sum::<f32>()
+        };
+        let mut seen = ["arial", "calibri", "cambria", "comicsans", "consolas", "segoe", "verdana"].map(widths);
+        seen.sort_by(f32::total_cmp);
+        assert!(seen.windows(2).all(|two| two[1] - two[0] > 1e-4), "{seen:?}");
+    }
+
     #[test]
     fn alignment_parses_with_centre_as_the_default() {
         assert_eq!(parse_align("left"), Align::Left);
@@ -650,7 +674,7 @@ mod tests {
     }
 
     fn test_style(align: Align) -> Style {
-        let (font, index) = system_font(None).expect("a system face");
+        let (font, index) = system_font(&[]).expect("a system face");
         Style { font, index, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, max_width: None, max_rows: None, ellipsis: false, padding: (0.0, 0.0) }
     }
 
@@ -726,7 +750,7 @@ mod tests {
 
     #[test]
     fn a_glyph_moves_the_pen_by_whole_units() {
-        let (font, index) = system_font(None).expect("a system face");
+        let (font, index) = system_font(&[]).expect("a system face");
         let glyphs = Faces::new(&font, index, 12.0, (0.5, 0.5)).shape("response");
         assert_eq!(glyphs.len(), 8);
         for pair in glyphs.windows(2) {
@@ -738,7 +762,7 @@ mod tests {
     /// WE's own boxes: "   HH" was as wide as "HH", and "HH   " wider by two spaces and the room the last letter keeps.
     #[test]
     fn a_line_is_measured_from_its_first_ink_to_its_last() {
-        let (font, index) = system_font(None).expect("a system face");
+        let (font, index) = system_font(&[]).expect("a system face");
         let scaled = Faces::new(&font, index, 12.0, (1.0, 1.0));
         assert!((scaled.width("   HH") - scaled.width("HH")).abs() < 1e-3);
         assert!(scaled.width("HH   ") > scaled.width("HH") + 10.0);
@@ -750,7 +774,7 @@ mod tests {
     fn a_limited_width_wraps_and_limited_rows_cut() {
         // 3497488774's notice: an 80-unit-tall box holding what was drawn as one line past the panel's edge.
         let mut style = test_style(Align::Left);
-        let (font, index) = system_font(None).expect("a system face");
+        let (font, index) = system_font(&[]).expect("a system face");
         let scaled = Faces::new(&font, index, 12.0, (1.0, 1.0));
         let limited = |max_width| Style { max_width, ..test_style(Align::Left) };
         let width = scaled.width("one two");
@@ -767,6 +791,6 @@ mod tests {
     #[test]
     fn a_system_face_is_always_available_to_fall_back_on() {
         // Every desktop has *something*; without this the fallback is a cliff.
-        assert!(system_font(None).is_some());
+        assert!(system_font(&[]).is_some());
     }
 }
