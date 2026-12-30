@@ -62,6 +62,8 @@ pub struct LayerState {
     pub color: [f32; 3],
     pub depth: [f32; 2],
     pub text: Option<String>,
+    /// Its `horizontalalign` and `verticalalign`.
+    pub align: Option<(String, String)>,
     /// The puppet clips it plays, bottom first; empty without any, or when the scripts hid them all.
     pub clips: Vec<ClipPose>,
     /// The frame each of the object's `tracks` is on.
@@ -383,6 +385,8 @@ fn layer_config(object: &Object, sampled: &mut Vec<Track>) -> Value {
         "alpha": object.alpha,
         "brightness": object.brightness,
         "text": object.text,
+        "horizontalalign": object.horizontalalign.as_deref().unwrap_or("center"),
+        "verticalalign": object.verticalalign.as_deref().unwrap_or("center"),
         "parallaxDepth": [object.parallax_depth.x, object.parallax_depth.y],
         // Whether `getVideoTexture` answers: only an image layer can hold a video.
         "imageLayer": object.image.is_some(),
@@ -457,6 +461,18 @@ mod tests {
         said(&[0], true, false);
         assert_eq!(said(&[], false, true), "enter down up click down leave up ");
         assert_eq!(said(&[], true, true), "enter down up click down leave up ");
+    }
+
+    /// 3497488774's close button stops being solid with its panel shut.
+    #[test]
+    fn a_layer_that_is_not_solid_lets_a_click_through() {
+        let shy = scene(
+            r#"{"objects":[{"id":1,"text":{"value":"-","script":"let said = ''; export function init() { thisLayer.solid = false; } export function cursorClick() { said = 'clicked'; } export function update() { return said; }"}}]}"#,
+        );
+        let host = start(&shy, &Map::new(), (1920, 1080), None).unwrap_or_default().expect("a script host");
+        step(&host, 0.1, 0.1).expect("a step");
+        host.press(&[0], true, true).expect("the scripts to hear");
+        assert_eq!(step(&host, 0.2, 0.1).expect("a step").layers[0].text.as_deref(), Some(""));
     }
 
     /// 3448877775 plays its curtain at twice its speed, and 3326873240 pauses the videos it hides.
@@ -602,6 +618,21 @@ mod tests {
         );
         assert!(!frame.layers[0].visible, "the timer fired at 0.5 s");
         assert_eq!(frame.layers[1].origin, [50.0, 0.0, 0.0]);
+    }
+
+    #[test]
+    fn a_script_learns_where_its_layer_is_and_aligns_its_text() {
+        // As 3450697231's clock does: the half of the canvas its parent is in decides which edge the text hangs from.
+        let frame = run(
+            r#"{"objects":[
+                {"id":1,"origin":"100 700 0","scale":"2 2 1","angles":"0 0 1.5707963"},
+                {"id":2,"parent":1,"origin":{"script":"export function update(v) { const m = thisLayer.getTransformMatrix().m; thisLayer.horizontalalign = m[12] < 50 ? 'right' : 'left'; return new Vec3(v.x, v.y, Math.round(m[13])); }","value":"30 40 0"},"text":"now","verticalalign":"top"}
+            ]}"#,
+            &[0.1],
+        );
+        // Turned a quarter anticlockwise and doubled, (30, 40) is (-80, 60) from the parent.
+        assert_eq!(frame.layers[1].origin.map(f32::round), [30.0, 40.0, 760.0]);
+        assert_eq!(frame.layers[1].align, Some(("right".to_string(), "top".to_string())));
     }
 
     #[test]

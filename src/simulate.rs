@@ -1757,7 +1757,8 @@ fn image_kind(
     let label = model::label(layer.object);
     // Its own script, or any other's: 3689822347 writes its day and date from the script on their group.
     let driven = || {
-        let writes_text = |object: &model::Object| object.scripts.iter().any(|script| script.script.contains(".text"));
+        let writes = |script: &str| [".text", ".horizontalalign", ".verticalalign"].iter().any(|field| script.contains(field));
+        let writes_text = |object: &model::Object| object.scripts.iter().any(|script| writes(&script.script));
         layer.object.scripts.iter().any(|script| script.path == "text") || scene.objects.iter().any(writes_text)
     };
     if let Some(frame) = layer.text
@@ -2839,8 +2840,10 @@ fn refresh_one(
             Ok(Some(Refreshed::Image(cell, layer.rect)))
         }
         LiveKind::Text { style, shown, frame } => {
-            let wanted = texts.get(layer.object_index).and_then(|state| state.text.as_ref());
-            let Some(wanted) = wanted.filter(|wanted| *wanted != shown && text::drawable(wanted)) else {
+            let state = texts.get(layer.object_index);
+            let moved = state.and_then(|state| state.align.as_ref()).is_some_and(|align| style.realign(align));
+            let wanted = state.and_then(|state| state.text.as_ref());
+            let Some(wanted) = wanted.filter(|wanted| (moved || *wanted != shown) && text::drawable(wanted)) else {
                 return Ok(None);
             };
             let drawn = text::draw(style, wanted, frame);

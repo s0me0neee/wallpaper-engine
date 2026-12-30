@@ -193,6 +193,16 @@ pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> R
     })
 }
 
+impl Style {
+    /// Hang the text from these edges from now on. Returns whether that is a change.
+    pub fn realign(&mut self, (align, valign): &(String, String)) -> bool {
+        let wanted = (parse_align(align), parse_valign(valign));
+        let changed = wanted != (self.align, self.valign);
+        (self.align, self.valign) = wanted;
+        changed
+    }
+}
+
 /// Whether `text` is something to draw rather than an editor placeholder.
 pub fn drawable(text: &str) -> bool {
     !is_placeholder(text)

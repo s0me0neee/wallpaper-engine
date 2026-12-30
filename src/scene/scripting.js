@@ -441,7 +441,22 @@
         getParticleSystem() { return null; }
         getVideoTexture() { return this.imageLayer ? (this._video ??= new VideoTexture()) : null; }
         emitParticles() {}
-        getTransformMatrix() { return { m: [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1] }; }
+        // From its own units to the scene's, a column after the other: 3450697231's clock asks `m[13]` which half it is in.
+        getTransformMatrix() {
+            const [x, y, z] = this.angles.toArray().map((a) => a * Math.PI / 180);
+            const [sx, cx, sy, cy, sz, cz] = [Math.sin(x), Math.cos(x), Math.sin(y), Math.cos(y), Math.sin(z), Math.cos(z)];
+            const [scale, at] = [this.scale.toArray(), this.origin.toArray()];
+            // Turned about x, then y, then z.
+            const columns = [
+                [cz * cy, sz * cy, -sy], [cz * sy * sx - sz * cx, sz * sy * sx + cz * cx, cy * sx],
+                [cz * sy * cx + sz * sx, sz * sy * cx - cz * sx, cy * cx],
+            ].map((column, axis) => column.map((v) => v * scale[axis]));
+            const own = [...columns.flatMap((column) => [...column, 0]), ...at, 1];
+            const parent = this.getParent();
+            if (!parent) return { m: own };
+            const { m } = parent.getTransformMatrix();
+            return { m: own.map((_, i) => [0, 1, 2, 3].reduce((sum, k) => sum + m[k * 4 + (i % 4)] * own[(i & ~3) + k], 0)) };
+        }
     }
     const structured = (value) => JSON.parse(JSON.stringify(value));
     let publishedBloom = [];
@@ -663,7 +678,8 @@
         },
         // The layers the pointer is over now, by index, and what its button did since the last step.
         press(over, pressed, released) {
-            const now = new Set(over);
+            // A layer a script has made less than solid lets the pointer through: 3497488774's button, its panel shut.
+            const now = new Set(over.filter((at) => layers[at].solid !== false));
             for (const at of now) if (!under.has(at)) tell(at, 'cursorEnter');
             for (const at of under) if (!now.has(at)) tell(at, 'cursorLeave');
             under = now;
@@ -801,6 +817,7 @@
                     depth: depth(l.parallaxDepth),
                     visible: !!l.visible && !l._gone && !(l._particles && l._stopped), alpha: Number(l.alpha), origin: vector(l.origin), scale: vector(l.scale),
                     angles: vector(l.angles), color: vector(l.color), text: typeof l.text === 'string' ? l.text : null,
+                    align: typeof l.text === 'string' ? [String(l.horizontalalign), String(l.verticalalign)] : null,
                     clips: l._animationLayers.map((a) => a._pose()).filter((pose) => pose),
                     tracks: l._tracks.map((t) => t.playback.getFrame()),
                     sheet: l._sheet ? l._sheet.getFrame() : null,
