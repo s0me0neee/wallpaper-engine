@@ -30,7 +30,7 @@ keeps `windows.h` out of the ffmpeg bindings (its comment says why). `simulate` 
 its window; a scene `export` does not, since its headless context is EGL, which Windows lacks. The
 two tools for native-WE references are `tools/we_capture_win.py` and `tools/we_compare.py` (both run under msys2's
 `python` with `python-numpy`/`python-pillow`); on Windows each dump flashes `simulate`'s window, since there is no
-Hyprland rule to hide it. Do not run them under msys2's `timeout` from Git Bash: it drops `WE_ASSETS`. Clippy 1.98 there flags `float_cmp` on fourteen float `assert_eq!`s in existing tests.
+Hyprland rule to hide it. Do not run them under msys2's `timeout` from Git Bash: it drops `WE_ASSETS`.
 
 Rendering is plain GL 3.3 core throughout — no Metal, no compute, nothing above 3.3 (see
 `render/particles.rs` on why `glDrawArraysInstancedBaseInstance` is out) — so the renderer itself is
@@ -344,6 +344,10 @@ evidence.
   from place to place. An object's `count` is how often particles come, not how many there may be (plan.md §4.44).
 - **A text's effects start from the frame beneath it with the glyphs on it**, alpha squared; `systemfont_` names are Windows
   font files, and `outline`, `spacing` and `opaquebackground` are in layer units (plan.md §4.44).
+- **A text with `ledsource` or a `colorBlendMode` goes by that same buffer without any effect**, so at alpha 0.4 it shows at
+  0.064 (`model::text_buffered`, plan.md §4.45). An image does not.
+- **Layers lie at fractions of a pixel** (`StaticImage::place`); rounding them cost up to 7 dB. Composition layers alone stay on whole
+  pixels, and a canvas of the screen's shape but for rounding covers it (plan.md §4.45).
 - **`g_PointerPosition` is y down, `g_ParallaxPosition` y up**, and an effect finds the pointer on its layer through
   `g_EffectTextureProjectionMatrixInverse`, which is therefore not the identity (plan.md §4.43).
 - **A checkbox bound to a vector changes nothing**: 3416928710 ties its ring's `origin` to the switch that shows it.

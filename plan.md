@@ -2771,6 +2771,32 @@ where `spacing` puts lines aligned to the top or bottom.
 We looked for families by the short names, and `calibri`, `comicsans`, `segoe` and `sansserif` can miss that way: 3354366708 was in Arial. Elsewhere a free
 face of the same widths is tried first.
 
+### 4.45 Layers between pixels, and text by way of a buffer (2026-12-29)
+
+**WE puts a layer at a fraction of a pixel**; we rounded every rectangle to whole ones, still, moved by a script or shaken by the
+camera. 3749558337's background is 2162 units tall on a canvas of 2160, so at half size it lies half a pixel up, and the whole
+picture was off by that. `StaticImage::place` and `simulate`'s rectangles are now exact. A still layer without effects is resampled once,
+from its texture, onto the pixels it covers (`compose::placed_tinted`), so that it is not blurred a second time. Against the recordings, in dB:
+3749558337 27.4 → 32.0, 3479521040 27.8 → 35.2, 3219908811 27.6 → 30.9, 3438699689 37.3 → 39.8, and a dozen others by up to two. A
+composition layer stays on whole pixels: it shows the frame beneath, and each one between pixels would soften it.
+
+**A canvas of the screen's shape but for the rounding covers it**, where another shape is letterboxed: 3494616159's 8192x4606 is 1079.5
+rows at 1920 across, and is drawn at 1080/4606, 0.417 px off to the left. Every other rectangle tried was 2.5 dB worse. Its effect buffers are sized
+from the exact extent too, since the rounded one came to 8193 texels, one past what we allow (28.6 → 34.3 with both).
+
+**A blend mode reads one copy of the frame**, pixel for pixel and in the frame's own format; we resampled one for each layer, in eight bits,
+which cut HDR off at 1.
+
+**Text by way of a buffer.** 3490034653's `D a y` is at alpha 0.4 and cannot be seen in WE. The layer has `ledsource` (light the
+machine's LEDs with it), and in a scene of our own a text at 0.4 shows at 0.064 with that and at 0.402 without. A text with `ledsource` or a
+`colorBlendMode` goes by the buffer that effects start from (§4.44), so its alpha is squared, and put down as straight alpha it is
+multiplied by its colour's share again: 0.4 → 0.064, 0.7 → 0.338, 0.9 → 0.725. Images do none of this. A glyph's alpha is
+also cut to a step of 1/255, not rounded. Twelve cases match in every flat colour (`model::text_buffered`). Six scenes have such text: 2862539849
+gains 1.0 dB and 3490034653 0.6, the other four move by .35 at most, two of them down.
+
+Looked at and not a fault of the drawing: 3749558337's progress bar is hidden by its script unless a media player plays, as one did during the
+recording; 3490034653's hair is 13 levels too bright with our sunbeams and 14 too dark without, which are random.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
