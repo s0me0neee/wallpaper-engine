@@ -658,10 +658,24 @@ pub struct Object {
     pub maxrows: usize,
     #[serde(default)]
     pub limituseellipsis: bool,
-    /// A text layer's inset from each side of its box. WE applies it only under an opaque background, so nothing
-    /// here reads it (`text::Frame`).
+    /// The room around a text in its layer's texture.
     #[serde(default)]
     pub padding: Option<Vec3>,
+    /// Layer units added between a text's letters (x) and between its lines (y).
+    #[serde(default)]
+    pub spacing: Option<Vec3>,
+    /// Draw an edge around a text's letters, `outlinethickness` layer units wide.
+    #[serde(default)]
+    pub outline: bool,
+    #[serde(default)]
+    pub outlinecolor: Option<Vec3>,
+    #[serde(default)]
+    pub outlinethickness: f32,
+    /// Fill a text's box, padding and all, with `backgroundcolor`. `backgroundbrightness` changes nothing.
+    #[serde(default)]
+    pub opaquebackground: bool,
+    #[serde(default)]
+    pub backgroundcolor: Option<Vec3>,
 
     /// Where the object sits in scene units: its centre, unless `alignment` says otherwise.
     #[serde(default)]

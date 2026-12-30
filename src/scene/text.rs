@@ -23,7 +23,7 @@
 //! one is pointed at, then the system's own fonts by family — and a text layer
 //! whose font resolves nowhere is reported rather than silently substituted.
 
-use super::model::Object;
+use super::model::{Object, Vec3};
 use super::script;
 use crate::pkg::Archive;
 use ab_glyph::{Font, FontRef, FontVec, Glyph, GlyphId, PxScale, PxScaleFont, ScaleFont};
@@ -161,6 +161,12 @@ pub struct Style {
     ellipsis: bool,
     /// Room around the text, in the layer's own units.
     padding: (f32, f32),
+    /// Added after each letter and each line, in the layer's own units.
+    spacing: (f32, f32),
+    /// The colour of the letters' edges and how far out they reach, in the layer's own units.
+    outline: Option<(Rgba<u8>, f32)>,
+    /// What the text's box is filled with.
+    background: Option<Rgba<u8>>,
 }
 
 pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> Result<Style, String> {
@@ -172,7 +178,7 @@ pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> R
     Ok(Style {
         font,
         index,
-        color: tint(object),
+        color: tint(object.color, object.alpha),
         align,
         valign,
         pointsize: object.pointsize,
@@ -180,6 +186,10 @@ pub fn style(archive: &mut Archive, assets: Option<&Path>, object: &Object) -> R
         max_rows: Some(object.maxrows).filter(|&rows| object.limitrows && rows > 0),
         ellipsis: object.limituseellipsis,
         padding: object.padding.map_or((0.0, 0.0), |padding| (padding.x.max(0.0), padding.y.max(0.0))),
+        spacing: object.spacing.map_or((0.0, 0.0), |spacing| (spacing.x, spacing.y)),
+        outline: Some((tint(object.outlinecolor.unwrap_or(Vec3::splat(0.0)), object.alpha), object.outlinethickness))
+            .filter(|(_, thickness)| object.outline && *thickness > 0.0),
+        background: object.opaquebackground.then(|| tint(object.backgroundcolor.unwrap_or(Vec3::splat(0.0)), object.alpha)),
     })
 }
 
@@ -232,7 +242,7 @@ fn wrap(scaled: &Faces, line: &str, width: f32) -> Vec<String> {
 /// `text` at `style`'s point size, hung from `frame`'s anchor, on a raster covering both the published box and
 /// wherever the glyphs run past it.
 pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
-    let scaled = Faces::new(&style.font, style.index, style.pointsize, frame.unit);
+    let scaled = Faces { spacing: style.spacing.0, ..Faces::new(&style.font, style.index, style.pointsize, frame.unit) };
 
     // Where something `width` across starts for its alignment to put it on the anchor.
     let start_x = |width: f32| {
@@ -245,16 +255,17 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     };
     let lines: Vec<Vec<Placed>> = layout(style, &scaled, text).iter().map(|line| scaled.shape(line)).collect();
     let (ascent, line_height) = scaled.line();
+    let pitch = line_height + style.spacing.1;
     #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
     let count = lines.len() as f32;
     // As recorded from WE with its boxes filled, in Noto Sans, Arial and Garet (plan.md §4.42).
     let top = match style.valign {
         VAlign::Top => 0.0,
         // Centred without the last line's descent: one line's baseline is half the ascent below the origin.
-        VAlign::Center => (ascent / 2.0).floor() - ascent - (count - 1.0) * line_height / 2.0,
-        VAlign::Bottom => -count * line_height - 1.0,
+        VAlign::Center => (ascent / 2.0).floor() - ascent - (count - 1.0) * pitch / 2.0,
+        VAlign::Bottom => style.spacing.1 - count * pitch - 1.0,
     };
-    let (block_top, block) = (frame.anchor.1 + top * frame.unit.1, count * line_height * frame.unit.1);
+    let (block_top, block) = (frame.anchor.1 + top * frame.unit.1, (count * pitch - style.spacing.1) * frame.unit.1);
 
     // Every glyph placed in canvas pixels, and the union of the padded text and their ink.
     let mut glyphs = Vec::new();
@@ -266,19 +277,22 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     let padding = (style.padding.0 * frame.unit.0, style.padding.1 * frame.unit.1);
     let (mut min_x, mut min_y) = (start_x(widest) - padding.0, block_top - padding.1);
     let (mut max_x, mut max_y) = (min_x + widest + 2.0 * padding.0, min_y + block + 2.0 * padding.1);
+    let filled = [min_x, min_y, max_x, max_y];
+    // A sharp corner reaches further than the edge is wide.
+    let edge = style.outline.map_or(0.0, |(_, thickness)| 2.0 * thickness * frame.unit.0.max(frame.unit.1));
     for (index, line) in lines.iter().enumerate() {
         let start = start_x(width(line)) - Faces::span(line).0 * frame.unit.0;
         #[expect(clippy::cast_precision_loss, reason = "a handful of lines")]
-        let baseline = block_top + (ascent + line_height * index as f32) * frame.unit.1;
+        let baseline = block_top + (ascent + pitch * index as f32) * frame.unit.1;
         for glyph in line {
             let at = ab_glyph::point(start + glyph.x * frame.unit.0, baseline - glyph.up * frame.unit.1);
             let placed = glyph.id.with_scale_and_position(glyph.font.scale(), at);
             if let Some(outline) = glyph.font.outline_glyph(placed.clone()) {
                 let bounds = outline.px_bounds();
-                min_x = min_x.min(bounds.min.x);
-                min_y = min_y.min(bounds.min.y);
-                max_x = max_x.max(bounds.max.x);
-                max_y = max_y.max(bounds.max.y);
+                min_x = min_x.min(bounds.min.x - edge);
+                min_y = min_y.min(bounds.min.y - edge);
+                max_x = max_x.max(bounds.max.x + edge);
+                max_y = max_y.max(bounds.max.y + edge);
                 glyphs.push((glyph.font.font, placed));
             }
         }
@@ -291,14 +305,15 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     let height = u32::try_from(bottom - top).unwrap_or(0).max(1);
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
     let corner = (left as f32, top as f32);
-    let mut image = paint(&glyphs, style.color, corner, (1.0, 1.0), (width, height));
+    let sheet = |grown: (f32, f32), size| Sheet { corner, grown, size, filled, unit: (frame.unit.0 * grown.0, frame.unit.1 * grown.1) };
+    let mut image = paint(&glyphs, style, &sheet((1.0, 1.0), (width, height)));
     // WE draws the glyphs at the layer's own size, runs its effects over that and shrinks the result: 3450697231's
     // lettering, drawn at 0.2 of it, came out of its warp a blur.
     let mut effect = frame.texel_scale.map(|own| {
         let (size, scale) = super::compose::effect_size((width, height), own).unwrap_or(((width, height), own));
         #[expect(clippy::cast_precision_loss, reason = "layer sides of at most a few thousand px")]
         let grown = (size.0 as f32 / width as f32, size.1 as f32 / height as f32);
-        (paint(&glyphs, style.color, corner, grown, size), scale)
+        (paint(&glyphs, style, &sheet(grown, size)), scale)
     });
 
     // A mirrored layer mirrors about its origin, so text hanging to one side of it lands on the other.
@@ -323,25 +338,109 @@ pub fn draw(style: &Style, text: &str, frame: &Frame) -> Drawn {
     Drawn { image, left: left + dx, top: top + dy, effect }
 }
 
-/// The glyphs on a raster of `size` whose top-left is at `corner`, drawn `grown` times as large as they were placed.
-fn paint(glyphs: &[(&FontVec, Glyph)], color: Rgba<u8>, corner: (f32, f32), grown: (f32, f32), size: (u32, u32)) -> RgbaImage {
+/// A raster to paint text on: `size` pixels from `corner`, each canvas pixel `grown` of them. `filled` is the padded text's own
+/// box, and `unit` the raster's pixels to a layer unit.
+struct Sheet {
+    corner: (f32, f32),
+    grown: (f32, f32),
+    size: (u32, u32),
+    filled: [f32; 4],
+    unit: (f32, f32),
+}
+
+/// `style`'s background, outlines and `glyphs`, placed in canvas pixels, on `sheet`.
+fn paint(glyphs: &[(&FontVec, Glyph)], style: &Style, sheet: &Sheet) -> RgbaImage {
     // Clear, but of the text's colour, so that sampling between a glyph and nothing darkens no edge.
-    let Rgba([red, green, blue, _]) = color;
-    let mut image = RgbaImage::from_pixel(size.0, size.1, Rgba([red, green, blue, 0]));
+    let Rgba([red, green, blue, _]) = style.color;
+    let mut image = RgbaImage::from_pixel(sheet.size.0, sheet.size.1, Rgba([red, green, blue, 0]));
+    if let Some(color) = style.background {
+        let [left, top, right, bottom] = sheet.filled;
+        let covers = |at: u32, from: f32, to: f32, corner: f32, grown: f32| {
+            #[expect(clippy::cast_precision_loss, reason = "raster coordinates, nowhere near 2^24")]
+            let middle = (at as f32 + 0.5) / grown + corner;
+            middle > from.floor() && middle < to.ceil()
+        };
+        for (x, y, pixel) in image.enumerate_pixels_mut() {
+            if covers(x, left, right, sheet.corner.0, sheet.grown.0) && covers(y, top, bottom, sheet.corner.1, sheet.grown.1) {
+                *pixel = color;
+            }
+        }
+    }
     for (font, glyph) in glyphs {
-        let scale = PxScale { x: glyph.scale.x * grown.0, y: glyph.scale.y * grown.1 };
-        let at = ab_glyph::point((glyph.position.x - corner.0) * grown.0, (glyph.position.y - corner.1) * grown.1);
+        let scale = PxScale { x: glyph.scale.x * sheet.grown.0, y: glyph.scale.y * sheet.grown.1 };
+        let at = ab_glyph::point((glyph.position.x - sheet.corner.0) * sheet.grown.0, (glyph.position.y - sheet.corner.1) * sheet.grown.1);
         let Some(outline) = font.outline_glyph(glyph.id.with_scale_and_position(scale, at)) else { continue };
+        if let Some((edge, thickness)) = style.outline {
+            paint_edged(&mut image, font, outline.glyph(), (style.color, edge), (thickness, sheet.unit));
+            continue;
+        }
         let bounds = outline.px_bounds();
         #[expect(clippy::cast_possible_truncation, reason = "glyph bounds are whole pixels on the raster")]
         let origin = (bounds.min.x as i64, bounds.min.y as i64);
         outline.draw(|x, y, coverage| {
             let px = i32::try_from(origin.0 + i64::from(x)).unwrap_or(-1);
             let py = i32::try_from(origin.1 + i64::from(y)).unwrap_or(-1);
-            blend_pixel(&mut image, px, py, color, coverage);
+            blend_pixel(&mut image, px, py, style.color, coverage);
         });
     }
     image
+}
+
+/// Paint `glyph` grown by `thickness` layer units, its corners kept sharp as WE's distance fields keep them: in its `edge` colour, but
+/// where the glyph itself is. The two are one layer of paint, so a translucent glyph shows no edge through it.
+fn paint_edged(image: &mut RgbaImage, font: &FontVec, glyph: &Glyph, (fill, edge): (Rgba<u8>, Rgba<u8>), (thickness, unit): (f32, (f32, f32))) {
+    let Some(shape) = font.outline(glyph.id) else { return };
+    // In layer units about the glyph's origin, where the edge is as wide every way.
+    let scale = (glyph.scale.x / font.height_unscaled() / unit.0, glyph.scale.y / font.height_unscaled() / unit.1);
+    let at = |point: ab_glyph::Point| (point.x * scale.0, -point.y * scale.1);
+    let mut path = tiny_skia::PathBuilder::new();
+    let mut pen = None;
+    for curve in &shape.curves {
+        let (from, to) = match curve {
+            ab_glyph::OutlineCurve::Line(from, to)
+            | ab_glyph::OutlineCurve::Quad(from, _, to)
+            | ab_glyph::OutlineCurve::Cubic(from, _, _, to) => (at(*from), at(*to)),
+        };
+        if pen != Some(from) {
+            if pen.is_some() {
+                path.close();
+            }
+            path.move_to(from.0, from.1);
+        }
+        match curve {
+            ab_glyph::OutlineCurve::Line(..) => path.line_to(to.0, to.1),
+            ab_glyph::OutlineCurve::Quad(_, by, _) => path.quad_to(at(*by).0, at(*by).1, to.0, to.1),
+            ab_glyph::OutlineCurve::Cubic(_, by, then, _) => {
+                path.cubic_to(at(*by).0, at(*by).1, at(*then).0, at(*then).1, to.0, to.1);
+            }
+        }
+        pen = Some(to);
+    }
+    path.close();
+    let pen = tiny_skia::Stroke { width: 2.0 * thickness, ..tiny_skia::Stroke::default() };
+    let Some(path) = path.finish() else { return };
+    let Some(around) = path.stroke(&pen, unit.0.max(unit.1)) else { return };
+    let (Some(mut inside), Some(mut whole)) = (tiny_skia::Mask::new(image.width(), image.height()), tiny_skia::Mask::new(image.width(), image.height()))
+    else {
+        return;
+    };
+    let place = tiny_skia::Transform::from_scale(unit.0, unit.1).post_translate(glyph.position.x, glyph.position.y);
+    inside.fill_path(&path, tiny_skia::FillRule::Winding, true, place);
+    for path in [&path, &around] {
+        whole.fill_path(path, tiny_skia::FillRule::Winding, true, place);
+    }
+    let width = image.width() as usize;
+    for (row, (whole, inside)) in (0..).zip(whole.data().chunks_exact(width).zip(inside.data().chunks_exact(width))) {
+        for (column, (&whole, &inside)) in (0..).zip(whole.iter().zip(inside)).filter(|(_, (whole, _))| **whole > 0) {
+            let mix = |channel: usize| {
+                let (fill, edge, inside) = (u16::from(fill.0[channel]), u16::from(edge.0[channel]), u16::from(inside));
+                #[expect(clippy::cast_possible_truncation, reason = "between two bytes")]
+                let mixed = ((fill * inside + edge * (255 - inside)) / 255) as u8;
+                mixed
+            };
+            blend_pixel(image, column, row, Rgba([mix(0), mix(1), mix(2), fill.0[3]]), f32::from(whole) / 255.0);
+        }
+    }
 }
 
 /// How far to move a raster, drawn turned about its own centre, for it to have turned about the layer's origin.
@@ -359,7 +458,7 @@ fn roll_offset(frame: &Frame, (left, top): (i64, i64), (width, height): (u32, u3
 /// `font.frag` writes `g_Color4.rgb` and has no `g_Brightness` at all. 3483456356 sets its date to
 /// (0.384, 0.596, 0.753) at brightness 5.5–6.2, which multiplied out clamps to white, and WE draws its glyphs at
 /// (97, 152, 194), the colour itself.
-fn tint(object: &Object) -> Rgba<u8> {
+fn tint(color: Vec3, alpha: f32) -> Rgba<u8> {
     let channel = |value: f32| {
         #[expect(
             clippy::cast_possible_truncation,
@@ -374,8 +473,8 @@ fn tint(object: &Object) -> Rgba<u8> {
         clippy::cast_sign_loss,
         reason = "clamped to 0.0..=1.0 before the cast"
     )]
-    let alpha = (object.alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
-    Rgba([channel(object.color.x), channel(object.color.y), channel(object.color.z), alpha])
+    let alpha = (alpha.clamp(0.0, 1.0) * 255.0).round() as u8;
+    Rgba([channel(color.x), channel(color.y), channel(color.z), alpha])
 }
 
 /// The layer's font at its size, and the system's for whatever it has no glyph for: 3490034653's font lacks one of the
@@ -387,6 +486,8 @@ struct Faces<'f> {
     em: f32,
     /// Canvas pixels per layer unit, by axis.
     unit: (f32, f32),
+    /// Layer units added after every glyph.
+    spacing: f32,
 }
 
 /// A face at its size, and what shapes text in it; without that its glyphs just follow each other.
@@ -407,7 +508,7 @@ impl<'f> Faces<'f> {
     fn new(font: &'f FontVec, index: u32, pointsize: f32, unit: (f32, f32)) -> Self {
         let em = EM_PER_POINT * pointsize.max(0.0);
         let shaper = rustybuzz::Face::from_slice(font.font_data(), index);
-        Faces { main: sized(font, em, unit), shaper, em, unit }
+        Faces { main: sized(font, em, unit), shaper, em, unit, spacing: 0.0 }
     }
 
     /// `line`'s glyphs as WE's `HarfBuzz` places them. Kerning comes from the font's `GPOS` table as well as its `kern`
@@ -451,7 +552,7 @@ impl<'f> Faces<'f> {
             let x = *pen + units(right);
             let ink = font.font.outline(id).map(|outline| x + units(outline.bounds.max.x).ceil());
             placed.push(Placed { font, id, x, up: units(up), ink });
-            *pen += ((units(advance) * 64.0).round() / 64.0).floor();
+            *pen += ((units(advance) * 64.0).round() / 64.0).floor() + self.spacing;
         };
         let Some(shaper) = shaper else {
             for id in run.chars().map(|character| font.glyph_id(character)) {
@@ -497,7 +598,7 @@ fn sized(font: &FontVec, em: f32, unit: (f32, f32)) -> PxScaleFont<&FontVec> {
     font.as_scaled(PxScale { x: (line * unit.0).max(1.0), y: (line * unit.1).max(1.0) })
 }
 
-/// One glyph pixel over whatever is there. A layer has one text colour, and the raster is straight alpha, so the colour
+/// One glyph pixel over whatever is there, both in straight alpha: over nothing or its own colour, which is most often, the colour
 /// goes in whole and only the alpha accumulates (glyphs overlap in accented forms and tight kerning). Weighting the
 /// colour by its coverage too darkened every edge, and 3689822347's 0.8 text from WE's 233 to 185.
 fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage: f32) {
@@ -511,9 +612,15 @@ fn blend_pixel(image: &mut RgbaImage, x: i32, y: i32, color: Rgba<u8>, coverage:
     let behind = f32::from(image.get_pixel(x, y).0[3]);
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "two alphas combined stay in 0..=255")]
     let alpha = (source + behind * (1.0 - source / 255.0)).round() as u8;
-    if alpha > 0 {
-        image.put_pixel(x, y, Rgba([color.0[0], color.0[1], color.0[2], alpha]));
+    if alpha == 0 {
+        return;
     }
+    // A glyph's share of the pixel: all of it, but over a background or an edge of another colour.
+    let share = source / (source + behind * (1.0 - source / 255.0));
+    let beneath = image.get_pixel(x, y).0;
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "between two bytes")]
+    let mix = |channel: usize| (f32::from(beneath[channel]) + (f32::from(color.0[channel]) - f32::from(beneath[channel])) * share).round() as u8;
+    image.put_pixel(x, y, Rgba([mix(0), mix(1), mix(2), alpha]));
 }
 
 // ---------------------------------------------------------------------------
@@ -678,7 +785,7 @@ mod tests {
 
     fn test_style(align: Align) -> Style {
         let (font, index) = system_font(&[]).expect("a system face");
-        Style { font, index, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, max_width: None, max_rows: None, ellipsis: false, padding: (0.0, 0.0) }
+        Style { font, index, color: Rgba([255; 4]), align, valign: VAlign::Center, pointsize: 32.0, max_width: None, max_rows: None, ellipsis: false, padding: (0.0, 0.0), spacing: (0.0, 0.0), outline: None, background: None }
     }
 
     fn frame(flip: (bool, bool)) -> Frame {
@@ -697,6 +804,37 @@ mod tests {
         // Half a pixel to a unit, and the text still ends at its origin.
         assert_eq!([bare[0], bare[3]], [1000, 500]);
         assert_eq!([padded[0] - bare[0], padded[1] - bare[1], padded[2] - bare[2], padded[3] - bare[3]], [-16, -10, 16, 10]);
+    }
+
+    /// Measured on a recording: every gap is wider by `spacing`, with none after the last letter, and lines lie further apart.
+    #[test]
+    fn spacing_goes_between_letters_and_lines() {
+        let own = Frame { unit: (1.0, 1.0), ..frame((false, false)) };
+        let size = |spacing, text: &str| {
+            let (width, height) = draw(&Style { spacing, ..test_style(Align::Center) }, text, &own).image.dimensions();
+            (i64::from(width), i64::from(height))
+        };
+        let (bare, wide) = (size((0.0, 0.0), "HOX\nH"), size((10.0, 10.0), "HOX\nH"));
+        assert_eq!((wide.0 - bare.0, wide.1 - bare.1), (20, 10));
+    }
+
+    /// Measured on a recording: an edge reaches its thickness out from the letter, in its own colour, and a background fills the
+    /// padded box.
+    #[test]
+    fn letters_have_edges_and_a_background() {
+        let own = Frame { unit: (2.0, 2.0), ..frame((false, false)) };
+        let (white, red, blue) = (Rgba([255; 4]), Rgba([255, 0, 0, 255]), Rgba([0, 0, 255, 255]));
+        let runs = |style: &Style| {
+            let image = draw(style, "I", &own).image;
+            let row = image.height() / 2;
+            let of = |wanted: Rgba<u8>| (0..image.width()).filter(|&x| *image.get_pixel(x, row) == wanted).count();
+            (of(white), of(red), of(blue), image.width())
+        };
+        let bare = runs(&test_style(Align::Left));
+        let edged = runs(&Style { outline: Some((red, 3.0)), padding: (10.0, 10.0), background: Some(blue), ..test_style(Align::Left) });
+        // Six pixels to each side, of which one may be shared at either end of each.
+        assert!(edged.0.abs_diff(bare.0) <= 1 && (8..=12).contains(&edged.1), "{bare:?} {edged:?}");
+        assert!(edged.2 + 14 >= 40, "twenty pixels of padding to each side, less the edges: {edged:?}");
     }
 
     #[test]
