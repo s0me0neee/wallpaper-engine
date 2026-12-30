@@ -2730,7 +2730,7 @@ radius squared / distance squared: in this generation of WE's shaders nothing en
 installed lights a `genericimage4`. The reflection such a material may ask for is not drawn; the haze of `castvolumetrics` came with §4.49
 (3287715210, 3465215190).
 
-**Still open.** 2862539849's credits fade about a second later than WE's. `fluidsimulation`'s `swap` came with §4.48.
+**Still open.** `fluidsimulation`'s `swap` came with §4.48.
 3358871872's oscilloscope passes more between its stages than GL allows; it draws nothing in silence. Media sessions do not
 reach the scripts. In a comparison, a scene that fades in has no sudden first frame to date WE's clock by (3047405322 was 2.4 s
 out), and `xray` needs the recording's own pointer: 3055600522 looks wrong only because its position was not saved.
@@ -2838,8 +2838,7 @@ A wallpaper that fades in from black (3047405322) starts our comparison late: co
 - **Shaders**: `g_PointerPosition`, `g_PointerPositionLast` and `g_ParallaxPosition`; a chain that reads one is drawn again when it changes.
 - **Camera parallax** (§4.33), re-resolved each frame. A layer moved there live scores as one prepared there.
 
-Not measured: how the parallax eases after the pointer. `Cursor::follow` closes a like share of the way in each `cameraparallaxdelay`
-seconds, which is a guess; it wants a recording with the pointer moving and logged. Where the pointer is under a `zoom` other than 1 is reasoned, not seen.
+How the parallax eases after the pointer came with §4.50. Where the pointer is under a `zoom` other than 1 is reasoned, not seen.
 
 ### 4.48 Sound, videos and layers that scripts make (2026-12-29)
 
@@ -2912,6 +2911,21 @@ as far as `maxcount` has room. The object's `count` and `rate` do not matter. Tw
 **A text's effect buffers follow its words** (`EffectChain::resize`). They were as large as what the script said first, and 2932157836's clock says
 nothing for a second: its glow stayed a few pixels wide. The same scene's `instance.textures` is the picture a solid layer shows until there is a
 cover, a music note, where ours was white. With both, 29.9 to 44.2 dB.
+
+### 4.50 The parallax after the pointer, keyframe curves, and HDR text (2026-12-30)
+
+`we_capture_win.py --moves` steps the pointer while WE is recorded. A scene of two squares, one that a script keeps under the pointer and one of
+parallax depth 1, gives both from the same frames: each frame of `dt` seconds closes `10 * (1 - cameraparallaxdelay / 3) * dt` of the way that is
+left. At delays of 0.1, 1 and 2 what is left falls by 10.3, 6.9 and 3.4 a second, where the rule in frames gives 10.1 to 10.6, 6.9 to 7.1 and 3.4. At 0 the
+picture is there in the next frame, and at 3 it never moves. Ours took as many times the delay, a second for 63 % at a delay of 1, where WE needs a seventh.
+
+**Keyframe curves** (`model::ease`), the ones the notes above gave up on. Ten squares crossed the screen on ten curves, one of them straight for a clock. A tangent's
+`x` is a share of *half* the way to the next key, and its `y` is in the value's own units; one that is off lies on its key. All ten fit to 0.4 px in 1500, but the one
+whose handles overlap (`x` 2), to 1.9. Read as a share of the whole way, a fade with the editor's usual 1 and -1 held still and then jumped.
+
+**HDR needs bloom.** With `hdr` on and `bloom` off WE draws as without either, to the last level in twelve texts: a `brightness` over 1 ends at white. Of the nine
+scenes here that ask for HDR only 3264236084 has no bloom. With both on, a buffered text (§4.45) has its brightness on the glyphs alone; ours also lifted the frame
+beneath that the buffer holds. Twenty-four patches are within three levels of WE's. 2862539849's credits now fade as WE's do from 0.5 opacity down.
 
 ## 5. The `common.h` problem
 

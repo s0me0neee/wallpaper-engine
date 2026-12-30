@@ -96,6 +96,8 @@ pub fn parse_scene(bytes: &[u8], properties: &Map<String, Value>) -> Result<Scen
     strip_driven_values(&mut document, properties);
     let mut scene = Scene::deserialize(document)?;
     resolve_shapes(&mut scene);
+    // WE draws in floating point for the bloom's sake: without one, an HDR scene comes out as any other (recorded, plan.md §4.50).
+    scene.general.hdr &= scene.general.bloom;
     lift_brightness(&mut scene);
     Ok(scene)
 }

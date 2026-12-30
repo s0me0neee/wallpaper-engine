@@ -1986,6 +1986,8 @@ fn composite_one(
     if let Some(backdrop) = backdrop {
         pass::copy_area(&state.gl, target, backdrop, pass::backdrop_rect(place.rect, (place.roll, place.slant), state.content_size));
     }
+    // A text's own buffer has it on the glyphs already, and not on the frame between them.
+    let gain = if layer.ink.is_some() { 1.0 } else { layer.gain };
     pass::composite_layer_blended(
         &state.gl,
         &state.compositor,
@@ -1996,7 +1998,7 @@ fn composite_one(
         layer.blend_mode,
         backdrop.map(|target| target.texture),
         (place.roll, place.slant),
-        (place.alpha, place.tint.map(|channel| channel * layer.gain)),
+        (place.alpha, place.tint.map(|channel| channel * gain)),
         premultiplied,
     );
 }
@@ -2477,7 +2479,7 @@ fn ink(state: &State, layer: &LiveLayer, place: Placement, beneath: Option<&pass
         }
         None => pass::clear_target(gl, region, [0.0; 4]),
     }
-    pass::ink_region(gl, &state.region_copy, region, textures.current(), place.alpha);
+    pass::ink_region(gl, &state.region_copy, region, textures.current(), (place.alpha, layer.gain));
 }
 
 /// Hand every layer to the composition that holds it (`LiveKind::Composition::members`); returns the layers no

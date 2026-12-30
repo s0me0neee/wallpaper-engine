@@ -676,9 +676,11 @@ const REGION_FRAGMENT: &str = "#version 330 core\n\
     uniform sampler2D u_Texture;\n\
     uniform int u_Straighten;\n\
     uniform float u_Alpha;\n\
+    uniform float u_Gain;\n\
     void main() {\n\
         o_Color = texture(u_Texture, v_TexCoord);\n\
         o_Color.a *= u_Alpha;\n\
+        o_Color.rgb *= u_Gain;\n\
         if (u_Straighten != 0) { o_Color.rgb /= max(o_Color.a, 1.0 / 255.0); }\n\
     }\n";
 
@@ -706,18 +708,18 @@ pub fn copy_region(
     straighten: bool,
 ) {
     unsafe { gl.disable(glow::BLEND) };
-    draw_region(gl, copier, region, source, source_size, rect, roll, straighten, 1.0);
+    draw_region(gl, copier, region, source, source_size, rect, roll, straighten, (1.0, 1.0));
 }
 
-/// Blend a text's `glyphs` over the whole of `region`, `alpha` as opaque as they are, and leave its alpha theirs squared,
+/// Blend a text's `glyphs` over the whole of `region`, `(alpha, gain)` times as opaque and as bright, and leave its alpha theirs squared,
 /// wherever it was: WE draws them there with one blend for colour and alpha alike (recorded, plan.md §4.44).
-pub fn ink_region(gl: &glow::Context, copier: &RegionCopy, region: &Target, glyphs: glow::Texture, alpha: f32) {
+pub fn ink_region(gl: &glow::Context, copier: &RegionCopy, region: &Target, glyphs: glow::Texture, strength: (f32, f32)) {
     unsafe {
         gl.enable(glow::BLEND);
         gl.blend_equation(glow::FUNC_ADD);
         gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::SRC_ALPHA, glow::ZERO);
     }
-    draw_region(gl, copier, region, glyphs, (1, 1), (0.0, 0.0, 1.0, 1.0), 0.0, false, alpha);
+    draw_region(gl, copier, region, glyphs, (1, 1), (0.0, 0.0, 1.0, 1.0), 0.0, false, strength);
     unsafe { gl.disable(glow::BLEND) };
 }
 
@@ -731,7 +733,7 @@ fn draw_region(
     (left, top, width, height): Area,
     roll: f32,
     straighten: bool,
-    alpha: f32,
+    (alpha, gain): (f32, f32),
 ) {
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near f32's 2^24 exact range")]
     let (rect, source_size) = ([left, top, width, height], [source_size.0 as f32, source_size.1 as f32]);
@@ -752,6 +754,9 @@ fn draw_region(
         }
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Alpha") {
             gl.uniform_1_f32(Some(&location), alpha);
+        }
+        if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Gain") {
+            gl.uniform_1_f32(Some(&location), gain);
         }
         if let Some(location) = gl.get_uniform_location(copier.program.handle, "u_Straighten") {
             gl.uniform_1_i32(Some(&location), i32::from(straighten));
