@@ -2542,7 +2542,7 @@ and frame-to-frame history are not implemented: ripples need a moving cursor, wh
 - `turbulentvelocityrandom` launches in a cone about up (`scale` 1 = ±90°), turned by `offset` radians, at
   `speedmin`–`speedmax`; `turbulence` pushes along a flow field scrolled by `timescale`. Launch speeds of 100–250 when
   unnamed fit 3778592720's embers in height and count, which closes §15.3. The rest of the unnamed values (fades 0.5,
-  flow 500–1000 at scale 0.01, timescale 20) are assumed.
+  flow 500–1000 at scale 0.01, timescale 20) are assumed; the flow's were since measured (§4.44).
 
 An emitter naming no `rate` runs at 10 or more a second (3438699689's dust). A full system fills at once and each slot
 waits for its own particle to die. `lifetime` overrides scale lives. `audioprocessingmode` ≠ 0 means nothing happens in
@@ -2684,7 +2684,7 @@ is reported as having no first frame, though its `.raw.mkv` is good.
 Library scenes that these changed were compared with their recordings. Those of 2026-12-21 had the pointer at about
 (.27, .28) of the window; without `SIMULATE_CURSOR` a scene with parallax scores up to 11 dB too low.
 
-Not measured: two `colorn`-tinted colour lists, `turbulence`'s noise, bare `oscillateposition`. Not done: a text's filled
+Not measured: two `colorn`-tinted colour lists, bare `oscillateposition`. Not done: a text's filled
 background, which one visible layer of the library has (3438699689); scripts that set a text's `font`.
 
 ### 4.43 Every installed scene against its recording (2026-12-22)
@@ -2730,10 +2730,46 @@ radius squared / distance squared: in this generation of WE's shaders nothing en
 installed lights a `genericimage4`. The reflection such a material may ask for is not drawn, nor the haze of `castvolumetrics`
 (3287715210, 3465215190).
 
-**Still open.** 3035951916's glowing orbs crowd together at the bottom left, where WE's are spread out. 2862539849's credits fade about a second later than WE's. `fluidsimulation` needs `swap` (2967697841).
+**Still open.** 2862539849's credits fade about a second later than WE's. `fluidsimulation` needs `swap` (2967697841).
 3358871872's oscilloscope passes more between its stages than GL allows; it draws nothing in silence. Media sessions do not
 reach the scripts. In a comparison, a scene that fades in has no sudden first frame to date WE's clock by (3047405322 was 2.4 s
 out), and `xray` needs the recording's own pointer: 3055600522 looks wrong only because its position was not saved.
+
+### 4.44 WE's turbulence, how many particles there are, and text under effects (2026-12-23)
+
+3035951916's orbs crowded together at the bottom left, twelve of them where WE has three. Both halves were ours. Again from
+scenes of our own (§4.42), some 1500 particles followed frame by frame.
+
+**`turbulence`** adds to a particle's velocity, each second, `speed * mask * (n(x, y, z), n(z, x, y), n(y, z, x))`, where `n` is
+simplex noise at the particle's place times `scale`. The place is in the system's own units, and in the scene's for a world-space
+system, so that all of them share one field. `timescale` moves the place by so many units a second of the system's clock, along all
+three axes, and the clock starts with the scene, not with the head start. Each particle is a further 0 to
+`phasemax - phasemin` along; a phase that is the same at both ends does nothing. Left out, `scale` is .01, the speeds 500 to 1000 and
+`timescale` 20, as we had guessed. We had pushed always at full speed, at twice the scale, in a field of each system's own.
+
+The noise is the usual one, Perlin's table and the twelve edges of a cube, but for a slip: the far corner of a cell is looked up
+as (1, 1, 0) and not (1, 1, 1). Without the slip a third of the particles go another way; with it, half of them end within .5 px of
+WE's after 26 px, which is what a recording resolves. The z part is taken from the pattern of the other two, not seen.
+
+**How many.** An object's `count` multiplies how often particles come, its child systems' too, and neither `maxcount` nor a burst. A full
+system fills a place one interval (1 / rate) after it is free, not at once. `mapsequencebetweencontrolpoints` places from its first point, wherever
+the emitter's control point is; we counted that offset twice.
+
+**Text with effects** was found by giving words effects of our own that show what they read. They start from the frame beneath the
+layer's rectangle, turned and scaled as it is, with the glyphs blended onto it: the colour is the frame's between the letters, and the
+alpha is the glyphs' coverage times the layer's alpha, *squared*, since one blend serves both. What comes out goes onto the frame as straight
+alpha, without the layer's alpha again, so text at 0.5 with any effect shows at 0.25. `copybackground` changes nothing. So
+3354366708's date has a bright reflection (`reflection` adds to a colour that is the sea's already), and `vhs` leaves 2582765611's clock pale
+fringes, not saturated ones. We began from the glyphs on black. (`LiveLayer::ink`; `export` still does.)
+
+**`outline`, `spacing` and `opaquebackground`** were not read at all. An edge is `outlinethickness` layer units wide outside the letter, with sharp
+corners, and mixes with it before either is blended; `spacing` is added to every gap between letters (x) and lines (y); the background fills the
+padded box at the layer's alpha, and `backgroundbrightness` does nothing. 3804689861's clock has the first two, and three scenes the last. Not seen:
+where `spacing` puts lines aligned to the top or bottom.
+
+**`systemfont_` names** are eight, and WE opens a Windows file for each: arial, calibri, cambria, comic, consola, micross (`sansserif`), segoeui and verdana.
+We looked for families by the short names, and `calibri`, `comicsans`, `segoe` and `sansserif` can miss that way: 3354366708 was in Arial. Elsewhere a free
+face of the same widths is tried first.
 
 ## 5. The `common.h` problem
 

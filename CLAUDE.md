@@ -340,6 +340,10 @@ evidence.
   models write depth (plan.md §4.40, `compose::Eye`, `scene/mesh.rs`, `render/mesh.rs`). `export` refuses one.
 - **A particle preset with no `renderer` draws plain sprites; an empty list draws nothing.** A child's `maxcount` is how many
   copies run at once, and each system has its own head start (plan.md §4.43).
+- **`turbulence` is one field for every system**, WE's own simplex noise with a slip in it (`simplex::flow`), and its push varies
+  from place to place. An object's `count` is how often particles come, not how many there may be (plan.md §4.44).
+- **A text's effects start from the frame beneath it with the glyphs on it**, alpha squared; `systemfont_` names are Windows
+  font files, and `outline`, `spacing` and `opaquebackground` are in layer units (plan.md §4.44).
 - **`g_PointerPosition` is y down, `g_ParallaxPosition` y up**, and an effect finds the pointer on its layer through
   `g_EffectTextureProjectionMatrixInverse`, which is therefore not the identity (plan.md §4.43).
 - **A checkbox bound to a vector changes nothing**: 3416928710 ties its ring's `origin` to the switch that shows it.
