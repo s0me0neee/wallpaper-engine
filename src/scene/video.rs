@@ -26,6 +26,8 @@ pub struct VideoTexture {
     decoder: ffmpeg::decoder::Video,
     graph: filter::Graph,
     time_base: ffmpeg::Rational,
+    /// The timestamp of its first moment, which is not always 0: 2265394105's first frame is at 0.0625 s.
+    start: f64,
     size: (u32, u32),
     /// Seconds per loop: the container's own figure, or learnt at the first end of stream.
     duration: Option<f64>,
@@ -42,6 +44,8 @@ pub fn open(source: &Source, size: (u32, u32)) -> Result<VideoTexture> {
     let input = source.open(matches!(source, Source::Held(_)).then_some("mp4")).context("opening the video")?;
     let stream = input.streams().best(Type::Video).context("the embedded video has no video stream")?;
     let (index, time_base) = (stream.index(), stream.time_base());
+    #[expect(clippy::cast_precision_loss, reason = "a timestamp near the file's start")]
+    let start = if stream.start_time() == ffmpeg::ffi::AV_NOPTS_VALUE { 0.0 } else { stream.start_time() as f64 * f64::from(time_base) };
     let decoder = ffmpeg::codec::context::Context::from_parameters(stream.parameters())
         .and_then(|mut context| {
             // libavcodec decodes on one thread unless told otherwise: ~26 ms a 4K frame (3326873240).
@@ -59,6 +63,7 @@ pub fn open(source: &Source, size: (u32, u32)) -> Result<VideoTexture> {
         decoder,
         graph,
         time_base,
+        start,
         size,
         duration,
         shown: None,
@@ -79,8 +84,7 @@ pub fn frame_at(video: &mut VideoTexture, time: f32) -> Result<Option<RgbaImage>
 pub struct Planar {
     /// Full (JPEG) range rather than limited (MPEG).
     pub full_range: bool,
-    /// BT.709 rather than BT.601, which is swscale's choice for a stream that does not say: the day/night
-    /// scenes' videos are tagged 709 and 3689822347's is untagged, and each matches only its own.
+    /// BT.709 rather than BT.601 (`is_bt709`).
     pub bt709: bool,
 }
 
@@ -91,8 +95,19 @@ pub fn source(video: &VideoTexture) -> ((u32, u32), Option<Planar>) {
         format::Pixel::YUV420P => Some(video.decoder.color_range() == ffmpeg::util::color::Range::JPEG),
         _ => None,
     };
-    let bt709 = video.decoder.color_space() == ffmpeg::util::color::Space::BT709;
+    let bt709 = is_bt709(&video.decoder);
     ((video.decoder.width(), video.decoder.height()), full_range.map(|full_range| Planar { full_range, bt709 }))
+}
+
+/// Whether a stream's colours are BT.709's. One that does not say is taken for it past 576 rows, as WE does: recorded with
+/// 1280x560 and 1024x576 on one side and 1000x600 on the other. Sixteen of the library's 33 video wallpapers do not say.
+fn is_bt709(decoder: &ffmpeg::decoder::Video) -> bool {
+    use ffmpeg::util::color::Space;
+    match decoder.color_space() {
+        Space::BT709 => true,
+        Space::Unspecified => decoder.height() > 576,
+        _ => false,
+    }
 }
 
 /// `frame_at` before the conversion: the decoded frame showing at `time`, as it left the decoder.
@@ -152,7 +167,7 @@ fn rewind(video: &mut VideoTexture) -> Result<()> {
 /// To the keyframe at or before `time`, from which decoding forward reaches it.
 fn seek(video: &mut VideoTexture, time: f64) -> Result<()> {
     #[expect(clippy::cast_possible_truncation, reason = "a loop position in microseconds, far below i64::MAX")]
-    let target = (time * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+    let target = ((time + video.start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
     video.input.seek(target, ..target).context("seeking the embedded video")?;
     video.decoder.flush();
     video.shown = None;
@@ -167,7 +182,7 @@ fn decode_next(video: &mut VideoTexture) -> Result<Option<(f64, frame::Video)>> 
     loop {
         if video.decoder.receive_frame(&mut decoded).is_ok() {
             #[expect(clippy::cast_precision_loss, reason = "frame counts at wallpaper lengths, far below 2^52")]
-            let pts = decoded.timestamp().or_else(|| decoded.pts()).map_or(0.0, |pts| pts as f64 * f64::from(video.time_base));
+            let pts = decoded.timestamp().or_else(|| decoded.pts()).map_or(0.0, |pts| pts as f64 * f64::from(video.time_base) - video.start);
             return Ok(Some((pts, decoded)));
         }
         if video.drained {
@@ -204,6 +219,7 @@ fn rgba_graph(decoder: &ffmpeg::decoder::Video, time_base: ffmpeg::Rational, (wi
         decoder.height(),
         decoder.format().descriptor().map_or("yuv420p", |descriptor| descriptor.name()),
     );
+    let matrix = if is_bt709(decoder) { ":in_color_matrix=bt709" } else { "" };
     let mut graph = filter::Graph::new();
     graph
         .add(&filter::find("buffer").context("libavfilter has no `buffer`")?, "in", &args)
@@ -215,7 +231,7 @@ fn rgba_graph(decoder: &ffmpeg::decoder::Video, time_base: ffmpeg::Rational, (wi
     graph
         .output("in", 0)
         .and_then(|parser| parser.input("out", 0))
-        .and_then(|parser| parser.parse(&format!("scale={width}:{height}:flags=bilinear,format=rgba")))
+        .and_then(|parser| parser.parse(&format!("scale={width}:{height}:flags=bilinear{matrix},format=rgba")))
         .context("describing the video filter")?;
     graph.validate().context("configuring the video filter")?;
     Ok(graph)
