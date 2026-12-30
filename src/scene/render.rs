@@ -775,8 +775,7 @@ pub fn prepare_effect_chain(
                 continue;
             }
             let (target_width, target_height) = target_size(definition, definition_pass.target.as_deref(), sizes);
-            let material: Material = crate::json::from_slice(&archive.read(material_path)?)
-                .with_context(|| format!("parsing {material_path}"))?;
+            let material = read_material(archive, material_path)?;
 
             for material_pass in &material.passes {
                 let stem = shader_stem(&material_pass.shader, base.object);
@@ -881,6 +880,9 @@ fn compile_stages(
 
 /// Where a pass's two stages are, without their extensions. The one that lights a picture is ours (`scene::light`).
 fn shader_stem(shader: &str, object: &Object) -> String {
+    if shader == HAZE {
+        return HAZE.to_string();
+    }
     if object.lit.is_some() && shader.starts_with("genericimage") {
         return LIT.to_string();
     }
@@ -889,7 +891,20 @@ fn shader_stem(shader: &str, object: &Object) -> String {
 
 const LIT: &str = "lit";
 
+/// The material and the shader of a lamp's haze (`light::haze`), neither of them files.
+const HAZE: &str = "haze";
+
+fn read_material(archive: &mut Archive, path: &str) -> Result<Material> {
+    let bytes = if path == HAZE { format!(r#"{{"passes":[{{"shader":"{HAZE}"}}]}}"#).into_bytes() } else { archive.read(path)? };
+    crate::json::from_slice(&bytes).with_context(|| format!("parsing {path}"))
+}
+
 fn shader_source(archive: &mut Archive, path: &str) -> Result<String> {
+    match path.strip_prefix(HAZE) {
+        Some(".vert") => return Ok(include_str!("../shader/glsl/lit.vert.glsl").to_string()),
+        Some(".frag") => return Ok(include_str!("../shader/glsl/haze.frag.glsl").to_string()),
+        _ => {}
+    }
     match path.strip_prefix(LIT) {
         Some(".vert") => return Ok(include_str!("../shader/glsl/lit.vert.glsl").to_string()),
         Some(".frag") => return Ok(include_str!("../shader/glsl/lit.frag.glsl").to_string()),
@@ -947,7 +962,14 @@ fn target_format(definition: &EffectDefinition, target: Option<&str>, format: pa
 /// drawing the image: 2886448075 waves its picture with the stock `flag` shader and has four workshop kin tinting theirs
 /// (2258972713, 2549887469, 2951644984, 3302432630). Everything else in the library is a `genericimage`.
 pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(EffectDefinition, Effect)> {
-    let path = object.image.as_deref().filter(|path| archive.contains(path))?;
+    let path = object.image.as_deref()?;
+    if path == crate::scene::light::HAZE {
+        let pass = model::EffectPass { constantshadervalues: serde_json::Map::default(), combos: serde_json::Map::default(), textures: Vec::new(), usertextures: Vec::new() };
+        return Some(only(HAZE.to_string(), pass));
+    }
+    if !archive.contains(path) {
+        return None;
+    }
     let model: model::Model = crate::json::from_slice(&archive.read(path).ok()?).ok()?;
     if model.puppet.is_some() || model.solidlayer || !archive.contains(&model.material) {
         return None;
@@ -965,12 +987,14 @@ pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(Ef
         .into_iter()
         .map(|(key, value)| (key, value.get("value").cloned().unwrap_or(value)))
         .collect();
-    let definition = EffectDefinition {
-        passes: vec![model::EffectDefinitionPass { material: Some(model.material), command: None, source: None, target: None, bind: Vec::new(), conditions: Vec::new() }],
-        fbos: Vec::new(),
-    };
-    let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures, usertextures: Vec::new() }];
-    Some((definition, Effect { name: String::new(), file: String::new(), visible: true, passes }))
+    Some(only(model.material, model::EffectPass { constantshadervalues, combos: pass.combos, textures, usertextures: Vec::new() }))
+}
+
+/// An effect of one pass with this material.
+fn only(material: String, pass: model::EffectPass) -> (EffectDefinition, Effect) {
+    let drawn = model::EffectDefinitionPass { material: Some(material), command: None, source: None, target: None, bind: Vec::new(), conditions: Vec::new() };
+    let definition = EffectDefinition { passes: vec![drawn], fbos: Vec::new() };
+    (definition, Effect { name: String::new(), file: String::new(), visible: true, passes: vec![pass] })
 }
 
 /// The combo values one pass compiles with, the same for both of its stages.

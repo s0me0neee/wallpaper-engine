@@ -988,8 +988,14 @@ fn uniform_tracks(chain: &EffectChain, object: &model::Object) -> Vec<UniformTra
     plain_tracks(object)
         .filter_map(|(index, model::PropertyTrack { path, track, .. })| {
             let parts: Vec<&str> = path.split('.').collect();
-            let ["effects", effect, "passes", pass, "constantshadervalues", key] = parts.as_slice() else { return None };
-            let targets = chain.uniform_targets(effect.parse().ok()?, pass.parse().ok()?, key);
+            let targets = match parts.as_slice() {
+                ["effects", effect, "passes", pass, "constantshadervalues", key] => {
+                    chain.uniform_targets(effect.parse().ok()?, pass.parse().ok()?, key)
+                }
+                // A lamp's haze, as bright as the lamp is.
+                ["intensity"] if object.light.is_some() => vec![(0, light::power(0))],
+                _ => return None,
+            };
             Some(targets.into_iter().filter_map(move |(pass, uniform)| {
                 let published = chain.uniform_value(pass, &uniform)?;
                 Some(UniformTrack { index, track: track.clone(), pass, uniform, published })

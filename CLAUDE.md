@@ -372,6 +372,7 @@ evidence.
 - **A video that names no colour matrix is BT.709 past 576 rows**, BT.601 up to there.
 - **Every pass of a chain but the last draws at the layer's authored size**, the last at its size on screen (`ChainBase::shown`).
 - **An effect that reads a buffer before drawing it finds last frame's** (`render::carried_over`), and `fit` only ever shrinks a buffer (plan.md §4.48).
+- **A lamp with `castvolumetrics` is a layer**, a ball of lit air in the lamp's place among the others (`light::haze`, plan.md §4.49).
 - **Scripts add layers** (`createLayer`): they are found by running the scripts once beforehand (`scene/made.rs`), and a layer's vectors are copies both ways.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.

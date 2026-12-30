@@ -781,6 +781,15 @@ pub struct Object {
     pub innercone: f32,
     #[serde(default)]
     pub outercone: f32,
+    /// Whether the air around it is lit (`light::haze`), how thick that air is and how soon the light fades in it.
+    #[serde(default)]
+    pub castvolumetrics: bool,
+    #[serde(default = "one")]
+    pub density: f32,
+    #[serde(default = "one")]
+    pub volumetricsexponent: f32,
+    #[serde(default)]
+    pub castshadow: bool,
 }
 
 /// One scripted value (`hoist_property_scripts`): where it sits in the object, its source, the

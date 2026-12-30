@@ -3,7 +3,7 @@
 //! A scene can hold light objects (`"light": "lspot"`), and an image layer whose material sets the `LIGHTING` combo is
 //! lit by them instead of being shown as it is: 3047405322 is a dark sheet of sand under one lamp, and without it was
 //! grey from edge to edge. The library has that one lit picture and three scenes with lights; what the other two do
-//! with theirs is a haze in the air (`castvolumetrics`), which is not drawn. Models are lit in `render/mesh.rs`.
+//! with theirs is a haze in the air (`castvolumetrics`), a layer of its own (`haze`). Models are lit in `render/mesh.rs`.
 
 use crate::pkg::Archive;
 use crate::scene::compose;
@@ -15,7 +15,7 @@ const MOST: usize = 4;
 /// What shines on a layer.
 #[derive(Debug, Default)]
 pub struct Lit {
-    /// The uniforms of `lit.frag.glsl`, as the scene was published.
+    /// The uniforms of `lit.frag.glsl` or `haze.frag.glsl`, as the scene was published.
     pub uniforms: Vec<(String, Vec<f32>)>,
     /// Which objects the lights are, whose `intensity` a script may drive.
     pub lights: Vec<usize>,
@@ -26,8 +26,33 @@ pub fn power(light: usize) -> String {
     format!("u_LightPower[{light}]")
 }
 
-/// Work out what shines on each lit image layer.
+/// The image a lamp with a haze is given: no file, a transparent square as wide as it reaches.
+pub const HAZE: &str = "models/util/haze.json";
+
+/// Make a layer of the air around each point lamp that lights it. WE draws it in the lamp's place among the layers, over all
+/// before and under all after (recorded, plan.md §4.49).
+fn haze(scene: &mut Scene) {
+    if scene.general.orthographic.is_none() {
+        return;
+    }
+    for (at, object) in scene.objects.iter_mut().enumerate() {
+        if !object.castvolumetrics || object.radius <= 0.0 || object.light.as_deref() != Some("lpoint") {
+            continue;
+        }
+        object.image = Some(HAZE.to_string());
+        object.size = Some(Vec3 { x: 2.0 * object.radius, y: 2.0 * object.radius, z: 0.0 });
+        // A lamp that casts shadows is looked at more often, and each time a random part of a step further on.
+        let (looks, past) = if object.castshadow { (48.0, 0.5) } else { (8.0, 0.0) };
+        let uniforms = [("u_Density", object.density), ("u_Falloff", object.volumetricsexponent), ("u_Looks", looks), ("u_Past", past)];
+        let mut uniforms: Vec<_> = uniforms.map(|(name, value)| (name.to_string(), vec![value])).into();
+        uniforms.push((power(0), vec![object.intensity]));
+        object.lit = Some(std::sync::Arc::new(Lit { uniforms, lights: vec![at] }));
+    }
+}
+
+/// Work out what shines on each lit image layer, and what hangs in the air.
 pub fn resolve(archive: &mut Archive, scene: &mut Scene) {
+    haze(scene);
     let anchors = compose::resolve_anchors(scene);
     let lights: Vec<usize> = (0..scene.objects.len())
         .filter(|&at| anchors[at].visible && matches!(scene.objects[at].light.as_deref(), Some("lspot" | "lpoint")))

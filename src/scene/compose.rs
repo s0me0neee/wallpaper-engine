@@ -739,7 +739,7 @@ pub fn resolve_anchors(scene: &Scene) -> Vec<Anchor> {
 pub fn anchors_from(objects: &[Object], parallax: Option<Parallax>, node: impl Fn(usize, &Object) -> Node) -> Vec<Anchor> {
     let mut chains = chains(objects, parallax, node);
     // A particle system and a lamp turn by their own angles themselves.
-    for (chain, _) in chains.iter_mut().zip(objects).filter(|(_, object)| !(is_image(object) || is_text(object))) {
+    for (chain, _) in chains.iter_mut().zip(objects).filter(|(_, object)| object.light.is_some() || !(is_image(object) || is_text(object))) {
         chain[0].tilt = (0.0, 0.0);
     }
     chains.iter().map(|chain| anchor_of(chain)).collect()
@@ -963,7 +963,7 @@ fn static_text<'a>(
     })
 }
 
-/// A solid-colour layer, or a transparent shape quad, if this object is one.
+/// A solid-colour layer, or a transparent shape quad or lamp's haze, if this object is one.
 ///
 /// `models/util/solidlayer.json` is another engine-provided model, and the
 /// thinnest one: its material is a single `flat` pass, whose fragment shader is
@@ -981,7 +981,8 @@ fn static_solid<'a>(
 ) -> Option<StaticImage<'a>> {
     let path = object.image.as_deref()?;
     let shape = path == model::SHAPE_QUAD;
-    let solid = if shape {
+    let bare = shape || path == super::light::HAZE;
+    let solid = if bare {
         true
     } else if archive.contains(path) {
         let bytes = archive.read(path).ok()?;
@@ -1003,7 +1004,7 @@ fn static_solid<'a>(
     let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
 
     let solid = |width: u32, height: u32| {
-        if shape {
+        if bare {
             return RgbaImage::new(width, height);
         }
         let mut image = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));

@@ -2727,7 +2727,7 @@ mean went from 33.8 to 34.6 dB, 20 scenes up by more than .3 and 6 down; the thr
 Cook-Torrance surface seen from straight ahead with the material's normal map. A lamp's strength is colour x intensity x
 radius squared / distance squared: in this generation of WE's shaders nothing ends at the radius. A spot shines along its own x axis, and
 `innercone` and `outercone` are half angles. Its `intensity` may be scripted. Only `genericimage2` and `3` are done, as nothing
-installed lights a `genericimage4`. The reflection such a material may ask for is not drawn, nor the haze of `castvolumetrics`
+installed lights a `genericimage4`. The reflection such a material may ask for is not drawn; the haze of `castvolumetrics` came with §4.49
 (3287715210, 3465215190).
 
 **Still open.** 2862539849's credits fade about a second later than WE's. `fluidsimulation`'s `swap` came with §4.48.
@@ -2886,12 +2886,28 @@ for its first second and then goes its own way: it depends on the frame rate, an
 **Scripts** can now ask `getTransformMatrix`, set `horizontalalign` and `verticalalign` on a text, and make a layer let clicks through (`solid`). The
 scripts that still fail here (3047405322, 3219908811, 3326873240, 3470764447, 3819548334) are broken in themselves: WE's log has
 the same errors.
-Missing: `emitParticles` (3497488774's petals at a click).
 
 Not matched, and in no scene here: an image whose material is a `genericimage2` without `version` ignores the layer's colour and alpha, and `brightness` does
 nothing outside HDR.
 
 Not measured: the particles' defaults above, what a hidden sound layer does, and sound with more than one speaker pair. Hearing and playing are Windows' alone so far.
+
+### 4.49 The air around a lamp, and particles on request (2026-12-30)
+
+**`castvolumetrics`.** A point lamp lights a ball of air as wide as its `radius` (`light::haze`, `haze.frag.glsl`). Two scenes here have one. Read
+off three scenes of 18 lamps, each with one setting changed; ours are within one level of WE's in all, HDR or not:
+
+- With `u` the distance from the lamp over its radius and `h = sqrt(1 - u²)`, the light is `intensity * colour * 0.125 * (1 - exp(-density * h))`
+  times the mean of `(1 - r)^volumetricsexponent` along the line of sight. A light of `E` covers what is beneath by `1 - exp(-E)`.
+- The mean is over 8 places, 48 for a lamp with `castshadow`. That is visible: the few come out a tenth brighter.
+- It lies in the lamp's place among the layers, over those before it and under those after. The lamp's `z` and its `exponent` change nothing.
+- `intensity` can be keyframed (3465215190's lightning) or scripted.
+
+3287715210 goes from 36.8 to 37.2 dB and its colours from 0.34 levels off to 0.15; 3465215190 from 35.1 to 36.0, and 0.68 to 0.18.
+No scene here has a spot lamp's haze, and it is not drawn. Neither is a shadow in the air: images cast none.
+
+**`emitParticles(n)`** (3497488774's petals at a click) has every emitter of the system bring out `n` more at once, or one for anything but a whole number,
+as far as `maxcount` has room. The object's `count` and `rate` do not matter. Twelve cases recorded, and all twelve counts are WE's.
 
 ## 5. The `common.h` problem
 
