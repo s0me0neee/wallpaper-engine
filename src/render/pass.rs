@@ -671,7 +671,7 @@ pub fn copy_region(
     region: &Target,
     source: glow::Texture,
     source_size: (u32, u32),
-    rect: (i32, i32, i32, i32),
+    rect: Area,
     roll: f32,
     straighten: bool,
 ) {
@@ -687,7 +687,7 @@ pub fn ink_region(gl: &glow::Context, copier: &RegionCopy, region: &Target, glyp
         gl.blend_equation(glow::FUNC_ADD);
         gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::SRC_ALPHA, glow::ZERO);
     }
-    draw_region(gl, copier, region, glyphs, (1, 1), (0, 0, 1, 1), 0.0, false, alpha);
+    draw_region(gl, copier, region, glyphs, (1, 1), (0.0, 0.0, 1.0, 1.0), 0.0, false, alpha);
     unsafe { gl.disable(glow::BLEND) };
 }
 
@@ -698,13 +698,13 @@ fn draw_region(
     region: &Target,
     source: glow::Texture,
     source_size: (u32, u32),
-    (left, top, width, height): (i32, i32, i32, i32),
+    (left, top, width, height): Area,
     roll: f32,
     straighten: bool,
     alpha: f32,
 ) {
     #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near f32's 2^24 exact range")]
-    let (rect, source_size) = ([left as f32, top as f32, width as f32, height as f32], [source_size.0 as f32, source_size.1 as f32]);
+    let (rect, source_size) = ([left, top, width, height], [source_size.0 as f32, source_size.1 as f32]);
 
     #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
     let (target_w, target_h) = (region.width as i32, region.height as i32);
@@ -756,9 +756,7 @@ pub struct LayerCompositor {
 /// `u_Rect` is the same `(left, top, width, height)` the viewport took before,
 /// and at zero roll this reproduces it exactly: the corner at texcoord (s, t)
 /// lands at `(left + s·w, top + t·h)`, which is what `glViewport` did.
-/// `v_Backdrop` stays in the *unrotated* rect so the copied backdrop still
-/// lines up; a rolled corner reaching outside it clamps, which is a pixel or
-/// two at the angles the corpus uses.
+/// `v_Backdrop` is the place on the target itself, which the backdrop is a copy of.
 ///
 /// A positive roll turns counter-clockwise on screen, as in WE's y-up scene space: `local` is in y-down
 /// pixels, hence the signs. 3470764447's text group, scripted to −15°, leans clockwise in WE (plan.md §4.34).
@@ -766,7 +764,6 @@ const COMPOSITE_VERTEX: &str = "#version 330 core\n\
     layout(location = 0) in vec3 a_Position;\n\
     layout(location = 1) in vec2 a_TexCoord;\n\
     uniform vec4 u_Rect;\n\
-    uniform vec4 u_BackdropRect;\n\
     uniform vec2 u_Target;\n\
     uniform vec2 u_Roll;\n\
     out vec2 v_TexCoord;\n\
@@ -777,13 +774,14 @@ const COMPOSITE_VERTEX: &str = "#version 330 core\n\
                            -local.x * u_Roll.y + local.y * u_Roll.x);\n\
         vec2 pixel = u_Rect.xy + u_Rect.zw * 0.5 + rolled;\n\
         v_TexCoord = a_TexCoord;\n\
-        v_Backdrop = (pixel - u_BackdropRect.xy) / u_BackdropRect.zw;\n\
+        v_Backdrop = pixel / u_Target;\n\
         gl_Position = vec4(pixel / u_Target * 2.0 - 1.0, 0.0, 1.0);\n\
     }\n";
 
-/// The rectangle a blend-mode layer's backdrop has to be copied out of, and the
-/// one `v_Backdrop` is measured against — they must be the same rectangle or the
-/// blend reads the wrong pixel.
+/// `(left, top, width, height)` in pixels from the top left, to a fraction of one.
+pub type Area = (f32, f32, f32, f32);
+
+/// The pixels of the frame a blend-mode layer reads, which are copied out before it is drawn.
 ///
 /// It is *not* the layer's own rect. A rolled quad reaches outside it: the layer
 /// is drawn by rotating its rect about its own centre, so the corners swing out
@@ -797,17 +795,15 @@ const COMPOSITE_VERTEX: &str = "#version 330 core\n\
 /// and a layer's rect can be much larger than the frame — clipping keeps that
 /// same layer's backdrop from being a 19-megatexel copy of a 8-megatexel canvas.
 pub fn backdrop_rect(
-    (left, top, width, height): (i32, i32, i32, i32),
+    (left, top, width, height): Area,
     roll: f32,
     (canvas_width, canvas_height): (u32, u32),
 ) -> (i32, i32, i32, i32) {
-    #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
-    let (half_w, half_h) = (width as f32 / 2.0, height as f32 / 2.0);
+    let (half_w, half_h) = (width / 2.0, height / 2.0);
     // Half-extent of the rotated rect's own bounding box, the standard form.
     let (cos, sin) = (roll.cos().abs(), roll.sin().abs());
     let (bound_w, bound_h) = (half_w * cos + half_h * sin, half_w * sin + half_h * cos);
-    #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
-    let (centre_x, centre_y) = (left as f32 + half_w, top as f32 + half_h);
+    let (centre_x, centre_y) = (left + half_w, top + half_h);
 
     #[expect(
         clippy::cast_possible_truncation,
@@ -912,6 +908,17 @@ pub fn copy_target(gl: &glow::Context, from: &Target, to: &Target) {
     }
 }
 
+/// Copy the pixels of `from` in `(left, top, width, height)` to the same place in `to`, a target of its size and format.
+pub fn copy_area(gl: &glow::Context, from: &Target, to: &Target, (left, top, width, height): (i32, i32, i32, i32)) {
+    let (right, bottom) = (left + width, top + height);
+    unsafe {
+        gl.bind_framebuffer(glow::READ_FRAMEBUFFER, Some(from.framebuffer));
+        gl.bind_framebuffer(glow::DRAW_FRAMEBUFFER, Some(to.framebuffer));
+        gl.blit_framebuffer(left, top, right, bottom, left, top, right, bottom, glow::COLOR_BUFFER_BIT, glow::NEAREST);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+    }
+}
+
 /// Fill `target` with a solid colour (the scene background) before any layer
 /// is composited onto it.
 pub fn clear_target(gl: &glow::Context, target: &Target, color: [f32; 4]) {
@@ -950,8 +957,7 @@ pub fn clear_scissor(gl: &glow::Context) {
 /// `compose::blit` uses on the CPU.
 /// Composite a layer with `scene.json`'s `colorBlendMode` applied
 /// against `backdrop` — the frame beneath this layer, already copied out of
-/// `target` over `backdrop_area`, which must be the rectangle `backdrop_rect`
-/// returns for this layer and not the layer's own rect. Mode 0 ignores the
+/// `target` over the rectangle `backdrop_rect` returns for this layer. Mode 0 ignores the
 /// backdrop entirely and takes the fixed-function path, which is every layer in
 /// the corpus but four.
 #[expect(clippy::too_many_arguments, reason = "one layer's full composite state")]
@@ -960,8 +966,7 @@ pub fn composite_layer_blended(
     compositor: &LayerCompositor,
     target: &Target,
     texture: glow::Texture,
-    (left, top, width, height): (i32, i32, i32, i32),
-    backdrop_area: (i32, i32, i32, i32),
+    (left, top, width, height): Area,
     additive: bool,
     mode: i32,
     backdrop: Option<glow::Texture>,
@@ -1005,22 +1010,11 @@ pub fn composite_layer_blended(
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Mode") {
             gl.uniform_1_i32(Some(&location), if blended { mode } else { 0 });
         }
-        #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
-        let rect = [left as f32, top as f32, width as f32, height as f32];
+        let rect = [left, top, width, height];
         #[expect(clippy::cast_precision_loss, reason = "canvas dimensions, nowhere near 2^24")]
         let size = [target.width as f32, target.height as f32];
-        #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
-        let backdrop_rect = [
-            backdrop_area.0 as f32,
-            backdrop_area.1 as f32,
-            backdrop_area.2 as f32,
-            backdrop_area.3 as f32,
-        ];
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Rect") {
             gl.uniform_4_f32_slice(Some(&location), &rect);
-        }
-        if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_BackdropRect") {
-            gl.uniform_4_f32_slice(Some(&location), &backdrop_rect);
         }
         if let Some(location) = gl.get_uniform_location(compositor.program.handle, "u_Target") {
             gl.uniform_2_f32_slice(Some(&location), &size);

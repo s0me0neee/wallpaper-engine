@@ -170,6 +170,8 @@ pub struct StaticImage<'a> {
     pub image: RgbaImage,
     pub left: i64,
     pub top: i64,
+    /// Where the layer lands to a fraction of a pixel, as `(left, top, width, height)`, for `simulate` to draw it there.
+    pub place: (f32, f32, f32, f32),
     pub blend: Blend,
     /// Set when this object *is* a puppet but its mesh failed to load, so it
     /// fell back to the flat texture — surfaced as an omission by `animate`.
@@ -878,6 +880,8 @@ fn static_composition<'a>(
         image: RgbaImage::new(width, height),
         left,
         top,
+        // Whole pixels: it shows the frame beneath, which anything between them would blur.
+        place: whole_place((left, top), (width, height)),
         blend: Blend::Over,
         warp_error: None,
         composition: true,
@@ -915,6 +919,8 @@ fn static_text<'a>(
     let drawn = text::render(archive, assets, object, &frame)?;
     Ok(StaticImage {
         object,
+        // Its glyphs are at their fractions of a pixel already.
+        place: whole_place((drawn.left, drawn.top), drawn.image.dimensions()),
         image: drawn.image,
         left: drawn.left,
         top: drawn.top,
@@ -989,6 +995,7 @@ fn static_solid<'a>(
         image: solid(width, height),
         left: round_to_i64(rect_left),
         top: round_to_i64(rect_top),
+        place: (rect_left, rect_top, extent_x * canvas.scale, extent_y * canvas.scale),
         blend: if shape { Blend::Add } else { Blend::Over },
         warp_error: None,
         composition: false,
@@ -1139,8 +1146,11 @@ fn to_pixel_size(width: f32, height: f32) -> (u32, u32) {
     clippy::cast_precision_loss,
     reason = "texture sides of at most a few thousand texels, and channels rounded within a byte"
 )]
-fn minified(texture: RgbaImage, width: u32, height: u32) -> RgbaImage {
-    let shrink = (texture.width() as f32 / width as f32).max(texture.height() as f32 / height as f32).max(1.0);
+///
+/// `from` is where the texture's corner lies from the raster's and `across` how large it is there, in pixels; the raster is
+/// `(width, height)` of them.
+fn minified(texture: RgbaImage, from: (f32, f32), across: (f32, f32), (width, height): (u32, u32)) -> RgbaImage {
+    let shrink = (texture.width() as f32 / across.0).max(texture.height() as f32 / across.1).max(1.0);
     let level = shrink.log2();
     let mut fine = texture;
     for _ in 0..level as u32 {
@@ -1150,9 +1160,9 @@ fn minified(texture: RgbaImage, width: u32, height: u32) -> RgbaImage {
     let coarse = (mix > 0.0).then(|| halved(&fine));
     let mut out = RgbaImage::new(width, height);
     out.par_chunks_exact_mut(width as usize * 4).enumerate().for_each(|(y, row)| {
-        let v = (y as f32 + 0.5) / height as f32;
+        let v = (y as f32 + 0.5 - from.1) / across.1;
         for (x, pixel) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-            let u = (x as f32 + 0.5) / width as f32;
+            let u = (x as f32 + 0.5 - from.0) / across.0;
             let mut texel = linear_texel(&fine, u, v);
             if let Some(coarse) = &coarse {
                 texel = texel.lerp(linear_texel(coarse, u, v), mix);
@@ -1203,13 +1213,41 @@ fn scaled_tinted(object: &Object, texture: RgbaImage, pixel_width: u32, pixel_he
     let mut image = if texture.width() == pixel_width && texture.height() == pixel_height {
         texture
     } else if texture.width() >= pixel_width && texture.height() >= pixel_height {
-        minified(texture, pixel_width, pixel_height)
+        #[expect(clippy::cast_precision_loss, reason = "layer sides of at most a few thousand px")]
+        let across = (pixel_width as f32, pixel_height as f32);
+        minified(texture, (0.0, 0.0), across, (pixel_width, pixel_height))
     } else {
         // Triangle, not Lanczos: WE samples linearly, and its frames are that soft.
         imageops::resize(&texture, pixel_width, pixel_height, imageops::FilterType::Triangle)
     };
     apply_tint(&mut image, object.color, object.brightness, object.alpha);
     image
+}
+
+/// `scaled_tinted` for a layer that stays at `place`: just the pixels whose middles it covers, each with what the texture has
+/// there, and where the first of them is. As sharp as the GPU draws the texture itself, where a raster drawn between pixels
+/// would be blurred once more.
+fn placed_tinted(object: &Object, texture: RgbaImage, (left, top, width, height): (f32, f32, f32, f32)) -> (RgbaImage, i64, i64) {
+    let first = |from: f32| round_to_i64((from - 0.5).ceil());
+    #[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
+    let side = |from: f32, across: f32| {
+        let count = u32::try_from(first(from + across) - first(from)).unwrap_or(0).max(1);
+        (count, from - first(from) as f32)
+    };
+    let ((columns, from_x), (rows, from_y)) = (side(left, width), side(top, height));
+    let mut image = if from_x.abs().max(from_y.abs()) < 0.02 && texture.dimensions() == (columns, rows) {
+        texture
+    } else {
+        minified(texture, (from_x, from_y), (width.max(1e-3), height.max(1e-3)), (columns, rows))
+    };
+    apply_tint(&mut image, object.color, object.brightness, object.alpha);
+    (image, first(left), first(top))
+}
+
+/// `StaticImage::place` of a raster on whole pixels.
+#[expect(clippy::cast_precision_loss, reason = "canvas coordinates, nowhere near 2^24")]
+pub fn whole_place((left, top): (i64, i64), (width, height): (u32, u32)) -> (f32, f32, f32, f32) {
+    (left as f32, top as f32, width as f32, height as f32)
 }
 
 /// A wallpaper canvas is at most a few tens of thousands of pixels wide.
@@ -1270,12 +1308,22 @@ fn static_image_or_puppet<'a>(
             (scaled_tinted(object, texture.clone(), width, height), effect_scale)
         },
     );
-    let image = scaled_tinted(object, texture, pixel_width, pixel_height);
+    let place = (rect_left, rect_top, extent_x * canvas.scale, extent_y * canvas.scale);
+    // Anything that will be drawn over again, or turned, is drawn from a raster of the whole picture.
+    let plain = model::visible_effects(object).next().is_none() && object.sheet.is_none() && video.is_none();
+    let (image, left, top, place) = if plain && anchor.roll == 0.0 && flips(anchor) == (false, false) {
+        let (image, left, top) = placed_tinted(object, texture, place);
+        let place = whole_place((left, top), image.dimensions());
+        (image, left, top, place)
+    } else {
+        (scaled_tinted(object, texture, pixel_width, pixel_height), round_to_i64(rect_left), round_to_i64(rect_top), place)
+    };
     Ok(Some(StaticItem::Image(StaticImage {
         object,
         image,
-        left: round_to_i64(rect_left),
-        top: round_to_i64(rect_top),
+        left,
+        top,
+        place,
         blend,
         warp_error,
         composition: false,
@@ -1444,9 +1492,13 @@ pub fn warp_frame(item: &StaticPuppet, time: f32) -> (RgbaImage, i64, i64) {
     let mut image = Warp::of(item, time).raster(&item.texture);
     apply_tint(&mut image, item.object.color, item.object.brightness, item.object.alpha);
 
-    let left = round_to_i64(item.rect_left - item.margin.0 * item.rect_px.0);
-    let top = round_to_i64(item.rect_top - item.margin.1 * item.rect_px.1);
-    (image, left, top)
+    let (left, top) = warp_corner(item);
+    (image, round_to_i64(left), round_to_i64(top))
+}
+
+/// The top left of a warped raster, margin and all, on the canvas.
+fn warp_corner(item: &StaticPuppet) -> (f32, f32) {
+    (item.rect_left - item.margin.0 * item.rect_px.0, item.rect_top - item.margin.1 * item.rect_px.1)
 }
 
 /// What a puppet's effect chain runs over, if it has effects, and its texel scale: the flat, tinted texture, filling the layer's
@@ -1465,7 +1517,8 @@ pub fn chain_base(item: &StaticPuppet) -> Option<(RgbaImage, (f32, f32))> {
 /// A puppet's mesh deformed at one time, for the GPU to draw instead of `warp_frame` rasterizing it.
 pub struct WarpMesh {
     /// Each vertex's `(x, y)` in output pixels from the top-left, mirrored as `warp_frame` mirrors; the
-    /// output's size and place on the canvas are `warp_frame`'s, which never change frame to frame.
+    /// output's size and place on the canvas are `warp_frame`'s, which never change frame to frame, and the
+    /// mesh is where it belongs to a fraction of its whole pixels.
     pub positions: Vec<f32>,
     /// Each vertex's opacity, when a clip playing fades some bone (`puppet::vertex_alphas`).
     pub alphas: Option<Vec<f32>>,
@@ -1480,15 +1533,16 @@ pub fn warp_mesh(item: &StaticPuppet, clips: &[ClipPose]) -> WarpMesh {
     let (u_slope, u_intercept, v_slope, v_intercept) =
         puppet::rect_map(&item.puppet, item.object.size.map(|size| (size.x, size.y)));
     let (rect_px, margin) = (item.rect_px, item.margin);
-    let (out_w, out_h) = ((rect_px.0 * (1.0 + 2.0 * margin.0)).ceil(), (rect_px.1 * (1.0 + 2.0 * margin.1)).ceil());
-    // `mirror` flips pixel `p` to `side - 1 - p`, which moves a pixel centre `x` to `side - x`.
+    let (across, down) = (rect_px.0 * (1.0 + 2.0 * margin.0), rect_px.1 * (1.0 + 2.0 * margin.1));
+    let (left, top) = warp_corner(item);
+    let (from_x, from_y) = (left - left.round(), top - top.round());
     let flip = item.flip;
     let mut positions = Vec::with_capacity(deformed.len() * 2);
     for &(x, y) in &deformed {
         let px = (margin.0 + u_slope * x + u_intercept) * rect_px.0;
         let py = (margin.1 + v_slope * y + v_intercept) * rect_px.1;
-        positions.push(if flip.0 { out_w - px } else { px });
-        positions.push(if flip.1 { out_h - py } else { py });
+        positions.push(from_x + if flip.0 { across - px } else { px });
+        positions.push(from_y + if flip.1 { down - py } else { py });
     }
     let object = item.object;
     let tint = [object.color.x, object.color.y, object.color.z].map(|channel| (channel * object.brightness).max(0.0));
@@ -2448,12 +2502,25 @@ mod tests {
     fn a_texture_shrinks_by_averaging_without_moving() {
         // Alternate black and white columns: half size is flat grey, and a third keeps its place about the middle.
         let stripes = RgbaImage::from_fn(12, 12, |x, _| Rgba([if x % 2 == 0 { 0 } else { 255 }; 4]));
-        assert!(super::minified(stripes, 6, 6).pixels().all(|pixel| pixel.0 == [128; 4]));
+        assert!(super::minified(stripes, (0.0, 0.0), (6.0, 6.0), (6, 6)).pixels().all(|pixel| pixel.0 == [128; 4]));
         let step = RgbaImage::from_fn(12, 12, |x, _| Rgba([if x < 6 { 0 } else { 255 }; 4]));
-        let shrunk = super::minified(step, 4, 4);
+        let shrunk = super::minified(step, (0.0, 0.0), (4.0, 4.0), (4, 4));
         let row: Vec<u8> = (0..4).map(|x| shrunk.get_pixel(x, 1).0[0]).collect();
         assert!(row[1].abs_diff(255 - row[2]) <= 1, "{row:?}");
         assert!(row[0] == 0 && row[3] == 255, "{row:?}");
+    }
+
+    /// 3749558337's picture is 2162 units tall on a canvas of 2160: at half size half a pixel hangs over each edge.
+    #[test]
+    fn a_picture_lands_between_pixels() {
+        let object: Object = crate::json::from_slice(b"{}").unwrap();
+        // Black to white by 20 a pixel: half a pixel up, every row is 10 brighter.
+        let ramp = RgbaImage::from_fn(4, 10, |_, y| Rgba([u8::try_from(y * 20).unwrap(), 0, 0, 255]));
+        let (image, left, top) = super::placed_tinted(&object, ramp.clone(), (3.0, -0.5, 4.0, 10.0));
+        assert_eq!((left, top, image.dimensions()), (3, -1, (4, 10)));
+        assert_eq!((1..9).map(|y| image.get_pixel(0, y).0[0]).collect::<Vec<_>>(), [10, 30, 50, 70, 90, 110, 130, 150]);
+        let (whole, _, top) = super::placed_tinted(&object, ramp.clone(), (3.0, 2.0, 4.0, 10.0));
+        assert!(whole == ramp && top == 2, "one on whole pixels is itself");
     }
 
     #[test]

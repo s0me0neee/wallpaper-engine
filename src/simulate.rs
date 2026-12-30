@@ -219,7 +219,7 @@ fn plain_tracks(object: &model::Object) -> impl Iterator<Item = (usize, &model::
 /// Where and how strongly a layer lands this frame.
 #[derive(Clone, Copy)]
 struct Placement {
-    rect: (i32, i32, i32, i32),
+    rect: pass::Area,
     roll: f32,
     alpha: f32,
 }
@@ -555,14 +555,13 @@ struct LiveLayer {
     /// `Puppet` / `Particle`. `None` for `ParticleGpu`, whose pixels are drawn
     /// straight into the shared particle target and never leave the GPU.
     textures: Option<LayerTextures>,
-    /// Placement on the canvas — `(left, top, width, height)` in pixels,
+    /// Placement on the canvas — `(left, top, width, height)` in pixels and parts of them,
     /// measured from the top-left. Re-derived each frame for `Puppet`.
-    rect: (i32, i32, i32, i32),
+    rect: pass::Area,
     /// `scene.json`'s `colorBlendMode`, and the scratch target the frame
     /// beneath this layer is copied into so the compositor can blend against
     /// it. Both are inert at mode 0, which is every corpus layer but four.
     blend_mode: i32,
-    backdrop: Option<pass::Target>,
     /// Roll about the layer's own centre, in radians. Zero for a particle
     /// layer: its rect is the whole canvas, so rolling the quad would swing
     /// the entire field about the canvas centre instead of about the emitter —
@@ -620,9 +619,12 @@ fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: co
         && layer.emitter.is_none()
     {
         let (x, y) = camera.shift(time, view.px_per_unit);
-        #[expect(clippy::cast_possible_truncation, reason = "a shake of a few dozen pixels")]
-        let (x, y) = (x.round() as i32, y.round() as i32);
         place.rect = (place.rect.0 + x, place.rect.1 + y, place.rect.2, place.rect.3);
+    }
+    // One that shows the frame beneath reads it and draws it back: between pixels, each softened 3490034653 once more.
+    if matches!(layer.kind, LiveKind::Composition { .. }) {
+        let (left, top, width, height) = place.rect;
+        place.rect = (left.round(), top.round(), width.round().max(1.0), height.round().max(1.0));
     }
     place
 }
@@ -645,20 +647,12 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
     }
     let ratio = |now: f32, base: f32| if base.abs() > 1e-6 { (now / base).abs() } else { 1.0 };
     let (left, top, width, height) = layer.rect;
-    #[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand pixels")]
-    let (center_x, center_y) = (left as f32 + width as f32 / 2.0, top as f32 + height as f32 / 2.0);
+    let (center_x, center_y) = (left + width / 2.0, top + height / 2.0);
     let scale = (ratio(now.scale.x, base.scale.x), ratio(now.scale.y, base.scale.y));
     let (center_x, center_y) = view.follow((center_x, center_y), base, now, scale);
-    #[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand pixels")]
-    let (new_width, new_height) = (width as f32 * scale.0, height as f32 * scale.1);
-    #[expect(clippy::cast_possible_truncation, reason = "rounded pixel coordinates on a canvas")]
-    let rect = (
-        (center_x - new_width / 2.0).round() as i32,
-        (center_y - new_height / 2.0).round() as i32,
-        new_width.round().max(1.0) as i32,
-        new_height.round().max(1.0) as i32,
-    );
-    place.rect = rect;
+    // Not rounded to whole pixels: WE does not, and a slow layer would go in steps.
+    let (new_width, new_height) = ((width * scale.0).max(1.0), (height * scale.1).max(1.0));
+    place.rect = (center_x - new_width / 2.0, center_y - new_height / 2.0, new_width, new_height);
     // Scaled to nothing, it draws nothing: the rectangle's one-pixel floor left a tick where 3438699689's seconds bar
     // is empty.
     if now.scale.x.abs().min(now.scale.y.abs()) < 1e-6 {
@@ -937,6 +931,8 @@ struct State {
     roots: Vec<usize>,
     /// One canvas-sized target per level of nested compositions, for stacking their children into.
     groups: Vec<pass::Target>,
+    /// A copy of the frame beneath the layer being drawn, for those with a `colorBlendMode`.
+    backdrop: Option<pass::Target>,
     /// Indices of the layers another chain samples, each after whatever it samples in turn.
     sampled_order: Vec<usize>,
     /// Rolling frame counter and per-phase timings for the once-a-second line.
@@ -954,13 +950,6 @@ fn mark(state: &State, label: impl FnOnce() -> String) {
     if let Some(timers) = &state.timers {
         timer::mark(&state.gl, &mut timers.borrow_mut(), label());
     }
-}
-
-/// `(left, top, width, height)` in canvas pixels for an image placed with its
-/// top-left at `(left, top)`.
-#[expect(clippy::cast_possible_truncation, clippy::cast_possible_wrap, reason = "wallpaper canvas coords and sizes are nowhere near i32::MAX")]
-fn rect_of(left: i64, top: i64, image: &RgbaImage) -> (i32, i32, i32, i32) {
-    (left as i32, top as i32, image.width() as i32, image.height() as i32)
 }
 
 /// The resolution to render this canvas at, or `None` to keep it as authored.
@@ -1226,6 +1215,8 @@ impl App<'_> {
         let groups = (0..nesting)
             .map(|_| pass::Target::with_format(&gl, width, height, format).context("allocating a composition's target"))
             .collect::<Result<Vec<_>>>()?;
+        let blended = layers.iter().any(|layer| layer.blend_mode != 0);
+        let backdrop = blended.then(|| pass::Target::with_format(&gl, width, height, format)).transpose()?;
         let particles = compile_particles(&gl, &layers, (width, height), particle_scale, format)?;
         for note in &omissions {
             println!("  not simulated: {note}");
@@ -1265,6 +1256,7 @@ impl App<'_> {
             layers,
             roots,
             groups,
+            backdrop,
             sampled_order,
             frames_since: FrameStats::new(),
             frames_drawn: 0,
@@ -1293,13 +1285,13 @@ impl App<'_> {
         let systems = static_scene.items.iter().filter(|item| matches!(item, StaticItem::Particle(_))).count();
         let sim_scale = particle_sim_scale((static_scene.width, static_scene.height), systems);
         let gpu_scale = particle_gpu_scale((static_scene.width, static_scene.height), systems);
-        let full_rect = (0, 0, static_scene.width.cast_signed(), static_scene.height.cast_signed());
+        let full_rect = compose::whole_place((0, 0), (static_scene.width, static_scene.height));
 
         for (index, item) in static_scene.items.iter().enumerate() {
             // `image` is the layer's t=0 pixels, which a chain compiles against
             // and a texture ring is sized from. A GPU particle layer has
-            // neither, so it carries only the size its backdrop would need.
-            let (image, size, rect, blend, mut kind, object, texel_scale) = match item {
+            // neither.
+            let (image, rect, blend, mut kind, object, texel_scale) = match item {
                 StaticItem::Image(layer) => {
                     note_warp_error(&mut omissions, layer);
                     let kind = match &layer.object.sheet {
@@ -1307,18 +1299,17 @@ impl App<'_> {
                         None => image_kind(gl, archive, assets, layer, scene)?,
                     };
                     let (image, texel_scale) = chain_image(layer, &kind);
-                    let rect = rect_of(layer.left, layer.top, &layer.image);
-                    (Some(image.clone()), layer.image.dimensions(), rect, layer.blend, kind, layer.object, texel_scale)
+                    (Some(image.clone()), layer.place, layer.blend, kind, layer.object, texel_scale)
                 }
                 StaticItem::Puppet(puppet) => {
                     omissions.retain(|note| {
                         *note != format!("{}: keyframe animation not applied", model::label(puppet.object))
                     });
                     let (image, left, top) = compose::warp_frame(puppet, 0.0);
-                    let (rect, size) = (rect_of(left, top, &image), image.dimensions());
-                    let skin = Box::new(skin::build(gl, &puppet.puppet, &puppet.texture, size)?);
+                    let rect = compose::whole_place((left, top), image.dimensions());
+                    let skin = Box::new(skin::build(gl, &puppet.puppet, &puppet.texture, image.dimensions())?);
                     let kind = LiveKind::Puppet { item: index, skin };
-                    (Some(image), size, rect, puppet.blend, kind, puppet.object, puppet.texel_scale)
+                    (Some(image), rect, puppet.blend, kind, puppet.object, puppet.texel_scale)
                 }
                 // Effects are what decides the path: a chain wants a
                 // straight-alpha texture of a fixed size, which is not what the
@@ -1329,16 +1320,15 @@ impl App<'_> {
                     // system on a layer of its own before it meets the frame.
                     let layered = system.object.color_blend_mode != 0 || alpha_track(system.object).is_some();
                     let kind = gpu_particle(gl, archive, assets, system, gpu_scale, layered, static_scene.hdr)?;
-                    (None, (static_scene.width, static_scene.height), full_rect, system.blend, kind, system.object, (1.0, 1.0))
+                    (None, full_rect, system.blend, kind, system.object, (1.0, 1.0))
                 }
                 StaticItem::Model(item) => {
                     let (blend, kind) = (item.mesh.surface.blend, live_model(gl, item)?);
-                    (None, (static_scene.width, static_scene.height), full_rect, blend, kind, item.object, (1.0, 1.0))
+                    (None, full_rect, blend, kind, item.object, (1.0, 1.0))
                 }
                 StaticItem::Particle(system) => {
                     let (image, kind) = live_particle(archive, assets, system, sim_scale)?;
-                    let size = image.dimensions();
-                    (Some(image), size, full_rect, system.blend, kind, system.object, (1.0, 1.0))
+                    (Some(image), full_rect, system.blend, kind, system.object, (1.0, 1.0))
                 }
             };
 
@@ -1363,7 +1353,7 @@ impl App<'_> {
 
             let object_index = scene.objects.iter().position(|candidate| std::ptr::eq(candidate, object)).unwrap_or(0);
 
-            let (rect, size) = spread_rect(rect, size, chain.as_ref().map_or(1.0, |chain| chain.spread));
+            let rect = spread_rect(rect, chain.as_ref().map_or(1.0, |chain| chain.spread));
             let image = if chain.is_none() { drawn_image(item, image) } else { image };
             let textures = layer_textures(gl, image.as_ref(), &mut kind)?;
             let camera = shake.map(|shake| LayerShake::of(shake, &gains, object_index));
@@ -1387,7 +1377,6 @@ impl App<'_> {
                 textures,
                 rect,
                 blend_mode: object.color_blend_mode,
-                backdrop: blend_backdrop(gl, object, size, (static_scene.width, static_scene.height))?,
                 roll: item_roll(item),
                 flip: if let StaticItem::Image(layer) = item { layer.flip } else { (false, false) },
                 alpha_track: alpha_track(object),
@@ -1423,22 +1412,10 @@ fn note_warp_error(omissions: &mut [String], layer: &compose::StaticImage) {
     }
 }
 
-/// A layer's rectangle and pixel size grown about its centre, for a chain whose output reaches past them.
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    clippy::cast_precision_loss,
-    reason = "layer rects are a few thousand pixels"
-)]
-fn spread_rect(rect: (i32, i32, i32, i32), size: (u32, u32), spread: f32) -> ((i32, i32, i32, i32), (u32, u32)) {
-    if (spread - 1.0).abs() < 1e-6 {
-        return (rect, size);
-    }
-    let (left, top, width, height) = rect;
-    let grown = |side: i32| (side as f32 * spread).round() as i32;
-    let (wide, high) = (grown(width), grown(height));
-    let grown = |side: u32| (side as f32 * spread).round() as u32;
-    ((left - (wide - width) / 2, top - (high - height) / 2, wide, high), (grown(size.0), grown(size.1)))
+/// A layer's rectangle grown about its centre, for a chain whose output reaches past it.
+fn spread_rect((left, top, width, height): pass::Area, spread: f32) -> pass::Area {
+    let (wide, high) = (width * spread, height * spread);
+    (left - (wide - width) / 2.0, top - (high - height) / 2.0, wide, high)
 }
 
 /// How many still layers carry an image of another size for their chain (`StaticImage::effect`).
@@ -1681,19 +1658,8 @@ fn apply_camera(state: &State) {
     let (full_w, full_h) = (width as f32, height as f32);
     let (view_w, view_h) = (full_w / camera.zoom, full_h / camera.zoom);
 
-    #[expect(
-        clippy::cast_possible_truncation,
-        reason = "a fraction of the canvas, which is a few thousand pixels"
-    )]
-    let window = (
-        ((full_w - view_w) / 2.0).round() as i32,
-        ((full_h - view_h) / 2.0).round() as i32,
-        view_w.round() as i32,
-        view_h.round() as i32,
-    );
-
-    #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
-    let whole = (0, 0, width as i32, height as i32);
+    let window = ((full_w - view_w) / 2.0, (full_h - view_h) / 2.0, view_w, view_h);
+    let whole = (0.0, 0.0, full_w, full_h);
     pass::copy_region(&state.gl, &state.region_copy, &camera.scratch, state.composite.texture, state.content_size, window, 0.0, false);
     pass::copy_region(
         &state.gl,
@@ -1709,7 +1675,7 @@ fn apply_camera(state: &State) {
 
 /// A layer's rectangle as its quad is drawn: from the far side back, along each axis it is mirrored on
 /// (`compose::StaticImage::flip`).
-fn mirrored((left, top, width, height): (i32, i32, i32, i32), (across, down): (bool, bool)) -> (i32, i32, i32, i32) {
+fn mirrored((left, top, width, height): pass::Area, (across, down): (bool, bool)) -> pass::Area {
     let (left, width) = if across { (left + width, -width) } else { (left, width) };
     let (top, height) = if down { (top + height, -height) } else { (top, height) };
     (left, top, width, height)
@@ -1731,18 +1697,9 @@ fn composite_one(
     // A blend-mode layer needs the frame beneath it readable, so lift that
     // rectangle out before overwriting it. The rectangle is the rolled quad's
     // own bounding box, not the layer rect — see `pass::backdrop_rect`.
-    let backdrop_area = pass::backdrop_rect(place.rect, place.roll, state.content_size);
-    if let Some(backdrop) = &layer.backdrop {
-        pass::copy_region(
-            &state.gl,
-            &state.region_copy,
-            backdrop,
-            target.texture,
-            state.content_size,
-            backdrop_area,
-            0.0,
-            false,
-        );
+    let backdrop = state.backdrop.as_ref().filter(|_| layer.blend_mode != 0);
+    if let Some(backdrop) = backdrop {
+        pass::copy_area(&state.gl, target, backdrop, pass::backdrop_rect(place.rect, place.roll, state.content_size));
     }
     pass::composite_layer_blended(
         &state.gl,
@@ -1750,10 +1707,9 @@ fn composite_one(
         target,
         source,
         mirrored(place.rect, layer.flip),
-        backdrop_area,
         layer.additive,
         layer.blend_mode,
-        layer.backdrop.as_ref().map(|target| target.texture),
+        backdrop.map(|target| target.texture),
         place.roll,
         (place.alpha, layer.gain),
         premultiplied,
@@ -1778,9 +1734,7 @@ fn composite_particles(
     let alpha = place.alpha;
     let behind = live.behind.as_ref().filter(|_| particles::refracts(sprites));
     if let Some(behind) = behind {
-        let (width, height) = state.content_size;
-        #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
-        let all = (0, 0, width as i32, height as i32);
+        let all = compose::whole_place((0, 0), state.content_size);
         pass::copy_region(&state.gl, &state.region_copy, behind, onto.texture, state.content_size, all, 0.0, false);
     }
     let behind = behind.map(|target| target.texture);
@@ -1837,32 +1791,11 @@ fn item_roll(item: &StaticItem) -> f32 {
     }
 }
 
-/// A scratch target for the frame beneath a `colorBlendMode` layer, or `None`
-/// when the layer composites plain alpha-over and needs no backdrop.
-fn blend_backdrop(
-    gl: &glow::Context,
-    object: &model::Object,
-    (width, height): (u32, u32),
-    canvas: (u32, u32),
-) -> Result<Option<pass::Target>> {
-    if object.color_blend_mode == 0 {
-        return Ok(None);
-    }
-    // Capped at the canvas: what gets copied in is `pass::backdrop_rect`, which
-    // is clipped to the canvas, so anything larger is resolution the copy can
-    // never fill. `scene_example8`'s layer 30 is 5877x3306 over a 3840x2160
-    // frame, and uncapped it allocated 19 megatexels to hold 8.
-    let (width, height) = (width.clamp(1, canvas.0.max(1)), height.clamp(1, canvas.1.max(1)));
-    let target = pass::Target::new(gl, width, height)
-        .with_context(|| format!("allocating {}'s backdrop", model::label(object)))?;
-    Ok(Some(target))
-}
-
 /// What a layer's per-frame CPU work produced, before the GL context gets it.
 enum Refreshed {
     /// Fresh pixels and where they sit: a redrawn text or video frame, or a particle system that still
     /// rasterizes on the CPU.
-    Image(RgbaImage, (i32, i32, i32, i32)),
+    Image(RgbaImage, pass::Area),
     /// A puppet's deformed mesh, for its skin to draw.
     Mesh(compose::WarpMesh),
     /// A video's next decoded frame, for its `yuv` converter to draw.
@@ -2007,9 +1940,8 @@ fn press_layers(scripted: &mut Scripted, state: &State, static_scene: &compose::
 
 /// The unit square about the origin as a rectangle of a scene laid out in space, which was prepared about the middle of
 /// the canvas, y down.
-#[expect(clippy::cast_precision_loss, reason = "layer rects are a few thousand units")]
-fn flat_place(rect: (i32, i32, i32, i32), (across, down): (u32, u32)) -> Mat4 {
-    let [left, top, width, height] = [rect.0, rect.1, rect.2, rect.3].map(|side| side as f32);
+#[expect(clippy::cast_precision_loss, reason = "a canvas of a few thousand units")]
+fn flat_place((left, top, width, height): pass::Area, (across, down): (u32, u32)) -> Mat4 {
     let middle = glam::Vec3::new(left + width / 2.0 - across as f32 / 2.0, down as f32 / 2.0 - top - height / 2.0, 0.0);
     Mat4::from_translation(middle) * Mat4::from_scale(glam::Vec3::new(width, height, 1.0))
 }
@@ -2020,8 +1952,8 @@ fn on_canvas(place: Placement, content: (u32, u32)) -> Mat4 {
     let half = glam::Vec3::new(content.0 as f32 / 2.0, content.1 as f32 / 2.0, 1.0);
     Mat4::from_scale(1.0 / half) * {
         let (left, top, width, height) = place.rect;
-        let middle = glam::Vec3::new(left as f32 + width as f32 / 2.0 - half.x, half.y - top as f32 - height as f32 / 2.0, 0.0);
-        Mat4::from_translation(middle) * Mat4::from_rotation_z(place.roll) * Mat4::from_scale(glam::Vec3::new(width as f32, height as f32, 1.0))
+        let middle = glam::Vec3::new(left + width / 2.0 - half.x, half.y - top - height / 2.0, 0.0);
+        Mat4::from_translation(middle) * Mat4::from_rotation_z(place.roll) * Mat4::from_scale(glam::Vec3::new(width, height, 1.0))
     }
 }
 
@@ -2209,8 +2141,7 @@ impl Stack<'_> {
             if *isolated {
                 pass::clear_target(gl, group, [0.0; 4]);
             } else {
-                #[expect(clippy::cast_possible_wrap, reason = "wallpaper canvases are nowhere near i32::MAX")]
-                let whole = (0, 0, group.width as i32, group.height as i32);
+                let whole = compose::whole_place((0, 0), (group.width, group.height));
                 pass::copy_region(gl, &state.region_copy, group, beneath.texture, state.content_size, whole, 0.0, false);
             }
             self.draw(members, group, depth + 1, finished)?;
@@ -2231,7 +2162,7 @@ fn ink(state: &State, layer: &LiveLayer, place: Placement, beneath: Option<&pass
     match beneath {
         Some(beneath) => {
             let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
-            let rect = mirrored(spread_rect(place.rect, (0, 0), 1.0 / spread).0, layer.flip);
+            let rect = mirrored(spread_rect(place.rect, 1.0 / spread), layer.flip);
             pass::copy_region(gl, &state.region_copy, region, beneath.texture, state.content_size, rect, place.roll, false);
         }
         None => pass::clear_target(gl, region, [0.0; 4]),
@@ -2602,11 +2533,10 @@ fn refresh_one(
             };
             let drawn = text::draw(style, wanted, frame);
             shown.clone_from(wanted);
-            let rect = rect_of(drawn.left, drawn.top, &drawn.image);
-            let image = drawn.effect.filter(|_| layer.chain.is_some()).map_or(drawn.image, |(image, _)| image);
+            let rect = compose::whole_place((drawn.left, drawn.top), drawn.image.dimensions());
+            let image = drawn.effect.map_or(drawn.image, |(image, _)| image);
             let spread = layer.chain.as_ref().map_or(1.0, |chain| chain.spread);
-            let (rect, _) = spread_rect(rect, image.dimensions(), spread);
-            Ok(Some(Refreshed::Image(image, rect)))
+            Ok(Some(Refreshed::Image(image, spread_rect(rect, spread))))
         }
         LiveKind::Video { video, gpu: Some(_), .. } => {
             let frame = video::next_frame(video, played).with_context(|| format!("playing {}'s video", layer.name))?;
@@ -2755,7 +2685,7 @@ fn report_layer_roster(layers: &[LiveLayer]) {
         let chain = if layer.chain.is_some() { "chain" } else { "     " };
         let (left, top, width, height) = layer.rect;
         println!(
-            "  [{index:2}] {kind:11} blend {:2} {chain} rect {left},{top} {width}x{height} roll {:.3}  {}",
+            "  [{index:2}] {kind:11} blend {:2} {chain} rect {left:.2},{top:.2} {width:.2}x{height:.2} roll {:.3}  {}",
             layer.blend_mode, layer.roll, layer.name
         );
     }
@@ -2879,7 +2809,7 @@ mod tests {
     /// A layer half the canvas wide, a quarter turned, about a point right of the middle.
     #[test]
     fn a_click_lands_on_the_layer_drawn_there() {
-        let place = super::Placement { rect: (1200, 440, 400, 200), roll: std::f32::consts::FRAC_PI_2, alpha: 1.0 };
+        let place = super::Placement { rect: (1200.0, 440.0, 400.0, 200.0), roll: std::f32::consts::FRAC_PI_2, alpha: 1.0 };
         let on = |x: f32, y: f32| super::covers(super::on_canvas(place, (1920, 1080)), (x / 1920.0, y / 1080.0));
         assert!(on(1400.0, 540.0) && on(1400.0, 730.0) && on(1310.0, 540.0));
         assert!(!on(1250.0, 540.0) && !on(1400.0, 750.0));
@@ -2896,9 +2826,9 @@ mod tests {
             let at = super::Mat4::from_cols_array(&super::from_canvas(place, 1.0, (1920, 1080))) * glam::Vec4::new(x, y, 0.0, 1.0);
             at.abs_diff_eq(glam::Vec4::new(on_layer.0, on_layer.1, 0.0, 1.0), 1e-5)
         };
-        assert!(seen((960, 0, 960, 1080), (0.5, 1.0), (0.0, 1.0)));
-        assert!(seen((960, 0, 960, 1080), (1.0, 0.0), (1.0, 0.0)));
-        assert!(seen(super::mirrored((960, 0, 960, 1080), (true, false)), (1.0, 0.0), (-1.0, 0.0)));
+        assert!(seen((960.0, 0.0, 960.0, 1080.0), (0.5, 1.0), (0.0, 1.0)));
+        assert!(seen((960.0, 0.0, 960.0, 1080.0), (1.0, 0.0), (1.0, 0.0)));
+        assert!(seen(super::mirrored((960.0, 0.0, 960.0, 1080.0), (true, false)), (1.0, 0.0), (-1.0, 0.0)));
     }
 
     #[test]
