@@ -1003,9 +1003,13 @@ fn static_solid<'a>(
     let (rect_left, rect_top) = aligned_corner(canvas, object, anchor, (extent_x, extent_y));
     let (width, height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
 
+    let picture = instance_picture(archive, object);
     let solid = |width: u32, height: u32| {
         if bare {
             return RgbaImage::new(width, height);
+        }
+        if let Some(picture) = &picture {
+            return scaled_tinted(object, picture.clone(), width, height);
         }
         let mut image = RgbaImage::from_pixel(width, height, Rgba([255, 255, 255, 255]));
         apply_tint(&mut image, object.color, object.brightness, object.alpha);
@@ -1033,6 +1037,14 @@ fn static_solid<'a>(
         effect,
         text: None,
     })
+}
+
+/// The picture an object puts on a solid layer in place of `util/white`, such as 2932157836's music note, there until a song's
+/// cover takes its place.
+fn instance_picture(archive: &mut Archive, object: &Object) -> Option<RgbaImage> {
+    let name = object.instance.as_ref()?.textures.first()?.as_deref().filter(|&name| name != "util/white")?;
+    let texture = tex::parse_bytes(&archive.read(&format!("materials/{name}.tex")).ok()?).ok()?;
+    tex::decode_rgba(&texture, tex::largest_mipmap(&texture).ok()?).ok()
 }
 
 /// Note anything about an object that this composite cannot represent.
