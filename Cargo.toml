@@ -111,6 +111,12 @@ glutin-winit = { version = "0.5", default-features = false, features = [
 # is EGL, which Windows does not ship, so only `simulate` runs there.
 [target.'cfg(windows)'.dependencies]
 glutin-winit = { version = "0.5", default-features = false, features = ["wgl"] }
+# What the media player is playing, for the wallpapers that show it (`media.rs`).
+windows = { version = "0.62", features = [
+	"Foundation_Collections",
+	"Media_Control",
+	"Storage_Streams",
+] }
 
 [lints.clippy]
 pedantic = { level = "deny", priority = -1 }

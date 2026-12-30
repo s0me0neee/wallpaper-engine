@@ -18,6 +18,7 @@
 
 use crate::desktop::{self, Presentation};
 use crate::export::Resolution;
+use crate::media::Media;
 use crate::pkg::Archive;
 use crate::render::{bloom, capture, mesh, particles, pass, skin, timer, yuv};
 use crate::scene::compose::{self, StaticItem};
@@ -146,6 +147,8 @@ struct Scripted {
     pressable: Vec<usize>,
     pointer: Option<(f32, f32)>,
     button: Button,
+    /// What the media player plays, when the scene asks.
+    media: Option<Media>,
     reported: bool,
     stopped: bool,
 }
@@ -158,7 +161,8 @@ impl Scripted {
         if let (Some(host), Some(pinned)) = (&host, compose::pinned_cursor()) {
             point_scripts(host, pinned);
         }
-        (host.is_some() || tracked || !hung.is_empty()).then(|| Scripted {
+        let media = Media::open(scene);
+        (host.is_some() || tracked || !hung.is_empty() || media.is_some()).then(|| Scripted {
             host,
             clock: 0.0,
             layers: Vec::new(),
@@ -171,6 +175,7 @@ impl Scripted {
             pressable: scripting::pressable(scene),
             pointer: compose::pinned_cursor(),
             button: Button::default(),
+            media,
             reported: false,
             stopped: false,
         })
@@ -226,6 +231,8 @@ struct Placement {
     /// `LiveLayer::flip`, turned over again for each scale that a script has given the other sign.
     flip: (bool, bool),
     alpha: f32,
+    /// The colour a script gives a layer drawn as it is (`LiveLayer::tinted`).
+    tint: [f32; 3],
 }
 
 /// Which per-frame work a live layer needs before it is composited.
@@ -547,6 +554,14 @@ struct LiveLayer {
     uniform_scripts: Vec<(usize, usize, String)>,
     /// Keyframed `constantshadervalues`.
     uniform_tracks: Vec<UniformTrack>,
+    /// The scripts that show and hide the layer's effects: `(script binding, effect)`.
+    switches: Vec<(usize, usize)>,
+    /// The album cover the layer shows in place of its own picture (`model::EffectPass::cover`).
+    cover: Option<usize>,
+    /// A script sets the layer's colour (`scripting::tinted`).
+    tinted: bool,
+    /// What `textures` was last painted with, for a cover or a colour that effects start from (`repaint`).
+    painted: (u32, [f32; 3]),
     additive: bool,
     /// The layer's own effect chain, compiled once. `None` if it has no effects.
     chain: Option<EffectChain>,
@@ -640,13 +655,16 @@ fn placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: co
 /// alpha baked into its pixels.
 fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>, view: compose::View) -> Placement {
     let states = scripted.map_or(&[][..], |scripted| scripted.layers.as_slice());
-    let mut place = Placement { rect: layer.rect, roll: layer.roll, slant: layer.slant, flip: layer.flip, alpha: track_alpha(layer, time, states) };
+    let mut place = Placement { rect: layer.rect, roll: layer.roll, slant: layer.slant, flip: layer.flip, alpha: track_alpha(layer, time, states), tint: [1.0; 3] };
     let Some(scripted) = scripted else { return place };
     let (Some(base), Some(now)) = (scripted.base.get(layer.object_index), scripted.now.get(layer.object_index)) else {
         return place;
     };
     if let Some(state) = scripted.layers.get(layer.object_index) {
         place.alpha = (place.alpha * state.alpha / layer.alpha_static.max(1e-3)).clamp(0.0, 1.0);
+        if layer.tinted && layer.chain.is_none() {
+            place.tint = state.color;
+        }
     }
     // A particle layer's quad is the whole canvas; its emitter moves inside the simulation, not here.
     if matches!(layer.kind, LiveKind::Particle { .. } | LiveKind::ParticleGpu { .. }) {
@@ -676,7 +694,13 @@ fn scripted_placement(layer: &LiveLayer, time: f32, scripted: Option<&Scripted>,
 }
 
 /// The scripted `constantshadervalues` of object `object_index` that `chain` compiled a pass for.
-fn uniform_scripts(chain: &EffectChain, bindings: &scripting::Bindings, object_index: usize, lit: Option<&light::Lit>) -> Vec<(usize, usize, String)> {
+fn uniform_scripts(
+    chain: Option<&EffectChain>,
+    bindings: &[(usize, String)],
+    object_index: usize,
+    lit: Option<&light::Lit>,
+) -> Vec<(usize, usize, String)> {
+    let Some(chain) = chain else { return Vec::new() };
     let own = bindings
         .iter()
         .enumerate()
@@ -694,6 +718,62 @@ fn uniform_scripts(chain: &EffectChain, bindings: &scripting::Bindings, object_i
         Some((binding, 0, light::power(number)))
     });
     own.chain(lamps).collect()
+}
+
+/// `LiveLayer::switches`.
+fn switches(bindings: &[(usize, String)], object_index: usize) -> Vec<(usize, usize)> {
+    let own = bindings.iter().enumerate().filter(|(_, (index, _))| *index == object_index);
+    own.filter_map(|(binding, (_, path))| Some((binding, path.strip_prefix("effects.")?.strip_suffix(".visible")?.parse().ok()?))).collect()
+}
+
+/// Hide the effects whose scripts say so.
+fn switch_effects(state: &State, scripted: &Scripted) {
+    for layer in state.layers.iter().filter(|layer| !layer.switches.is_empty()) {
+        let hidden = |&(binding, effect): &(usize, usize)| (scripted.values.get(binding)?.as_bool() == Some(false)).then_some(effect);
+        if layer.chain.as_ref().is_some_and(|chain| chain.hide(layer.switches.iter().filter_map(hidden).collect())) {
+            layer.drawn.set(false);
+        }
+    }
+}
+
+/// Put a new song's cover, and the last one's, wherever effects show them.
+fn show_covers(state: &mut State, scripted: &Scripted) -> Result<()> {
+    let Some(media) = scripted.media.as_ref().filter(|media| media.turn != state.cover_turn) else { return Ok(()) };
+    state.cover_turn = media.turn;
+    let covers = media.covers.each_ref().map(|cover| cover.as_ref().map(|cover| &cover.image));
+    for layer in &state.layers {
+        if let Some(chain) = layer.chain.as_ref().filter(|chain| chain.shows_covers()) {
+            chain.set_covers(&state.gl, covers)?;
+            layer.drawn.set(false);
+        }
+    }
+    Ok(())
+}
+
+/// Paint anew the pictures that a cover or a script's colour has changed, where the compositor cannot: under effects.
+fn repaint(state: &mut State, scripted: &Scripted, static_scene: &compose::StaticScene<'_>) -> Result<()> {
+    let turn = scripted.media.as_ref().map_or(0, |media| media.turn);
+    for (layer, item) in state.layers.iter_mut().zip(&static_scene.items) {
+        let (StaticItem::Image(image), LiveKind::Image, Some(textures)) = (item, &layer.kind, &mut layer.textures) else { continue };
+        let colour = scripted.layers.get(layer.object_index).filter(|_| layer.tinted && layer.chain.is_some()).map(|state| state.color);
+        let wanted = (layer.cover.map_or(0, |_| turn), colour.unwrap_or([1.0; 3]));
+        if wanted == layer.painted {
+            continue;
+        }
+        layer.painted = wanted;
+        let own = if layer.chain.is_some() { chain_image(image, &layer.kind).0 } else { &image.image };
+        let cover = layer.cover.and_then(|which| scripted.media.as_ref()?.covers[which].as_ref());
+        let mut picture = cover.map_or_else(|| own.clone(), |cover| compose::covered(image.object, &cover.image, own.dimensions()));
+        let [red, green, blue] = wanted.1;
+        compose::apply_tint(&mut picture, model::Vec3 { x: red, y: green, z: blue }, 1.0, 1.0);
+        textures.refresh(&state.gl, &picture)?;
+        if let Some(chain) = layer.chain.as_ref().filter(|_| colour.is_some()) {
+            let [red, green, blue] = wanted.1.map(|channel| channel * image.object.brightness);
+            chain.tint.set(Some([red, green, blue, image.object.alpha]));
+        }
+        layer.drawn.set(false);
+    }
+    Ok(())
 }
 
 /// A particle object's `instanceoverride` this frame, from its tracks and scripts over the published one.
@@ -772,6 +852,9 @@ fn advance_scripts(scripted: &mut Scripted, scene: &Scene, time: f32) {
             step_scripts(scripted, &host, scene, time);
         }
         scripted.host = Some(host);
+    } else if let Some(media) = &mut scripted.media {
+        // For the covers alone.
+        media.news(time);
     }
     scripted.clock = time;
     let layers = &scripted.layers;
@@ -850,6 +933,11 @@ fn step_scripts(scripted: &mut Scripted, host: &scripting::ScriptHost, scene: &S
     while clock < time || first {
         first = false;
         let next = if time - clock > 0.1 { clock + 1.0 / 30.0 } else { time };
+        for news in scripted.media.as_mut().map_or_else(Vec::new, |media| media.news(next)) {
+            if let Err(error) = host.hear(&news) {
+                eprintln!("  {error:#}");
+            }
+        }
         match scripting::step(host, next, next - clock) {
             Ok(frame) => {
                 if !scripted.reported {
@@ -946,6 +1034,8 @@ struct State {
     groups: Vec<pass::Target>,
     /// A copy of the frame beneath the layer being drawn, for those with a `colorBlendMode`.
     backdrop: Option<pass::Target>,
+    /// Which `Media::turn` the album covers on the GPU are of.
+    cover_turn: u32,
     /// Indices of the layers another chain samples, each after whatever it samples in turn.
     sampled_order: Vec<usize>,
     /// Rolling frame counter and per-phase timings for the once-a-second line.
@@ -1270,6 +1360,7 @@ impl App<'_> {
             roots,
             groups,
             backdrop,
+            cover_turn: 0,
             sampled_order,
             frames_since: FrameStats::new(),
             frames_drawn: 0,
@@ -1286,6 +1377,7 @@ impl App<'_> {
         let App { archive, static_scene, headers, scene, scripted, .. } = self;
         let static_scene = static_scene.as_ref().context("build_layers runs after the scene is prepared")?;
         let assets = static_scene.assets.as_deref();
+        let bindings = scripted.as_ref().and_then(|scripted| scripted.host.as_ref()).map_or(&[][..], |host| host.bindings.as_slice());
         let mut layers = Vec::with_capacity(static_scene.items.len());
         let shake = compose::Shake::of(scene);
         let gains = shake.as_ref().map_or_else(Vec::new, |_| compose::camera_gains(scene));
@@ -1327,7 +1419,7 @@ impl App<'_> {
                 // Effects are what decides the path: a chain wants a
                 // straight-alpha texture of a fixed size, which is not what the
                 // instanced pass leaves behind.
-                StaticItem::Particle(system) if model::visible_effects(system.object).next().is_none() => {
+                StaticItem::Particle(system) if model::live_effects(system.object).next().is_none() => {
                     // A colorBlendMode needs the frame beneath readable and an
                     // alpha track scales the layer as a whole, so both need the
                     // system on a layer of its own before it meets the frame.
@@ -1375,11 +1467,12 @@ impl App<'_> {
                 kind,
                 name: model::label(object),
                 object_index,
-                uniform_scripts: chain.as_ref().zip(scripted.as_ref().and_then(|s| s.host.as_ref())).map_or_else(
-                    Vec::new,
-                    |(chain, host)| uniform_scripts(chain, &host.bindings, object_index, object.lit.as_deref()),
-                ),
+                uniform_scripts: uniform_scripts(chain.as_ref(), bindings, object_index, object.lit.as_deref()),
                 uniform_tracks: chain.as_ref().map_or_else(Vec::new, |chain| uniform_tracks(chain, object)),
+                switches: switches(bindings, object_index),
+                cover: object.instance.as_ref().and_then(|instance| instance.cover(0)).filter(|_| matches!(item, StaticItem::Image(_))),
+                tinted: scripting::tinted(object),
+                painted: (0, [1.0; 3]),
                 id: object.id,
                 references: compose::layer_references(object).collect(),
                 source: static_scene.sources.contains(&object.id),
@@ -1533,7 +1626,7 @@ fn compile_chain(
     format: pass::Format,
     omissions: &mut Vec<String>,
 ) -> Option<EffectChain> {
-    let effects: Vec<_> = object.effects.iter().enumerate().filter(|(_, effect)| effect.visible).collect();
+    let effects: Vec<_> = model::live_effects(object).collect();
     if effects.is_empty() && render::own_material(archive, object).is_none() {
         return None;
     }
@@ -1724,7 +1817,7 @@ fn composite_one(
         layer.blend_mode,
         backdrop.map(|target| target.texture),
         (place.roll, place.slant),
-        (place.alpha, [layer.gain; 3]),
+        (place.alpha, place.tint.map(|channel| channel * layer.gain)),
         premultiplied,
     );
 }
@@ -1864,12 +1957,13 @@ fn layer_output(
         && layer.drawn.get()
         && let Some(output) = chain.output()
     {
-        return Ok(Some(skinned(state, layer, output.texture)));
+        return Ok(Some(skinned(state, layer, output)));
     }
     // A static image's chain keeps its baked-in base, and a puppet's the flat texture its mesh draws after;
     // a text or particle layer's image changed this frame, so re-feed it.
     let base = match &layer.kind {
         _ if layer.ink.is_some() => layer.ink.as_ref().map(|ink| ink.texture),
+        LiveKind::Image if layer.cover.is_some() || layer.tinted => Some(textures.current()),
         LiveKind::Image | LiveKind::Puppet { .. } => None,
         LiveKind::Composition { region, .. } => Some(region.texture),
         LiveKind::Text { .. } | LiveKind::Sheet { .. } => Some(textures.current()),
@@ -1899,9 +1993,9 @@ fn layer_output(
     if let Some(place) = place {
         chain.unproject.set(from_canvas(Placement { rect: mirrored(place.rect, place.flip), ..place }, chain.spread, state.content_size));
     }
-    let target = chain.render_with(&state.gl, base, finished, &uniforms, time)?;
+    chain.render_with(&state.gl, base, finished, &uniforms, time)?;
     layer.drawn.set(true);
-    Ok(Some(skinned(state, layer, target.texture)))
+    Ok(chain.output().map(|output| skinned(state, layer, output)))
 }
 
 /// A layer's processed pixels as they go on the canvas: a puppet's drawn through its mesh, any other's as they are.
@@ -2251,6 +2345,9 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         }
         press_layers(scripted, state, static_scene, scene);
         advance_scripts(scripted, scene, time);
+        show_covers(state, scripted)?;
+        repaint(state, scripted, static_scene)?;
+        switch_effects(state, scripted);
     }
 
     let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.view)).collect();
@@ -2832,7 +2929,7 @@ mod tests {
     /// A layer half the canvas wide, a quarter turned, about a point right of the middle.
     #[test]
     fn a_click_lands_on_the_layer_drawn_there() {
-        let place = super::Placement { rect: (1200.0, 440.0, 400.0, 200.0), roll: std::f32::consts::FRAC_PI_2, slant: 0.0, flip: (false, false), alpha: 1.0 };
+        let place = super::Placement { rect: (1200.0, 440.0, 400.0, 200.0), roll: std::f32::consts::FRAC_PI_2, slant: 0.0, flip: (false, false), alpha: 1.0, tint: [1.0; 3] };
         let on = |x: f32, y: f32| super::covers(super::on_canvas(place, (1920, 1080)), (x / 1920.0, y / 1080.0));
         assert!(on(1400.0, 540.0) && on(1400.0, 730.0) && on(1310.0, 540.0));
         assert!(!on(1250.0, 540.0) && !on(1400.0, 750.0));
@@ -2845,7 +2942,7 @@ mod tests {
     fn an_effect_finds_the_pointer_on_its_layer() {
         // The layer covers the canvas's right half; mirrored, its own left is on the canvas's right.
         let seen = |rect, (x, y): (f32, f32), on_layer: (f32, f32)| {
-            let place = super::Placement { rect, roll: 0.0, slant: 0.0, flip: (false, false), alpha: 1.0 };
+            let place = super::Placement { rect, roll: 0.0, slant: 0.0, flip: (false, false), alpha: 1.0, tint: [1.0; 3] };
             let at = super::Mat4::from_cols_array(&super::from_canvas(place, 1.0, (1920, 1080))) * glam::Vec4::new(x, y, 0.0, 1.0);
             at.abs_diff_eq(glam::Vec4::new(on_layer.0, on_layer.1, 0.0, 1.0), 1e-5)
         };

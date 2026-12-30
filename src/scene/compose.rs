@@ -980,7 +980,7 @@ fn static_solid<'a>(
         image
     };
     let scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
-    let effect = model::visible_effects(object)
+    let effect = model::live_effects(object)
         .next()
         .and_then(|_| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale))
         .map(|((effect_width, effect_height), effect_scale)| (solid(effect_width, effect_height), effect_scale));
@@ -1218,6 +1218,27 @@ fn scaled_tinted(object: &Object, texture: RgbaImage, pixel_width: u32, pixel_he
     image
 }
 
+/// The middle of a picture, as much as there is in the proportions of `shape`: WE cuts an album cover to those of the texture
+/// it takes the place of, rather than stretch it (measured, plan.md §4.46). 3483456356's square ones lose half their height.
+pub fn cut_to(picture: &RgbaImage, shape: (u32, u32)) -> RgbaImage {
+    let (width, height) = (u64::from(picture.width()), u64::from(picture.height()));
+    let (across, down) = (u64::from(shape.0.max(1)), u64::from(shape.1.max(1)));
+    let kept = |side: u64, most: u64| u32::try_from(side.clamp(1, most.max(1))).unwrap_or(u32::MAX);
+    let wide = kept((height * across + down / 2) / down, width);
+    let tall = kept((width * down + across / 2) / across, height);
+    let corner = ((picture.width() - wide.min(picture.width())) / 2, (picture.height() - tall.min(picture.height())) / 2);
+    imageops::crop_imm(picture, corner.0, corner.1, wide, tall).to_image()
+}
+
+/// An album cover over a layer `(width, height)` pixels large, cut to the shape the layer has before it is scaled.
+pub fn covered(object: &Object, picture: &RgbaImage, (width, height): (u32, u32)) -> RgbaImage {
+    let shape = object.size.map_or((width, height), |size| {
+        let side = |side: f32| u32::try_from(round_to_i64(side)).unwrap_or(1);
+        (side(size.x), side(size.y))
+    });
+    scaled_tinted(object, cut_to(picture, shape), width, height)
+}
+
 /// `scaled_tinted` for a layer that stays at `place`: just the pixels whose middles it covers, each with what the texture has
 /// there, and where the first of them is. As sharp as the GPU draws the texture itself, where a raster drawn between pixels
 /// would be blurred once more.
@@ -1297,14 +1318,14 @@ fn static_image_or_puppet<'a>(
 
     let (pixel_width, pixel_height) = to_pixel_size(extent_x * canvas.scale, extent_y * canvas.scale);
     let scale = texel_scale(canvas, (anchor.scale.x, anchor.scale.y));
-    let effect = model::visible_effects(object).next().and_then(|_| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale)).map(
+    let effect = model::live_effects(object).next().and_then(|_| effect_size((extent_x * canvas.scale, extent_y * canvas.scale), scale)).map(
         |((width, height), effect_scale)| {
             (scaled_tinted(object, texture.clone(), width, height), effect_scale)
         },
     );
     let place = (rect_left, rect_top, extent_x * canvas.scale, extent_y * canvas.scale);
     // Anything that will be drawn over again, or turned, is drawn from a raster of the whole picture.
-    let plain = model::visible_effects(object).next().is_none() && object.sheet.is_none() && video.is_none();
+    let plain = model::live_effects(object).next().is_none() && object.sheet.is_none() && video.is_none();
     let (image, left, top, place) = if plain && (anchor.roll, anchor.slant) == (0.0, 0.0) && flips(anchor) == (false, false) {
         let (image, left, top) = placed_tinted(object, texture, place);
         let place = whole_place((left, top), image.dimensions());
@@ -1502,7 +1523,7 @@ fn warp_corner(item: &StaticPuppet) -> (f32, f32) {
 /// its margin. Native WE agrees on the order: 3448877775's character, whose hair sways by a masked `waterwaves`,
 /// scores 31.3 dB this way against 25.5 with the effects run over the warped layer.
 pub fn chain_base(item: &StaticPuppet) -> Option<(RgbaImage, (f32, f32))> {
-    model::visible_effects(item.object).next()?;
+    model::live_effects(item.object).next()?;
     let shown = to_pixel_size(item.rect_px.0, item.rect_px.1);
     let ((width, height), scale) = effect_size(item.rect_px, item.texel_scale).unwrap_or((shown, item.texel_scale));
     Some((scaled_tinted(item.object, item.texture.clone(), width, height), scale))
@@ -1742,8 +1763,8 @@ pub fn prepare_static<'a>(
 /// The other layers an object's chain samples, by id.
 pub fn layer_references(object: &Object) -> impl Iterator<Item = i64> + '_ {
     let painted = object.mesh.iter().filter_map(|mesh| mesh.surface.albedo.as_ref());
-    model::visible_effects(object)
-        .flat_map(|effect| &effect.passes)
+    model::live_effects(object)
+        .flat_map(|(_, effect)| &effect.passes)
         .flat_map(|pass| pass.textures.iter().flatten())
         .chain(painted)
         .filter_map(|name| crate::scene::render::layer_composite_id(name))
@@ -2144,6 +2165,17 @@ mod tests {
         assert!(anchor.scale.y.abs() < 1.1, "flattened to a third: {}", anchor.scale.y);
         let square_on = super::anchor_of(&[node((0.0, 0.0), 0.4, (2.0, -2.0))]);
         assert!(square_on.slant.abs() < 1e-6 && (square_on.scale.y + 2.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn a_cover_is_cut_to_the_shape_it_fills() {
+        let cover = RgbaImage::from_fn(400, 200, |x, _| Rgba([u8::try_from(x / 2).unwrap(), 0, 0, 255]));
+        let cut = |shape| super::cut_to(&cover, shape);
+        assert_eq!(cut((64, 32)).dimensions(), (400, 200));
+        assert_eq!((cut((200, 400)).dimensions(), cut((200, 400)).get_pixel(0, 0).0[0]), ((100, 200), 75));
+        assert_eq!(cut((300, 300)).dimensions(), (200, 200));
+        assert_eq!(cut((400, 100)).dimensions(), (400, 100));
+        assert_eq!(cut((0, 0)).dimensions(), (200, 200));
     }
 
     #[test]

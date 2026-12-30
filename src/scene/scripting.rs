@@ -28,6 +28,25 @@ use crate::scene::puppet::{self, ClipPose, Mode};
 
 const HOST: &str = include_str!("scripting.js");
 
+/// The functions of a script that the host calls.
+const EXPORTS: [&str; 15] = [
+    "init",
+    "update",
+    "applyUserProperties",
+    "cursorMove",
+    "cursorEnter",
+    "cursorLeave",
+    "cursorDown",
+    "cursorUp",
+    "cursorClick",
+    "animationEvent",
+    "mediaStatusChanged",
+    "mediaPlaybackChanged",
+    "mediaPropertiesChanged",
+    "mediaThumbnailChanged",
+    "mediaTimelineChanged",
+];
+
 /// How long one call into the scripts may run before it is interrupted: a script stuck in a loop costs
 /// a frame, not the wallpaper.
 const BUDGET: Duration = Duration::from_millis(250);
@@ -126,19 +145,9 @@ pub fn start(scene: &Scene, properties: &Map<String, Value>, canvas: (u32, u32),
     for (index, object) in scene.objects.iter().enumerate() {
         for script in &object.scripts {
             let properties = script.properties.as_ref().map_or(Value::Null, |map| Value::Object(map.clone()));
+            let exports = EXPORTS.map(|name| format!("{name}: typeof {name} === 'function' ? {name} : undefined")).join(", ");
             let registration = format!(
-                "__we.register({index}, {path}, function () {{\n{body}\n;return {{ \
-                 init: typeof init === 'function' ? init : undefined, \
-                 update: typeof update === 'function' ? update : undefined, \
-                 applyUserProperties: typeof applyUserProperties === 'function' ? applyUserProperties : undefined, \
-                 cursorMove: typeof cursorMove === 'function' ? cursorMove : undefined, \
-                 cursorEnter: typeof cursorEnter === 'function' ? cursorEnter : undefined, \
-                 cursorLeave: typeof cursorLeave === 'function' ? cursorLeave : undefined, \
-                 cursorDown: typeof cursorDown === 'function' ? cursorDown : undefined, \
-                 cursorUp: typeof cursorUp === 'function' ? cursorUp : undefined, \
-                 cursorClick: typeof cursorClick === 'function' ? cursorClick : undefined, \
-                 animationEvent: typeof animationEvent === 'function' ? animationEvent : undefined }}; }}, \
-                 {properties}, {initial});",
+                "__we.register({index}, {path}, function () {{\n{body}\n;return {{ {exports} }}; }}, {properties}, {initial});",
                 path = Value::String(script.path.clone()),
                 body = module_body(&script.script),
                 initial = script.initial,
@@ -192,15 +201,28 @@ pub fn pressable(scene: &Scene) -> Vec<usize> {
     scene.objects.iter().enumerate().filter(|(_, object)| hears(object)).map(|(index, _)| index).collect()
 }
 
-/// Draw a layer whose alpha a script drives at full alpha, so the compositor can apply what the script
-/// says: baked in, a layer published at 0 and faded in by its script would have nothing to show. Call it
-/// after `start`, which hands the scripts the published alpha.
-pub fn unbake_scripted_alpha(scene: &mut Scene) {
+/// Draw a layer whose alpha or colour a script drives at full alpha and in white, so that what the script says can be
+/// applied: baked in, a layer published at 0 and faded in by its script would have nothing to show. Call it
+/// after `start`, which hands the scripts the published values.
+pub fn unbake_scripted(scene: &mut Scene) {
     for object in &mut scene.objects {
         if object.scripts.iter().any(|script| script.path == "alpha") {
             object.alpha = 1.0;
         }
+        if tinted(object) {
+            object.color = model::Vec3::splat(1.0);
+        }
     }
+}
+
+/// Whether `simulate` gives the layer the colour its script says: a picture or a text, but for a text whose buffer holds more
+/// than itself. 13 of 124 scenes have one, most to follow the colours of an album cover.
+pub fn tinted(object: &Object) -> bool {
+    let shown = match object.text {
+        Some(_) => !model::text_buffered(object),
+        None => object.image.is_some() && object.puppet.is_none(),
+    };
+    shown && object.scripts.iter().any(|script| script.path == "color")
 }
 
 impl ScriptHost {
@@ -214,6 +236,11 @@ impl ScriptHost {
     /// released there since they were last told.
     pub fn press(&self, over: &[usize], pressed: bool, released: bool) -> Result<()> {
         self.eval(&format!("__we.press({over:?}, {pressed}, {released});")).map_err(|error| anyhow!("telling the scripts of the pointer: {error}"))
+    }
+
+    /// Tell the scripts that listen of something the media player did.
+    pub fn hear(&self, (name, event): &crate::media::News) -> Result<()> {
+        self.eval(&format!("__we.media('{name}', {event});")).map_err(|error| anyhow!("telling the scripts of the song: {error}"))
     }
 
     /// Give the host `__weSample(track, frame)`, so a keyframed value a script also drives bends along the same
@@ -451,6 +478,16 @@ mod tests {
         let driven = run(&scene("thisScene.bloom = true; thisScene.bloomstrength = 0.35; thisScene.bloomthreshold = 0.1;"), &[0.1]);
         assert_eq!(driven.bloom, Some(SceneBloom { on: true, strength: 0.35, threshold: 0.1 }));
         assert_eq!(run(&scene(""), &[0.1]).bloom, None);
+    }
+
+    #[test]
+    fn a_script_hears_of_the_song() {
+        let json = r#"{"objects":[{"id":1,"name":"song","text":{"value":"","script":"let said = ''; export function mediaPropertiesChanged(event) { said = event.title; } export function mediaThumbnailChanged(event) { said += ' ' + event.primaryColor.multiply(2).y; } export function update() { return said; }"}}]}"#;
+        let host = start(&scene(json), &Map::new(), (100, 100), None).unwrap().unwrap();
+        host.hear(&("mediaPropertiesChanged", json!({ "title": "it's \"one\"" }))).unwrap();
+        host.hear(&("mediaThumbnailChanged", json!({ "primaryColor": [0.0, 0.25, 1.0] }))).unwrap();
+        host.hear(&("mediaTimelineChanged", json!({ "position": 1 }))).unwrap();
+        assert_eq!(step(&host, 0.1, 0.1).unwrap().layers[0].text.as_deref(), Some("it's \"one\" 0.5"));
     }
 
     #[test]

@@ -2471,7 +2471,7 @@ renderers, so a scene with the right rain can score lower than one with none (37
 
 - 3749558337's rope rain draws as faint dots where WE has long diagonal streaks: `Shape::Trail` pins the sprite to the
   head, where WE stretches it along the trail. It also lacks the mirrored line of text WE shows.
-- 3483456356's halo is tilted in WE (`angles.x`/`y`), flat in ours; its petals are sparser than WE's.
+- 3483456356's halo is tilted in WE (`angles.x`/`y`), flat in ours (done, §4.46); its petals are sparser than WE's.
 - 3492627662 has a grey panel over the hair at the right, and 2886448075's emblem is shattered; both predate this round.
 - 3497488774 opens on its first-run notice, which only a click dismisses and `localStorage` remembers. The host has
   neither, and `desktop` is click-through, so it needs a decision.
@@ -2796,6 +2796,36 @@ gains 1.0 dB and 3490034653 0.6, the other four move by .35 at most, two of them
 
 Looked at and not a fault of the drawing: 3749558337's progress bar is hidden by its script unless a media player plays, as one did during the
 recording; 3490034653's hair is 13 levels too bright with our sunbeams and 14 too dark without, which are random.
+
+### 4.46 The song that is playing, and layers turned out of the plane (2026-12-29)
+
+**WE looks at the machine's media player once a second and tells the scripts what changed.** Read off it with a player of our own (made-up
+titles, covers of known colours). In order: `mediaStatusChanged {enabled}` at the first frame; about half a second in
+`mediaPlaybackChanged {state}` (0 stopped, 1 playing, 2 paused), `mediaPropertiesChanged`, `mediaThumbnailChanged`, and `mediaTimelineChanged
+{position, duration}` in whole seconds, which is what the player last reported and not carried on in between. 22 of 124 scenes have such scripts.
+
+- A cover's colours: its pixels are counted by whole degrees of hue, each weighing saturation times value. `primaryColor` is the
+  heaviest degree, `secondaryColor` the heaviest after multiplying by the distance in hue to the first, `tertiaryColor` by the
+  distances to both; hues within 10° are passed over. `highContrastColor` is white if black stands out less than 2.5 from the
+  primary, else black; `textColor` is the second or third, whichever stands out more, if by 3 or more, else the contrast colour. No cover:
+  all black.
+- `$mediaThumbnail` and `$mediaPreviousThumbnail` (`usertextures`, by slot) are this cover and the last. **The middle of the cover is cut to the
+  shape of the texture it takes the place of**, or of the layer before it is scaled where a layer is the cover, never stretched, and
+  `g_TextureNResolution` is what is left of it in its own pixels: a 400x200 cover over a 200x400 texture is 100x200. Four recordings of such
+  layers match to 47–52 dB.
+- `effects.N.visible` can be a script (ten scenes): an effect it hides hands on what it was given (`EffectChain::hide`).
+- A script's `color` reaches an image as well as a text (13 scenes); it was baked into the pixels.
+
+`simulate` listens on Windows (`media::sessions`); Linux and macOS have no listener yet. A dump hears nothing unless `SIMULATE_MEDIA`
+names a JSON file with a song (`title`, `artist`, `cover`, `position`, ...), and `SIMULATE_MEDIA=off` turns it off in a window.
+
+**A layer turned about x or y is drawn as it looks from straight ahead**: `Rz · Ry · Rx`, its parents' before its own, with no
+perspective of its own. Ten squares in tilted, nested and unevenly scaled groups match WE's to three decimals. What comes of it is a
+parallelogram, so an `Anchor` has a `slant` beside its roll and scale; it was dropped for a layer turned inside an unevenly scaled group too. A script that
+gives one number for a scale sets every axis to it, sign and all: 3483456356's halo, published at `5 -3`, turns over at 4.5. `export` has
+no slant.
+
+A wallpaper that fades in from black (3047405322) starts our comparison late: compare it after the fade.
 
 ## 5. The `common.h` problem
 

@@ -122,7 +122,8 @@ It also reports how many of the scene's scripts failed and why; `SIMULATE_CLOCK=
 pins the scripts' wall clock (`Date`, `engine.timeOfDay`) so a clock or time-of-day scene can be
 compared against a capture taken at that moment (it pins `Math.random` too), `SIMULATE_CLICK=<secs>`
 clicks at `SIMULATE_CURSOR=x,y` (fractions of the canvas), and `SIMULATE_TRACE=1` prints every scripted
-value at the dumped frame.
+value at the dumped frame. `SIMULATE_MEDIA=<json>` pins the song that media scripts hear (`media::pinned`), which a dump otherwise never
+does; `SIMULATE_MEDIA=off` keeps a window from listening to the machine's player (Windows only so far).
 
 `export` on a scene writes only `still.png` and honours only the *first* `--frame`; the repeated
 `--frame` and video options apply to video wallpapers.
@@ -346,6 +347,10 @@ evidence.
   font files, and `outline`, `spacing` and `opaquebackground` are in layer units (plan.md §4.44).
 - **A text with `ledsource` or a `colorBlendMode` goes by that same buffer without any effect**, so at alpha 0.4 it shows at
   0.064 (`model::text_buffered`, plan.md §4.45). An image does not.
+- **An album cover is cut to the shape of the texture it replaces** (`usertextures`, `$mediaThumbnail`), never stretched; scripts hear of the song
+  once a second (`media.rs`, plan.md §4.46).
+- **A layer turned about x or y is flattened and slanted**, `Rz · Ry · Rx`, parents first (`Anchor::slant`), and a script's single number for a
+  `scale` sets every axis, sign included (plan.md §4.46).
 - **Layers lie at fractions of a pixel** (`StaticImage::place`); rounding them cost up to 7 dB. Composition layers alone stay on whole
   pixels, and a canvas of the screen's shape but for rounding covers it (plan.md §4.45).
 - **`g_PointerPosition` is y down, `g_ParallaxPosition` y up**, and an effect finds the pointer on its layer through
@@ -384,6 +389,8 @@ A window on a `special:` workspace counts as occluded and `simulate` pauses ther
 headless output, never in a hidden workspace.
 
 For a rule rather than a look, play WE a scene of a few plain squares with known values and read the numbers back (§4.42).
+
+WE's own `log.txt`, in its install folder, names every script and shader it could not run: look there before chasing one of ours.
 
 The strongest reference is native Wallpaper Engine itself, run under Proton on Linux (plan.md
 §4.32). `tools/we_capture.py <ids or dirs>` records each scene on a headless Hyprland output at

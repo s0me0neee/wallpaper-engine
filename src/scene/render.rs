@@ -22,7 +22,7 @@ use image::RgbaImage;
 use noise::{NoiseFn, Perlin};
 use regex::Regex;
 use serde_json::Value;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::f64::consts::TAU;
 use std::sync::OnceLock;
@@ -380,7 +380,12 @@ enum PassTexture {
     /// What a `copy` put aside when the chain last ran: `motionblur` blends each frame into the one before. The first time
     /// it is the pass's own `g_Texture0`, so that a blur starts from the picture and not from nothing.
     History(glow::Texture),
+    /// An album cover (`model::EffectPass::cover`), and the slot's own texture until there is one.
+    Cover(usize, SizedTexture),
 }
+
+/// Which cover, and the size of the slot's own texture.
+type CoverSlot = (usize, (u32, u32));
 
 /// A scene's effect chain, compiled and ready to redraw at any `g_Time`
 /// without touching the archive, the shader preprocessor, or the GL compiler
@@ -397,6 +402,14 @@ pub struct EffectChain {
     pub skipped: Vec<String>,
     /// Every pass has been drawn whole once, so each target holds last frame's pixels.
     drawn: Cell<bool>,
+    /// The object's effects that a script has hidden: each hands on what it was given.
+    hidden: RefCell<Vec<usize>>,
+    /// The covers its passes show, each cut to the shape of its slot's own texture.
+    covers: RefCell<HashMap<CoverSlot, SizedTexture>>,
+    /// `g_Color4` as a script has it now.
+    pub tint: Cell<Option<[f32; 4]>>,
+    /// The texture the last `render_with` ended on: the final pass's, but for hidden effects.
+    shown: Cell<Option<glow::Texture>>,
     /// The output covers this many times the layer's rectangle on each axis, about its centre.
     pub spread: f32,
     /// Where the cursor is, for the shaders that ask. At rest it is in the centre.
@@ -437,9 +450,54 @@ impl EffectChain {
         self.passes.iter().any(|pass| pass.keep.is_some() || pass::uses_uniform(&pass.program, "g_Time"))
     }
 
-    /// The final pass's target, as the last `render_with` left it.
-    pub fn output(&self) -> Option<&pass::Target> {
-        self.passes.last().map(|pass| &pass.target)
+    /// The chain's picture, as the last `render_with` left it.
+    pub fn output(&self) -> Option<glow::Texture> {
+        self.shown.get()
+    }
+
+    /// Hide these of the object's effects. Returns whether that is a change.
+    pub fn hide(&self, mut effects: Vec<usize>) -> bool {
+        // What reaches past the layer has to be drawn there, since its place is the last pass's (`spread`).
+        effects.retain(|&effect| self.spread <= 1.0 || self.passes.last().is_none_or(|last| last.source.0 != effect));
+        let changed = *self.hidden.borrow() != effects;
+        if changed {
+            self.hidden.replace(effects);
+            self.drawn.set(false);
+        }
+        changed
+    }
+
+    /// Whether any pass draws an album cover.
+    pub fn shows_covers(&self) -> bool {
+        self.passes.iter().flat_map(|pass| &pass.textures).any(|(_, texture)| matches!(texture, PassTexture::Cover(..)))
+    }
+
+    /// Show this song's cover and the last one's.
+    pub fn set_covers(&self, gl: &glow::Context, covers: [Option<&RgbaImage>; 2]) -> Result<()> {
+        for (_, (old, _)) in self.covers.borrow_mut().drain() {
+            pass::delete_texture(gl, old);
+        }
+        for (_, texture) in self.passes.iter().flat_map(|pass| &pass.textures) {
+            let PassTexture::Cover(which, (_, shape)) = *texture else { continue };
+            let Some(cover) = covers[which].filter(|_| !self.covers.borrow().contains_key(&(which, shape))) else { continue };
+            let cut = compose::cut_to(cover, shape);
+            self.covers.borrow_mut().insert((which, shape), (pass::upload_texture(gl, &cut)?, cut.dimensions()));
+        }
+        self.drawn.set(false);
+        Ok(())
+    }
+
+    /// `g_TextureNResolution` of each cover `pass` shows, over its slot's own: WE's is what is left of the cover.
+    fn cover_sizes(&self, pass: &CompiledPass) -> Vec<(String, Vec<f32>)> {
+        let covers = self.covers.borrow();
+        let size = |(name, texture): &(String, PassTexture)| {
+            let PassTexture::Cover(which, (_, shape)) = *texture else { return None };
+            let (_, (width, height)) = *covers.get(&(which, shape))?;
+            #[expect(clippy::cast_precision_loss, reason = "a picture of a few thousand pixels")]
+            let (width, height) = (width as f32, height as f32);
+            Some((format!("{name}Resolution"), vec![width, height, width, height]))
+        };
+        pass.textures.iter().filter_map(size).collect()
     }
 
     /// The value compiled pass `pass` sets `uniform` to before any per-frame override.
@@ -468,7 +526,21 @@ impl EffectChain {
         // which were that same copy. One pass without a region makes every later pass whole again.
         let partial = base.is_none() && self.drawn.get();
         let mut changed = Some([0, 0, 0, 0]);
+        let covers = self.covers.borrow();
+        // Where the chain stands between effects, and what is read in place of a hidden effect's output.
+        let mut running = base.unwrap_or(self.base);
+        let mut instead: HashMap<glow::Texture, glow::Texture> = HashMap::new();
         for (pass_index, pass) in self.passes.iter().enumerate() {
+            let last = self.passes.get(pass_index + 1).is_none_or(|next| next.source.0 != pass.source.0);
+            if self.hidden.borrow().contains(&pass.source.0) {
+                if last {
+                    instead.insert(pass.target.texture, running);
+                }
+                continue;
+            }
+            if last {
+                running = pass.target.texture;
+            }
             changed = changed.zip(pass.region.filter(|_| partial)).map(|(changed, region)| union(changed, region));
             if changed.is_some_and(|[x0, y0, x1, y1]| x0 >= x1 || y0 >= y1) {
                 continue;
@@ -500,10 +572,14 @@ impl EffectChain {
                 }
             }
 
+            floats.extend(self.cover_sizes(pass));
+            floats.extend(self.tint.get().map(|tint| ("g_Color4".to_string(), tint.to_vec())));
+
             let fed = |texture: &PassTexture| match *texture {
                 PassTexture::LayerBase => base.unwrap_or(self.base),
                 PassTexture::Layer(id) => layers.get(&id).copied().unwrap_or(base.unwrap_or(self.base)),
-                PassTexture::Fixed(handle) | PassTexture::History(handle) => handle,
+                PassTexture::Cover(which, own) => covers.get(&(which, own.1)).unwrap_or(&own).0,
+                PassTexture::Fixed(handle) | PassTexture::History(handle) => instead.get(&handle).copied().unwrap_or(handle),
             };
             let input = pass.textures.iter().find(|(name, _)| name == "g_Texture0").map(|(_, texture)| texture);
             let texture_refs: Vec<(&str, glow::Texture)> = pass
@@ -538,6 +614,7 @@ impl EffectChain {
             }
         }
         self.drawn.set(true);
+        self.shown.set(Some(running));
         self.passes.last().map(|pass| &pass.target).context("at least one pass must have run")
     }
 }
@@ -669,7 +746,7 @@ pub fn prepare_effect_chain(
                     gl,
                     archive,
                     &fragment_declarations,
-                    &effect_pass.textures,
+                    effect_pass,
                     &bound_slots(&definition_pass.bind, effect_input, &named),
                     (current, current_size),
                     base,
@@ -715,7 +792,7 @@ pub fn prepare_effect_chain(
     }
     let spread = spread_last(gl, &mut passes, base, format)?;
     let cursor = compose::Cursor::default();
-    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
+    Ok(EffectChain { quad, passes, base: base_texture, skipped, drawn: Cell::new(false), hidden: RefCell::default(), covers: RefCell::default(), tint: Cell::new(None), shown: Cell::new(None), spread, cursor, unproject: Cell::new(IDENTITY), screen: (1920.0, 1080.0) })
 }
 
 /// Where a pass's two stages are, without their extensions. The one that lights a picture is ours (`scene::light`).
@@ -782,7 +859,7 @@ pub fn own_material(archive: &mut Archive, object: &model::Object) -> Option<(Ef
         passes: vec![model::EffectDefinitionPass { material: Some(model.material), command: None, source: None, target: None, bind: Vec::new() }],
         fbos: Vec::new(),
     };
-    let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures }];
+    let passes = vec![model::EffectPass { constantshadervalues, combos: pass.combos, textures, usertextures: Vec::new() }];
     Some((definition, Effect { name: String::new(), file: String::new(), visible: true, passes }))
 }
 
@@ -894,7 +971,7 @@ fn resolve_textures(
     gl: &glow::Context,
     archive: &mut Archive,
     declarations: &Declarations,
-    textures: &[Option<String>],
+    pass: &model::EffectPass,
     bound_slots: &HashMap<usize, (glow::Texture, (u32, u32))>,
     current: (glow::Texture, (u32, u32)),
     base: ChainBase,
@@ -909,7 +986,7 @@ fn resolve_textures(
             continue;
         };
 
-        let name = textures.get(slot).and_then(Option::as_deref);
+        let name = pass.textures.get(slot).and_then(Option::as_deref);
         let (texture, size, scale) = if let Some(&(texture, size)) = bound_slots.get(&slot) {
             (PassTexture::Fixed(texture), size, texel_scale)
         } else if slot == 0 {
@@ -922,10 +999,11 @@ fn resolve_textures(
             let name = name.filter(|name| !is_render_target(name));
             let (texture, size, support) =
                 resolve_slot_texture(gl, archive, name, uniform.default.as_ref(), slot == 1)?;
-            if slot == 1 {
+            let cover = pass.cover(slot);
+            if slot == 1 && cover.is_none() {
                 mask = support;
             }
-            (PassTexture::Fixed(texture), size, (1.0, 1.0))
+            (cover.map_or(PassTexture::Fixed(texture), |which| PassTexture::Cover(which, (texture, size))), size, (1.0, 1.0))
         };
 
         bound.push((uniform.name.clone(), texture));

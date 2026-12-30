@@ -9,6 +9,7 @@
 mod desktop;
 mod export;
 mod json;
+mod media;
 mod paths;
 mod pkg;
 mod project;
@@ -654,7 +655,7 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
         None
     });
     if scripts.is_some() {
-        scene::scripting::unbake_scripted_alpha(&mut scene);
+        scene::scripting::unbake_scripted(&mut scene);
     }
 
     let title = project::display_name(&project);

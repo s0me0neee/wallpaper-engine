@@ -602,6 +602,15 @@
                 held = new Set();
             }
         },
+        // Something about what the media player plays, for every script that listens. A colour comes as an array.
+        media(name, event) {
+            for (const script of scripts) {
+                const heard = !script.failed && script.module && script.module[name];
+                if (typeof heard !== 'function') continue;
+                const own = Object.fromEntries(Object.entries(event).map(([key, v]) => [key, Array.isArray(v) ? new Vec3(v) : v]));
+                try { as(script, () => heard(own)); } catch (error) { note(`${name}:`, error); }
+            }
+        },
         configure(config) {
             engine.canvasSize = new Vec2(config.canvas[0], config.canvas[1]);
             engine.screenResolution = new Vec2(config.canvas[0], config.canvas[1]);

@@ -587,6 +587,9 @@ pub struct Object {
     /// Path to a model JSON, for image layers.
     #[serde(default)]
     pub image: Option<String>,
+    /// What fills the texture slots of that model's material on this layer alone.
+    #[serde(default)]
+    pub instance: Option<EffectPass>,
     /// A built-in primitive in place of an image; `quad` is the only one in the library.
     #[serde(default)]
     pub shape: Option<String>,
@@ -1062,15 +1065,30 @@ pub fn label(object: &Object) -> String {
     }
 }
 
-/// Effects that would actually be drawn.
 /// Whether WE draws this text into a buffer that starts from the frame beneath it (`LiveLayer::ink` in `simulate`), as it does
 /// for effects, a blend mode or `ledsource`; what is translucent comes out of it fainter (plan.md §4.45).
 pub fn text_buffered(object: &Object) -> bool {
     object.ledsource || object.color_blend_mode != 0 || visible_effects(object).next().is_some()
 }
 
+/// Effects that would actually be drawn.
 pub fn visible_effects(object: &Object) -> impl Iterator<Item = &Effect> {
     object.effects.iter().filter(|effect| effect.visible)
+}
+
+/// The effects `simulate` prepares, with their places: the visible ones, and those a script of the object may show, as a new
+/// album cover does (3113287126, 3483456356).
+pub fn live_effects(object: &Object) -> impl Iterator<Item = (usize, &Effect)> {
+    let switched = |index: usize| object.scripts.iter().any(|script| script.path == format!("effects.{index}.visible"));
+    object.effects.iter().enumerate().filter(move |&(index, effect)| effect.visible || switched(index))
+}
+
+impl Object {
+    /// The covers the layer or its effects show (`EffectPass::cover`).
+    pub fn covers(&self) -> impl Iterator<Item = usize> {
+        let passes = self.instance.iter().chain(self.effects.iter().flat_map(|effect| &effect.passes));
+        passes.flat_map(|pass| (0..pass.usertextures.len()).filter_map(|slot| pass.cover(slot)))
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1108,6 +1126,21 @@ pub struct EffectPass {
     /// index 2, each the declared default of that shader's `g_Texture2`.
     #[serde(default)]
     pub textures: Vec<Option<String>>,
+    /// What replaces a slot's texture, by slot number: a picture the user chose, or one of the system's.
+    #[serde(default)]
+    pub usertextures: Vec<Value>,
+}
+
+impl EffectPass {
+    /// Which cover of the song that is playing fills `slot`, if one does: 0 is this song's, 1 the one before it. The slot's
+    /// own texture shows until there is one.
+    pub fn cover(&self, slot: usize) -> Option<usize> {
+        match self.usertextures.get(slot)?.get("name")?.as_str()? {
+            "$mediaThumbnail" => Some(0),
+            "$mediaPreviousThumbnail" => Some(1),
+            _ => None,
+        }
+    }
 }
 
 /// `effects/<name>/effect.json` — names the material(s) an effect instance's
