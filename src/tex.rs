@@ -225,6 +225,29 @@ pub fn parse(path: &Path) -> Result<Tex> {
     parse_from(BufReader::new(file))
 }
 
+/// `picture` as a texture of raw pixels, with the smaller copies it is drawn from when it is shrunk.
+pub fn encode(picture: &image::RgbaImage, repeats: bool) -> Vec<u8> {
+    let (width, height) = picture.dimensions();
+    let mut copies = vec![picture.clone()];
+    while let Some(last) = copies.last().filter(|last| last.width().max(last.height()) > 1) {
+        let half = (last.width().div_ceil(2), last.height().div_ceil(2));
+        copies.push(image::imageops::resize(last, half.0, half.1, image::imageops::FilterType::Triangle));
+    }
+    let mut bytes = b"TEXV0005\0TEXI0001\0".to_vec();
+    let words = |bytes: &mut Vec<u8>, words: &[u32]| words.iter().for_each(|word| bytes.extend(word.to_le_bytes()));
+    words(&mut bytes, &[0, if repeats { 0 } else { 2 }, width, height, width, height, 0]);
+    bytes.extend(b"TEXB0003\0");
+    let count = u32::try_from(copies.len()).unwrap_or(1);
+    // One image, of no file format.
+    words(&mut bytes, &[1, u32::MAX, count]);
+    for copy in copies {
+        let length = u32::try_from(copy.as_raw().len()).unwrap_or(0);
+        words(&mut bytes, &[copy.width(), copy.height(), 0, 0, length]);
+        bytes.extend(copy.as_raw());
+    }
+    bytes
+}
+
 /// Parse a texture already in memory, as served straight out of a `.pkg`.
 pub fn parse_bytes(bytes: &[u8]) -> Result<Tex> {
     parse_from(std::io::Cursor::new(bytes))

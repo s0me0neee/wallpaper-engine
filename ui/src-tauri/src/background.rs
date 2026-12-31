@@ -3,7 +3,7 @@
 //! It is therefore not a child to hold on to. The engine itself says what plays and ends it, and a new one takes the old one's
 //! place; what it prints goes to a file, for a pipe would break when we leave.
 
-use crate::simulation::{self, Options};
+use crate::simulation::{self, Files, Options};
 use anyhow::{Context, Result, bail};
 use serde::Serialize;
 use std::fs::{File, OpenOptions};
@@ -57,7 +57,7 @@ pub fn stop(engine: &Path) -> Result<()> {
 }
 
 /// The wallpaper there is stays until this one has something to show, and also when it fails.
-pub fn start(app: &AppHandle, engine: &Path, dir: &Path, options: &Options, assets: Option<&Path>) -> Result<()> {
+pub fn start(app: &AppHandle, engine: &Path, dir: &Path, options: &Options, files: &Files) -> Result<()> {
     if !dir.join("project.json").is_file() {
         bail!("{} is not a wallpaper", dir.display());
     }
@@ -68,10 +68,9 @@ pub fn start(app: &AppHandle, engine: &Path, dir: &Path, options: &Options, asse
     File::create(&path).with_context(|| format!("creating {}", path.display()))?;
     let log = OpenOptions::new().append(true).open(&path).context("opening the wallpaper's log")?;
 
-    let assets = assets.filter(|_| options.we_assets);
     let mut command = command(engine);
-    command.args(simulation::arguments("desktop", dir, options, assets)).stdout(log.try_clone()?).stderr(log);
-    if assets.is_none() {
+    command.args(simulation::arguments("desktop", dir, options, files)).stdout(log.try_clone()?).stderr(log);
+    if files.assets(options).is_none() {
         command.env_remove("WE_ASSETS");
     }
     let child = command.spawn().with_context(|| format!("starting {}", engine.display()))?;

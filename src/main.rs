@@ -17,6 +17,7 @@ mod project;
 mod reader;
 mod render;
 mod scene;
+mod settings;
 mod shader;
 mod simulate;
 mod sound;
@@ -95,6 +96,15 @@ struct SimulateArgs {
     /// How loud the wallpaper's own music and sounds are, from 0 to 1. Half is where Wallpaper Engine starts.
     #[arg(long, value_name = "LEVEL", default_value_t = 0.5)]
     volume: f32,
+
+    /// What the user has chosen for the wallpaper's own settings: a JSON file of `{"name": value}`, over the values in
+    /// `project.json`. There need be none yet. A web page is told when it changes.
+    #[arg(long, value_name = "FILE")]
+    properties: Option<PathBuf>,
+
+    /// Open where a window with this wallpaper is, and close that one once there is something to see (Windows).
+    #[arg(long)]
+    in_place: bool,
 
     /// Play none of the wallpaper's own sounds.
     #[arg(long, conflicts_with = "volume")]
@@ -654,6 +664,7 @@ fn playable(project: &Project, assets: Option<PathBuf>) -> Result<(pkg::Archive,
     }
     let mut archive = pkg::Archive::open(project::require_package(project)?)?;
     archive.set_fallback(assets);
+    scene::picked::place(&mut archive, &project.properties);
     let scene = scene::made::load(&mut archive, &project.properties)?;
     Ok((archive, scene))
 }
@@ -661,14 +672,19 @@ fn playable(project: &Project, assets: Option<PathBuf>) -> Result<(pkg::Archive,
 /// Play a wallpaper live: in a window, or as the desktop background.
 fn run_simulate(args: &SimulateArgs, background: Option<desktop::PauseFor>) -> Result<()> {
     let background = background.map(|pause| desktop::Settings { name: args.wallpaper.to_string_lossy().into_owned(), pause });
-    let project = project::load(&args.wallpaper)?;
+    let mut project = project::load(&args.wallpaper)?;
+    let chosen = args.properties.as_deref().map(settings::Chosen::open).transpose()?;
     if project.kind == Kind::Web {
         println!("{}", project::display_name(&project));
-        let settings = web::Settings { fps: args.fps, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume }, background };
-        return web::run(&project, &settings);
+        let settings = web::Settings { fps: args.fps, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume }, background, chosen };
+        return web::run(&project, settings);
     }
     if let Some(reason) = unsupported_reason(&project) {
         bail!("cannot simulate {}: {reason}", project::display_name(&project));
+    }
+
+    if let Some((_, chosen)) = chosen {
+        project.properties = settings::over(&project.properties, &chosen);
     }
 
     let assets = we_assets(args.we_assets.as_ref());
@@ -695,7 +711,8 @@ fn run_simulate(args: &SimulateArgs, background: Option<desktop::PauseFor>) -> R
         println!("  playing as the desktop background — Ctrl-C to stop");
     }
     let pacing = simulate::Pacing { fps: args.fps, scale: args.scale, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume } };
-    simulate::run(&mut archive, &scene, scripts, assets.as_deref(), title, background, pacing)
+    let standing = desktop::Standing { name: args.wallpaper.to_string_lossy().into_owned(), in_place: args.in_place };
+    simulate::run(&mut archive, &scene, scripts, assets.as_deref(), title, (background, standing), pacing)
 }
 
 fn main() -> Result<()> {

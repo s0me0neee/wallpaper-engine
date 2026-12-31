@@ -10,6 +10,7 @@ pub mod made;
 pub mod mesh;
 pub mod model;
 pub mod particle;
+pub mod picked;
 pub mod puppet;
 pub mod render;
 pub mod script;

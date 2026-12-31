@@ -78,7 +78,7 @@ pub fn run(
     scripts: Option<scripting::ScriptHost>,
     assets: Option<&Path>,
     title: &str,
-    background: Option<desktop::Settings>,
+    (background, standing): (Option<desktop::Settings>, desktop::Standing),
     pacing: Pacing,
 ) -> Result<()> {
     // The groundwork is deliberately *not* done here: which resolution to
@@ -96,6 +96,7 @@ pub fn run(
         assets: assets.map(Path::to_path_buf),
         presentation,
         background,
+        standing,
         watch: None,
         paused: None,
         fps: pacing.fps,
@@ -123,6 +124,7 @@ struct App<'a> {
     assets: Option<PathBuf>,
     presentation: Presentation,
     background: Option<desktop::Settings>,
+    standing: desktop::Standing,
     /// Looks after the window, from its first frame on.
     watch: Option<desktop::Watch>,
     /// Since when it has been paused.
@@ -1368,7 +1370,7 @@ const BACKGROUND_FPS: f32 = 60.0;
 /// exactly and a desktop background merely holds.
 fn open_gl_window(
     event_loop: &ActiveEventLoop,
-    background: Option<&desktop::Settings>,
+    (background, standing): (Option<&desktop::Settings>, &desktop::Standing),
     title: &str,
     render_size: (u32, u32),
     screen: Option<MonitorHandle>,
@@ -1388,7 +1390,7 @@ fn open_gl_window(
             // On Windows it is shown once it is where it belongs.
             .with_visible(!cfg!(windows))
     } else {
-        attributes.with_inner_size(winit::dpi::PhysicalSize::new(render_size.0, render_size.1))
+        desktop::placed(attributes.with_inner_size(winit::dpi::PhysicalSize::new(render_size.0, render_size.1)), standing)
     };
 
     let template = ConfigTemplateBuilder::new().with_alpha_size(8);
@@ -1404,6 +1406,8 @@ fn open_gl_window(
         // anything between here and the attach is an ordinary window sitting
         // over whatever the user was looking at.
         desktop::attach(&window, &background.name)?;
+    } else {
+        desktop::mark(&window, standing);
     }
 
     let display = config.display();
@@ -1551,7 +1555,7 @@ impl App<'_> {
             gl,
             #[cfg(windows)]
             canvas,
-        } = open_gl_window(event_loop, self.background.as_ref(), &self.title, (width, height), screen, self.fps)?;
+        } = open_gl_window(event_loop, (self.background.as_ref(), &self.standing), &self.title, (width, height), screen, self.fps)?;
         // Which GPU the context landed on: offload variables decide it, and nothing else says so.
         println!("  GL renderer {}", pass::renderer(&gl));
 
@@ -3243,7 +3247,7 @@ impl ApplicationHandler for App<'_> {
                     Ok(true) => event_loop.exit(),
                     Ok(false) => {
                         if let Some(state) = self.state.as_ref().filter(|_| self.watch.is_none()) {
-                            self.watch = desktop::Watch::new(&state.window, self.background.as_ref().map(|background| background.pause));
+                            self.watch = desktop::Watch::new(&state.window, self.background.as_ref().map(|background| background.pause), Some(&self.standing));
                         }
                     }
                     Err(error) => {

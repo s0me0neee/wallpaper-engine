@@ -6,8 +6,10 @@
 use crate::desktop;
 use crate::export::Resolution;
 use crate::project::{self, Project};
+use crate::settings;
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+mod picked;
 #[cfg(windows)]
 mod runtime;
 #[cfg(windows)]
@@ -25,15 +27,17 @@ pub struct Settings {
     pub volume: f32,
     /// Set to be the desktop background, not a window.
     pub background: Option<desktop::Settings>,
+    /// What the user has chosen for the page, and the file that is from.
+    pub chosen: Option<(settings::Chosen, Map<String, Value>)>,
 }
 
 #[cfg(windows)]
-pub fn run(project: &Project, settings: &Settings) -> Result<()> {
+pub fn run(project: &Project, settings: Settings) -> Result<()> {
     view::run(project, settings)
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Project, _: &Settings) -> Result<()> {
+pub fn run(_: &Project, _: Settings) -> Result<()> {
     anyhow::bail!("web wallpapers play on Windows only so far")
 }
 
@@ -53,20 +57,32 @@ fn address(project: &Project) -> Result<String> {
     let mut address = format!("http://{}", origin(project));
     for part in inside.components() {
         address.push('/');
-        for byte in part.as_os_str().to_string_lossy().bytes() {
-            if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
-                address.push(char::from(byte));
-            } else {
-                address.extend(format!("%{byte:02X}").chars());
-            }
-        }
+        address.push_str(&encoded(&part.as_os_str().to_string_lossy()));
     }
     Ok(address)
 }
 
+/// `part` of an address, percent-encoded.
+fn encoded(part: &str) -> String {
+    let mut encoded = String::new();
+    for byte in part.bytes() {
+        if byte.is_ascii_alphanumeric() || b"-._~".contains(&byte) {
+            encoded.push(char::from(byte));
+        } else {
+            encoded.extend(format!("%{byte:02X}").chars());
+        }
+    }
+    encoded
+}
+
+/// Where the files are that the user picked for the page (`picked`).
+fn picked_origin(project: &Project) -> String {
+    format!("p{}", origin(project))
+}
+
 /// What runs in the page before its own scripts.
-fn script(properties: &Map<String, Value>, fps: f32, volume: f32) -> String {
-    let host = json!({ "properties": properties, "fps": fps.round(), "volume": volume });
+fn script(properties: &Map<String, Value>, (folders, at): (&picked::Folders, &str), fps: f32, volume: f32) -> String {
+    let host = json!({ "properties": properties, "folders": folders, "picked": format!("http://{at}/"), "fps": fps.round(), "volume": volume });
     format!("(() => {{ const HOST = {host};\n{HOST}}})();")
 }
 

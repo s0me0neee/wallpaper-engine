@@ -1,18 +1,20 @@
 //! The window a web wallpaper's page is in, on Windows.
 
-use super::{Settings, address, news, origin, runtime, script};
+use super::picked::Picked;
+use super::{Settings, address, news, origin, picked_origin, runtime, script};
 use crate::audio::{Ear, Levels};
 use crate::desktop::{self, Presentation, Watch, explorer};
 use crate::media::Media;
 use crate::project::{self, Project};
+use crate::settings::{self, Chosen};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 use webview2_com::Microsoft::Web::WebView2::Win32::{
-    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS,
-    COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_ERROR_STATUS, ICoreWebView2,
+    COREWEBVIEW2_CAPTURE_PREVIEW_IMAGE_FORMAT_PNG, COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW,
+    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS, COREWEBVIEW2_KEY_EVENT_KIND_KEY_DOWN, COREWEBVIEW2_PERMISSION_STATE_DENY, COREWEBVIEW2_WEB_ERROR_STATUS, ICoreWebView2,
     ICoreWebView2_3, ICoreWebView2_4, ICoreWebView2_8, ICoreWebView2Controller, ICoreWebView2Settings3,
 };
 use webview2_com::{
@@ -51,13 +53,18 @@ enum Said {
     Quit,
 }
 
-pub fn run(project: &Project, settings: &Settings) -> Result<()> {
+pub fn run(project: &Project, mut settings: Settings) -> Result<()> {
+    let chosen = settings.chosen.take();
     let address = address(project)?;
     let event_loop = desktop::event_loop(if settings.background.is_some() { Presentation::Background } else { Presentation::Window })?;
     let (tell, said) = channel();
     let wake = event_loop.create_proxy();
     let mut app = App {
         project,
+        shown: chosen.as_ref().map_or_else(|| project.properties.clone(), |(_, values)| settings::over(&project.properties, values)),
+        chosen: chosen.map(|(file, _)| file),
+        looked: Instant::now(),
+        picked: None,
         settings,
         address,
         tell: Teller { tell, wake },
@@ -93,7 +100,12 @@ impl Teller {
 
 struct App<'a> {
     project: &'a Project,
-    settings: &'a Settings,
+    settings: Settings,
+    /// The page's settings as the user has them, and where that may change.
+    shown: serde_json::Map<String, Value>,
+    chosen: Option<Chosen>,
+    looked: Instant,
+    picked: Option<Picked>,
     address: String,
     tell: Teller,
     said: Receiver<Said>,
@@ -193,20 +205,21 @@ impl App<'_> {
         let page = unsafe { controller.CoreWebView2() }.context("reaching the page")?;
         restrict(&page, self.settings.volume <= 0.0)?;
         listen(&controller, &page, &origin(self.project), &self.tell)?;
-        add_script(&page, &script(&self.project.properties, fps, self.settings.volume))?;
+        let picked = Picked::new(data.with_file_name("web-files").join(origin(self.project)))?;
+        let mut told = self.shown.clone();
+        let folders = picked.share(&mut told);
+        add_script(&page, &script(&told, (&folders, &picked_origin(self.project)), fps, self.settings.volume))?;
 
         let root = std::path::absolute(&self.project.root).context("finding the wallpaper's folder")?;
         let view = View { window, controller, page, paused: false, muted: self.settings.volume <= 0.0, pointer: ((-1, -1), false) };
-        unsafe {
-            view.page
-                .cast::<ICoreWebView2_3>()?
-                .SetVirtualHostNameToFolderMapping(
-                    &HSTRING::from(origin(self.project)),
-                    &HSTRING::from(root.as_path()),
-                    COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS,
-                )
+        for (at, folder, access) in [
+            (origin(self.project), root.as_path(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_DENY_CORS),
+            (picked_origin(self.project), picked.folder.as_path(), COREWEBVIEW2_HOST_RESOURCE_ACCESS_KIND_ALLOW),
+        ] {
+            unsafe { view.page.cast::<ICoreWebView2_3>()?.SetVirtualHostNameToFolderMapping(&HSTRING::from(at), &HSTRING::from(folder), access) }
                 .context("giving the page its files")?;
         }
+        self.picked = Some(picked);
         view.fill(view.window.inner_size())?;
         unsafe { view.page.Navigate(&HSTRING::from(self.address.as_str())) }.context("opening the page")?;
         Ok(view)
@@ -237,6 +250,26 @@ impl App<'_> {
         Ok(true)
     }
 
+    /// Tell the page of the settings that have changed.
+    fn choose(&mut self) {
+        let (Some(chosen), Some(view), Some(picked)) = (&mut self.chosen, &self.view, &self.picked) else { return };
+        if self.looked.elapsed() < LOOK_EVERY {
+            return;
+        }
+        self.looked = Instant::now();
+        let values = match chosen.changed() {
+            None => return,
+            Some(Ok(values)) => values,
+            Some(Err(error)) => return eprintln!("  {error:#}"),
+        };
+        let shown = settings::over(&self.project.properties, &values);
+        let before = std::mem::replace(&mut self.shown, shown);
+        let mut told = self.shown.clone();
+        let folders = picked.share(&mut told);
+        told.retain(|name, _| before.get(name) != self.shown.get(name));
+        view.post(&json!({ "user": told, "folders": folders }));
+    }
+
     /// Tell the page what it has asked to hear of, and take its picture when one is wanted.
     fn tick(&mut self) -> Result<bool> {
         while let Ok(said) = self.said.try_recv() {
@@ -244,9 +277,10 @@ impl App<'_> {
                 return Ok(false);
             }
         }
+        self.choose();
         let (Some(view), Some(loaded)) = (&mut self.view, self.loaded) else { return Ok(true) };
         if self.watch.is_none() {
-            self.watch = Watch::new(&view.window, self.settings.background.as_ref().map(|background| background.pause));
+            self.watch = Watch::new(&view.window, self.settings.background.as_ref().map(|background| background.pause), None);
         }
         if let Some(watch) = &mut self.watch {
             view.pause(watch.hidden().unwrap_or(false));

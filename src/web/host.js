@@ -1,8 +1,8 @@
 // What Wallpaper Engine gives a web wallpaper's page, put there before any script of its own runs.
-// `HOST` is { properties, fps, volume }, written in front of this by `web::script`.
+// `HOST` is { properties, folders, picked, fps, volume }, written in front of this by `web::script`.
 (() => {
     if (window !== window.top || !window.chrome?.webview) return;
-    const { properties, fps, volume } = HOST;
+    const { properties, folders, picked, fps, volume } = HOST;
     const native = window.chrome.webview;
     const tell = (said) => native.postMessage(JSON.stringify(said));
 
@@ -23,12 +23,63 @@
         }
     };
 
-    // The settings come once, right after `load`. A listener set later hears nothing (recorded).
+    // Files the user picked are at an address of their own, and pages look for them at `file:///` and what the setting says.
+    const real = (text) => typeof text === "string" ? text.replace(/file:\/{2,3}picked\//g, () => picked) : text;
+    for (const [type, own] of [[HTMLImageElement, true], [HTMLMediaElement, true], [HTMLSourceElement, false]]) {
+        const src = Object.getOwnPropertyDescriptor(type.prototype, "src");
+        Object.defineProperty(type.prototype, "src", { ...src, set(value) {
+            const there = real(value);
+            // Or a canvas it is drawn on could not be read, as it can in WE.
+            if (own && there !== value) this.crossOrigin = "anonymous";
+            src.set.call(this, there);
+        } });
+    }
+    const ask = window.fetch, open = XMLHttpRequest.prototype.open;
+    window.fetch = (what, ...rest) => ask.call(window, real(what), ...rest);
+    XMLHttpRequest.prototype.open = function (method, url, ...rest) {
+        return open.call(this, method, real(String(url)), ...rest);
+    };
+    // The rest is styles and markup, which can be put right a moment later.
+    const mend = (element) => {
+        for (const name of ["style", "src", "href", "poster"]) {
+            const value = element.getAttribute?.(name);
+            if (value?.includes("file://") && real(value) !== value) element.setAttribute(name, real(value));
+        }
+        if (element.localName === "style" && real(element.textContent) !== element.textContent) element.textContent = real(element.textContent);
+    };
+    new MutationObserver((changes) => {
+        for (const { target, addedNodes } of changes) {
+            mend(target);
+            for (const node of addedNodes) if (node.nodeType === 1) [node, ...node.querySelectorAll("[style], [src], [href], [poster], style")].forEach(mend);
+        }
+    }).observe(document, { subtree: true, childList: true, attributes: true, attributeFilter: ["style", "src", "href", "poster"] });
+
+    // The settings come right after `load`, and then those that change. A listener set later hears nothing of the first (recorded).
+    let told = false;
+    const listing = (name, before, now) => {
+        const listener = window.wallpaperPropertyListener;
+        const added = now.filter((file) => !before.includes(file)), removed = before.filter((file) => !now.includes(file));
+        if (removed.length && listener?.userDirectoryFilesRemoved) call(() => listener.userDirectoryFilesRemoved(name, removed));
+        if (added.length && listener?.userDirectoryFilesAddedOrChanged) call(() => listener.userDirectoryFilesAddedOrChanged(name, added));
+    };
+    const whole = (name) => properties[name]?.mode === "fetchall";
     addEventListener("load", () => setTimeout(() => {
+        told = true;
         const listener = window.wallpaperPropertyListener;
         if (listener?.applyUserProperties) call((given) => listener.applyUserProperties(given), properties);
         if (listener?.applyGeneralProperties) call((given) => listener.applyGeneralProperties(given), { fps });
+        for (const [name, files] of Object.entries(folders)) if (whole(name)) listing(name, [], files);
     }));
+    const choose = (changed, now) => {
+        const before = { ...folders };
+        Object.assign(properties, changed);
+        for (const name of Object.keys(folders)) delete folders[name];
+        Object.assign(folders, now);
+        if (!told) return;
+        const listener = window.wallpaperPropertyListener;
+        if (listener?.applyUserProperties) call((given) => listener.applyUserProperties(given), changed);
+        for (const name of new Set([...Object.keys(before), ...Object.keys(folders)])) if (whole(name)) listing(name, before[name] ?? [], folders[name] ?? []);
+    };
 
     // Both sides' 64 bands, left first, thirty times a second.
     let hears = null;
@@ -51,8 +102,11 @@
     }
     window.wallpaperMediaIntegration = { PLAYBACK_STOPPED: 0, PLAYBACK_PLAYING: 1, PLAYBACK_PAUSED: 2 };
 
-    // Nobody has chosen a folder: there is no way to yet.
-    window.wallpaperRequestRandomFileForProperty = (name, answer) => answer?.(name, "");
+    // One of the files of the folder that was picked, or "" at once when none was (recorded).
+    window.wallpaperRequestRandomFileForProperty = (name, answer) => {
+        const files = folders[name] ?? [];
+        answer?.(name, files[Math.floor(Math.random() * files.length)] ?? "");
+    };
     window.wallpaperGetUtilities = () => ({ isWallpaper: () => true, isScreensaver: () => false });
 
     // What plays stands still while the wallpaper is paused, and goes on where it was. An element need not be in the document.
@@ -71,6 +125,7 @@
     };
 
     native.addEventListener("message", ({ data }) => {
+        if (data.user) choose(data.user, data.folders);
         if (data.audio && hears) call(hears, data.audio);
         if (data.media) {
             latest[data.media] = data.event;

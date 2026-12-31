@@ -4,7 +4,7 @@
 //! holds the icons and the picture as two children, and a wallpaper goes between them; before, a `WorkerW` appeared behind the
 //! window with the icons, and a wallpaper goes into it (plan.md §4.54).
 
-use super::PauseFor;
+use super::{PauseFor, Standing};
 use anyhow::{Context, Result, bail};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::time::{Duration, Instant};
@@ -15,25 +15,30 @@ use windows::Win32::Graphics::Gdi::{
     MonitorFromWindow, ScreenToClient,
 };
 use windows::Win32::System::StationsAndDesktops::{CloseDesktop, DESKTOP_ACCESS_FLAGS, DESKTOP_CONTROL_FLAGS, OpenInputDesktop};
+use windows::Win32::System::SystemInformation::GetTickCount64;
 use windows::Win32::System::Threading::GetCurrentProcessId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetAsyncKeyState, VK_LBUTTON};
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowExW, FindWindowW, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetClientRect,
-    GetCursorPos, GetParent, GetPropW, GetWindowLongPtrW, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
-    LWA_ALPHA, PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SendMessageTimeoutW,
+    GetCursorPos, GetParent, GetPropW, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, InternalGetWindowText, IsIconic, IsWindowVisible,
+    LWA_ALPHA, PostMessageW, SMTO_NORMAL, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageTimeoutW,
     SetLayeredWindowAttributes, SetParent, SetPropW, SetWindowLongPtrW, SetWindowPos, SetWindowTextW, ShowWindow, WM_CLOSE,
     WS_CHILD, WS_CLIPCHILDREN, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
     WINDOW_EX_STYLE, WindowFromPoint,
 };
 use windows::core::{BOOL, HSTRING, PCWSTR, w};
-use winit::window::Window;
+use winit::dpi::{PhysicalPosition, PhysicalSize};
+use winit::window::{Window, WindowAttributes};
 
 /// How often to look at what is in front.
 pub const LOOK_EVERY: Duration = Duration::from_millis(250);
 /// How long Explorer may take to have a desktop, which it does not while it starts.
 const PATIENCE: Duration = Duration::from_secs(30);
-/// What marks a window as a wallpaper of ours.
+/// What marks a window as a wallpaper of ours on the desktop, with when it came there; and one that is an ordinary window.
 const MARK: PCWSTR = w!("wallpaper-engine.desktop");
+const WINDOW_MARK: PCWSTR = w!("wallpaper-engine.window");
+/// Which wallpaper is in such a window.
+const WINDOW_NAME: PCWSTR = w!("wallpaper-engine.name");
 
 pub fn handle(window: &Window) -> Result<HWND> {
     let RawWindowHandle::Win32(handle) = window.window_handle().context("the window has no handle")?.as_raw() else {
@@ -107,7 +112,7 @@ pub fn attach(window: &Window, name: &str) -> Result<()> {
         SetWindowLongPtrW(window, GWL_STYLE, isize::try_from((WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS).0)?);
         let _ = EnableWindow(window, false);
         SetParent(window, Some(host)).context("putting the window on the desktop")?;
-        SetPropW(window, MARK, Some(HANDLE(window.0))).context("marking the window")?;
+        SetPropW(window, MARK, Some(now())).context("marking the window")?;
         fill(window, host)?;
         SetWindowPos(window, front, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE)
             .context("putting the window behind the icons")?;
@@ -166,12 +171,71 @@ pub fn playing() -> Vec<String> {
     ours().into_iter().map(name).collect()
 }
 
-/// Ask the wallpapers on the desktop to end, but for `spared`.
-pub fn end(spared: Option<HWND>) {
-    for window in ours().into_iter().filter(|&window| Some(window) != spared) {
-        // Safety: as in `place`.
-        let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+/// Ask the wallpapers on the desktop to end; with `after`, those that were there before it. One that came later will ask us.
+pub fn end(after: Option<HWND>) {
+    close(ours(), MARK, after);
+}
+
+fn close(windows: Vec<HWND>, mark: PCWSTR, after: Option<HWND>) {
+    // Safety: here and below, as in `place`.
+    let since = |window| unsafe { GetPropW(window, mark) }.0 as usize;
+    for window in windows {
+        if after.is_none_or(|after| window != after && since(window) <= since(after)) {
+            let _ = unsafe { PostMessageW(Some(window), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
     }
+}
+
+/// The time, for a mark: never nothing, and later for what comes later, in whichever process.
+fn now() -> HANDLE {
+    // Safety: asks for the time.
+    let ticks = unsafe { GetTickCount64() };
+    HANDLE(usize::try_from(ticks).unwrap_or(usize::MAX).max(1) as *mut core::ffi::c_void)
+}
+
+/// A wallpaper's name, for a mark.
+fn named(name: &str) -> HANDLE {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hasher = DefaultHasher::new();
+    name.hash(&mut hasher);
+    HANDLE(usize::try_from(hasher.finish()).unwrap_or(usize::MAX).max(1) as *mut core::ffi::c_void)
+}
+
+/// The ordinary windows that show the wallpaper `name`.
+fn windows_of(name: &str) -> Vec<HWND> {
+    let name = named(name);
+    tops().into_iter().filter(|&top| unsafe { GetPropW(top, WINDOW_NAME) } == name).collect()
+}
+
+/// Let others know what is in an ordinary window, and show one that takes another's place: behind that one, which covers it
+/// until it has something to show.
+pub fn mark(window: &Window, standing: &Standing) {
+    if let Ok(window) = handle(window) {
+        let before = windows_of(&standing.name).into_iter().next();
+        unsafe {
+            if !IsWindowVisible(window).as_bool() {
+                let _ = SetWindowPos(window, before, 0, 0, 0, 0, SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW);
+            }
+            let _ = SetPropW(window, WINDOW_MARK, Some(now()));
+            let _ = SetPropW(window, WINDOW_NAME, Some(named(&standing.name)));
+        }
+    }
+}
+
+/// With `in_place`, a window as large and where the one before it is, which does not take the keyboard from whoever has it.
+pub fn placed(attributes: WindowAttributes, standing: &Standing) -> WindowAttributes {
+    let Some(before) = windows_of(&standing.name).into_iter().next().filter(|_| standing.in_place) else { return attributes };
+    let (mut outer, mut inner) = (RECT::default(), RECT::default());
+    let known = unsafe { GetWindowRect(before, &raw mut outer).and_then(|()| GetClientRect(before, &raw mut inner)) }.is_ok();
+    if !known || inner.right <= 0 || unsafe { IsIconic(before) }.as_bool() {
+        return attributes;
+    }
+    attributes
+        .with_position(PhysicalPosition::new(outer.left, outer.top))
+        .with_inner_size(PhysicalSize::new(inner.right, inner.bottom))
+        .with_active(false)
+        // Until `mark`.
+        .with_visible(false)
 }
 
 fn is_desktop(class: &str) -> bool {
@@ -250,11 +314,13 @@ pub struct Watch {
 }
 
 impl Watch {
-    pub fn new(window: &Window, pause: Option<PauseFor>) -> Option<Self> {
+    pub fn new(window: &Window, pause: Option<PauseFor>, standing: Option<&Standing>) -> Option<Self> {
         let window = handle(window).ok()?;
         if pause.is_some() {
             // The wallpaper before stays until there is something to see of this one.
             end(Some(window));
+        } else if let Some(standing) = standing.filter(|standing| standing.in_place) {
+            close(windows_of(&standing.name), WINDOW_MARK, Some(window));
         }
         Some(Watch { window, pause, looked: None, hidden: false, held: false })
     }

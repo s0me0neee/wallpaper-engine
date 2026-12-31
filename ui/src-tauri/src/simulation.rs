@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 
 const ENGINE: &str = "wallpaper-engine";
 
@@ -35,6 +35,22 @@ pub struct Options {
     pub we_assets: bool,
     /// Only for a wallpaper on the desktop; `None` is the engine's own, maximized windows and all that fills a screen.
     pub pause_for: Option<PauseFor>,
+    /// Only for a window: take the place of the one that plays the wallpaper now, once there is something to see.
+    #[serde(default)]
+    pub in_place: bool,
+}
+
+/// What the engine reads besides the wallpaper.
+pub struct Files {
+    pub assets: Option<PathBuf>,
+    /// The settings chosen for the wallpaper; there need be no such file yet.
+    pub properties: PathBuf,
+}
+
+impl Files {
+    pub fn assets(&self, options: &Options) -> Option<&Path> {
+        self.assets.as_deref().filter(|_| options.we_assets)
+    }
 }
 
 #[derive(Deserialize, Clone, Copy, Debug)]
@@ -49,6 +65,16 @@ pub struct Running {
     /// The wallpaper's directory, which is also how the window names it.
     pub id: String,
     handle: Arc<duct::ReaderHandle>,
+    /// Those it is taking over from, which end by themselves when it asks them to.
+    before: Vec<Arc<duct::ReaderHandle>>,
+}
+
+impl Running {
+    fn kill(&self) {
+        for handle in self.before.iter().chain([&self.handle]) {
+            let _ = handle.kill();
+        }
+    }
 }
 
 pub type Slot = Mutex<Option<Running>>;
@@ -94,7 +120,7 @@ pub fn hide_console(command: &mut std::process::Command) {
     let _ = command;
 }
 
-pub fn arguments(command: &str, dir: &Path, options: &Options, assets: Option<&Path>) -> Vec<std::ffi::OsString> {
+pub fn arguments(command: &str, dir: &Path, options: &Options, files: &Files) -> Vec<std::ffi::OsString> {
     let mut args = vec![command.into(), dir.as_os_str().to_owned()];
     if let Some(fps) = options.fps {
         args.extend(["--fps".into(), fps.to_string().into()]);
@@ -115,27 +141,34 @@ pub fn arguments(command: &str, dir: &Path, options: &Options, assets: Option<&P
         };
         args.extend(["--pause-for".into(), what.into()]);
     }
-    if let Some(assets) = assets {
+    if command == "simulate" && options.in_place {
+        args.push("--in-place".into());
+    }
+    args.extend(["--properties".into(), files.properties.as_os_str().to_owned()]);
+    if let Some(assets) = files.assets(options) {
         args.extend(["--we-assets".into(), assets.as_os_str().to_owned()]);
     }
     args
 }
 
 /// Replaces whatever is already running, as picking a new wallpaper in WE does.
-pub fn start(app: &AppHandle, slot: &Slot, engine: &Path, dir: &Path, options: &Options, assets: Option<&Path>) -> Result<()> {
+pub fn start(app: &AppHandle, slot: &Slot, engine: &Path, dir: &Path, options: &Options, files: &Files) -> Result<()> {
     if !dir.join("project.json").is_file() {
         bail!("{} is not a wallpaper", dir.display());
     }
-    stop(slot);
     let id = dir.to_string_lossy().into_owned();
+    // Windows only: elsewhere the engine does not know of the window before it.
+    let before = if options.in_place && cfg!(windows) { taken_over(slot, &id) } else { None };
+    if before.is_none() {
+        stop(slot);
+    }
 
-    let assets = assets.filter(|_| options.we_assets);
-    let mut expression = duct::cmd(engine, arguments("simulate", dir, options, assets)).stderr_to_stdout().unchecked().before_spawn(|command| {
+    let mut expression = duct::cmd(engine, arguments("simulate", dir, options, files)).stderr_to_stdout().unchecked().before_spawn(|command| {
         hide_console(command);
         Ok(())
     });
     // Without `--we-assets` the engine would still read `WE_ASSETS`; stand-ins must mean stand-ins.
-    if assets.is_none() {
+    if files.assets(options).is_none() {
         expression = expression.env_remove("WE_ASSETS");
     }
     let handle = Arc::new(expression.reader().with_context(|| format!("starting {}", engine.display()))?);
@@ -143,24 +176,43 @@ pub fn start(app: &AppHandle, slot: &Slot, engine: &Path, dir: &Path, options: &
     let reader = Arc::clone(&handle);
     let app = app.clone();
     let thread_id = id.clone();
+    if let Ok(mut running) = slot.lock() {
+        *running = Some(Running { id, handle, before: before.unwrap_or_default() });
+    }
     std::thread::spawn(move || {
         for line in BufReader::new(&*reader).lines().map_while(Result::ok) {
-            let _ = app.emit("simulation-output", Line { id: &thread_id, line });
+            if is_current(&app, &reader) {
+                let _ = app.emit("simulation-output", Line { id: &thread_id, line });
+            }
+        }
+        // One that was stopped, or has made way for another, is no news.
+        if !is_current(&app, &reader) {
+            return;
         }
         let code = reader.try_wait().ok().flatten().and_then(|output| output.status.code());
+        stop(&app.state::<crate::App>().running);
         let _ = app.emit("simulation-exit", Exit { id: &thread_id, code });
     });
-
-    if let Ok(mut running) = slot.lock() {
-        *running = Some(Running { id, handle });
-    }
     Ok(())
+}
+
+fn is_current(app: &AppHandle, handle: &Arc<duct::ReaderHandle>) -> bool {
+    app.state::<crate::App>().running.lock().is_ok_and(|running| running.as_ref().is_some_and(|running| Arc::ptr_eq(&running.handle, handle)))
+}
+
+/// What plays `id` now and has not ended.
+fn taken_over(slot: &Slot, id: &str) -> Option<Vec<Arc<duct::ReaderHandle>>> {
+    let mut running = slot.lock().ok()?;
+    let Running { handle, mut before, .. } = running.take_if(|running| running.id == id)?;
+    before.push(handle);
+    before.retain(|handle| matches!(handle.try_wait(), Ok(None)));
+    Some(before)
 }
 
 pub fn stop(slot: &Slot) {
     let previous = slot.lock().ok().and_then(|mut running| running.take());
     if let Some(previous) = previous {
-        let _ = previous.handle.kill();
+        previous.kill();
     }
 }
 
@@ -180,19 +232,21 @@ mod tests {
 
     #[test]
     fn defaults_pass_nothing_but_the_wallpaper() {
-        let options = Options { fps: None, scale: None, volume: None, we_assets: true, pause_for: None };
-        assert_eq!(arguments("simulate", Path::new("/w"), &options, None), ["simulate", "/w"]);
-        assert_eq!(arguments("desktop", Path::new("/w"), &options, None), ["desktop", "/w"]);
+        let options = Options { fps: None, scale: None, volume: None, we_assets: true, pause_for: None, in_place: false };
+        let files = Files { assets: None, properties: "/p".into() };
+        assert_eq!(arguments("simulate", Path::new("/w"), &options, &files), ["simulate", "/w", "--properties", "/p"]);
+        assert_eq!(arguments("desktop", Path::new("/w"), &options, &files), ["desktop", "/w", "--properties", "/p"]);
     }
 
     #[test]
     fn every_option_becomes_its_flag() {
-        let options = Options { fps: Some(0.0), scale: Some(0.5), volume: Some(0.25), we_assets: true, pause_for: Some(PauseFor::Fullscreen) };
-        let desktop = arguments("desktop", Path::new("/w"), &options, None);
-        assert_eq!(desktop[desktop.len() - 2..], ["--pause-for", "fullscreen"]);
+        let options = Options { fps: Some(0.0), scale: Some(0.5), volume: Some(0.25), we_assets: true, pause_for: Some(PauseFor::Fullscreen), in_place: true };
+        let files = Files { assets: Some("/we/assets".into()), properties: "/p".into() };
+        let desktop = arguments("desktop", Path::new("/w"), &options, &files);
+        assert_eq!(desktop[8..12], ["--pause-for", "fullscreen", "--properties", "/p"]);
         assert_eq!(
-            arguments("simulate", Path::new("/w"), &options, Some(Path::new("/we/assets"))),
-            ["simulate", "/w", "--fps", "0", "--scale", "0.5", "--volume", "0.25", "--we-assets", "/we/assets"]
+            arguments("simulate", Path::new("/w"), &options, &files),
+            ["simulate", "/w", "--fps", "0", "--scale", "0.5", "--volume", "0.25", "--in-place", "--properties", "/p", "--we-assets", "/we/assets"]
         );
     }
 }

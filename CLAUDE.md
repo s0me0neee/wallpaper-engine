@@ -60,6 +60,10 @@ beside the UI executable, else this repo's `target/release`, else `PATH`. "Set a
 when the app is closed (`background.rs`): the engine is asked what plays, and its output goes to a file. The bundled default projects are unpacked scenes with no `scene.pkg`,
 so they list as unplayable.
 
+Each wallpaper's own settings (`ui/src/settings.ts`, plan.md §4.55) are kept as `{"name": value}` in the app's data folder and reach the engine
+with `--properties FILE`. A page hears of a change while it plays; a scene is started again, in a window with `--in-place`. Conditions and labels
+are workshop content: `condition.ts` reads the former without evaluating them, and labels are rebuilt from a list of tags.
+
 ### Debugging subcommands
 
 The CLI carries the tools each layer was built with; reach for them before adding new scaffolding.

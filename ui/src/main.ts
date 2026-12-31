@@ -1,6 +1,7 @@
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { openUrl, revealItemInDir } from "@tauri-apps/plugin-opener";
+import { renderSettings } from "./settings";
 
 type Source = "workshop" | "default" | "mine";
 
@@ -58,8 +59,6 @@ const state = {
   running: null as string | null,
   // What is on the desktop, or about to be.
   wallpaper: null as string | null,
-  // Exits we caused by stopping or replacing a simulation, which are not failures.
-  expectedExits: new Set<string>(),
   log: [] as string[],
   // The wallpaper whose output that is.
   logOf: null as string | null,
@@ -240,10 +239,19 @@ function field(label: string, control: HTMLElement, hint = ""): HTMLElement {
   return row;
 }
 
+// What the panel was last made from: a wallpaper that starts over for a new setting must not take the setting out of hand.
+let detailed: unknown[] = [];
+
 function renderDetails() {
   const panel = $("details");
-  panel.replaceChildren();
   const wallpaper = byDir(state.selected);
+  const now = [state.library, wallpaper, wallpaper?.dir === state.running, wallpaper?.dir === state.wallpaper];
+  if (detailed.length && now.every((part, at) => part === detailed[at])) return;
+  const same = detailed[0] === now[0] && detailed[1] === now[1];
+  const settings = same ? panel.querySelector(".settings-place") : null;
+  const scrolled = same ? panel.scrollTop : 0;
+  detailed = now;
+  panel.replaceChildren();
   if (!wallpaper) {
     panel.append(element("div", "details-empty", "Select a wallpaper to see its details. Double-click a playable one to play it in a window."));
     return;
@@ -287,7 +295,12 @@ function renderDetails() {
   panel.append(hero, element("h2", "title", wallpaper.title), meta);
   if (wallpaper.tags.length) panel.append(tags);
   panel.append(actions);
-  if (!wallpaper.blocked) panel.append(renderOptions());
+  if (!wallpaper.blocked) {
+    const { dir, kind } = wallpaper;
+    // The wallpaper's own come last: some have hundreds.
+    const own = settings ?? renderSettings({ dir, kind, changed: () => settingsChanged(wallpaper), failed: showError });
+    panel.append(renderOptions(), own);
+  }
 
   const links = element("div", "links");
   const reveal = element("button", "link-button", "Show in folder");
@@ -308,6 +321,7 @@ function renderDetails() {
     panel.append(description);
   }
   panel.append(element("div", "path", wallpaper.dir));
+  panel.scrollTop = scrolled;
 }
 
 function renderOptions(): HTMLElement {
@@ -518,9 +532,8 @@ async function removeWallpaper() {
   renderAll();
 }
 
-async function simulate(wallpaper: Wallpaper) {
-  if (state.running) state.expectedExits.add(state.running);
-  const options = playbackOptions();
+async function simulate(wallpaper: Wallpaper, inPlace = false) {
+  const options = { ...playbackOptions(), in_place: inPlace };
   state.log = [`$ simulate ${wallpaper.dir}`];
   state.logOf = wallpaper.dir;
   $("log-title").textContent = `Output — ${wallpaper.title}`;
@@ -537,7 +550,6 @@ async function simulate(wallpaper: Wallpaper) {
 }
 
 async function stop() {
-  if (state.running) state.expectedExits.add(state.running);
   await invoke("stop_simulation").catch(showError);
   state.running = null;
   renderAll();
@@ -589,6 +601,18 @@ function wireToolbar() {
   });
 }
 
+// A page is told of its settings by the engine. A scene is made with them, and starts over behind the one that is seen.
+const RESTART_AFTER = 400;
+let restart = 0;
+function settingsChanged(wallpaper: Wallpaper) {
+  if (wallpaper.kind === "web") return;
+  window.clearTimeout(restart);
+  restart = window.setTimeout(() => {
+    if (state.running === wallpaper.dir) void simulate(wallpaper, true);
+    if (state.wallpaper === wallpaper.dir) void setWallpaper(wallpaper);
+  }, RESTART_AFTER);
+}
+
 // The settings for the desktop count at once, for what is on it already.
 function applyToWallpaper() {
   const wallpaper = byDir(state.wallpaper);
@@ -614,11 +638,10 @@ async function wireSimulationEvents() {
   await listen("simulation-output", print);
   await listen("wallpaper-output", print);
   await listen<{ id: string; code: number | null }>("simulation-exit", ({ payload }) => {
-    const expected = state.expectedExits.delete(payload.id);
     if (payload.id !== state.running) return;
     state.running = null;
     state.log.push(`[exited${payload.code === null ? " on a signal" : ` with code ${payload.code}`}]`);
-    if (!expected && payload.code !== 0) {
+    if (payload.code !== 0) {
       showError(`${byDir(payload.id)?.title ?? payload.id} stopped unexpectedly — see Output.`);
       setLogOpen(true);
     }

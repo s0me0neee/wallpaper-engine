@@ -98,12 +98,14 @@ pub struct Archive {
     /// stock texture or material the package never shipped (`materials/particle/normal_ring_smooth.tex`,
     /// `materials/util/effectcomposebackground.json`), and without it the layer's whole chain drops.
     fallback: Option<PathBuf>,
+    /// Entries of our own, in the place of the package's.
+    laid: HashMap<String, Vec<u8>>,
 }
 
 impl Archive {
     /// One that holds nothing, for a wallpaper that is no package.
     pub fn empty() -> Self {
-        Archive { file: None, blob_start: 0, total: 0, index: HashMap::new(), fallback: None }
+        Archive { file: None, blob_start: 0, total: 0, index: HashMap::new(), fallback: None, laid: HashMap::new() }
     }
 
     pub fn open(path: &Path) -> Result<Self> {
@@ -129,6 +131,7 @@ impl Archive {
             total,
             index,
             fallback: None,
+            laid: HashMap::new(),
         })
     }
 
@@ -138,14 +141,21 @@ impl Archive {
         self.fallback = root;
     }
 
+    /// Have `path` be `bytes` from now on.
+    pub fn lay_over(&mut self, path: &str, bytes: Vec<u8>) {
+        self.laid.insert(normalize(path), bytes);
+    }
+
     /// Every entry path in the archive, in no particular order.
     pub fn paths(&self) -> impl Iterator<Item = &str> {
-        self.index.values().map(|entry| entry.path.as_str())
+        let laid = self.laid.keys().filter(|path| !self.index.contains_key(*path));
+        self.index.values().map(|entry| entry.path.as_str()).chain(laid.map(String::as_str))
     }
 
     /// Whether the archive holds an entry, without reading it.
     pub fn contains(&self, path: &str) -> bool {
-        self.index.contains_key(&normalize(path))
+        let path = normalize(path);
+        self.index.contains_key(&path) || self.laid.contains_key(&path)
     }
 
     /// Read one entry into memory.
@@ -156,6 +166,9 @@ impl Archive {
     /// The first `limit` bytes of an entry, or all of a shorter one: enough to tell what a texture is without
     /// reading the tens of megabytes behind its header.
     pub fn read_head(&mut self, path: &str, limit: usize) -> Result<Vec<u8>> {
+        if let Some(bytes) = self.laid.get(&normalize(path)) {
+            return Ok(bytes[..bytes.len().min(limit)].to_vec());
+        }
         let Some(entry) = self.index.get(&normalize(path)) else {
             return self.read_fallback(path).with_context(|| format!("{path:?} is not in the package"));
         };

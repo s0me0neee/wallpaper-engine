@@ -2991,6 +2991,30 @@ screen counts on any screen, one that covers what the taskbar leaves counts on o
 pauses always. The scene's clock stops with it, on macOS too, so a video or a song goes on where it was. 2240586573 takes 27 % of a core playing and .5 % paused. Not done: pausing
 on battery, when another program plays sound, or by program; more than the main screen.
 
+### 4.55 A wallpaper's own settings (2026-12-30)
+
+WE's panel beside each wallpaper (`general.properties`). 118 of the 152 wallpapers here have something in it, up to 371 rows.
+
+- **The library app keeps only what differs** from `project.json`, as `{"name": value}` in its own data folder (`settings/<source>-<id>.json`),
+  never in the wallpaper's folder, which Steam puts back. The engine reads the file with `--properties`, on the desktop and in a window; a name
+  the wallpaper no longer has, or a value of the wrong kind, is passed over (`settings::over`).
+- **A page is told at once**: `web/view.rs` looks at the file four times a second and passes on what changed, whole objects as WE does. **A scene
+  starts over**, for its settings are baked into textures, chains and scripts. On the desktop the new one takes over as any other does; in a window
+  `--in-place` opens it at the old one's place, behind it, and asks the old one to close after the first frame.
+- **Conditions are JavaScript** over `name.value`, and come from strangers, so `ui/src/condition.ts` reads them itself and never evaluates them.
+  Checked against real JavaScript: all 294 distinct conditions of the library, with the published and 24 random sets of values each, 27 725
+  comparisons, no difference. One that fails (`value==ture`, a setting that does not exist) shows its row; what WE does then is not known.
+- **Labels are markup** too. They are rebuilt from a short list of tags; pictures from the web are left out, and links open in the browser.
+- **Files picked for a page** are hard-linked (copied from another disk) into a folder of the engine's own, one per wallpaper, served under a
+  second address (`web/picked.rs`). Pages build `'file:///' + value`, and `host.js` puts the address there: in `src`, `fetch`, styles and markup.
+  A page never learns the path. A `fetchall` folder is listed again when the settings change, not when its files do.
+- **`scenetexture`** puts a picture in the place of a texture: a material names the setting in `usertextures`, and `scene/picked.rs` lays the
+  picture over the archive under a new name. It is cut to the shape of the texture it replaces, as an album cover is (§4.46). That is an
+  **assumption**: WE took no picture from a path written into `project.json`, nor from its `-control applyProperties`, so it was not measured.
+- What the user has chosen in WE itself is in its `config.json` (`wproperties`), and one button takes it over.
+
+Not done: a page's folder watched for new files.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing

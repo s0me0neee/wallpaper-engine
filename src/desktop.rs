@@ -50,6 +50,14 @@ pub struct Settings {
     pub pause: PauseFor,
 }
 
+/// An ordinary window's place on the screen, which a later one may take over.
+pub struct Standing {
+    /// The wallpaper as it was named.
+    pub name: String,
+    /// Take the place of the window that has it now.
+    pub in_place: bool,
+}
+
 /// Build the event loop a `presentation` needs.
 ///
 /// Activation policy is a property of the *application*, not of any one window,
@@ -127,7 +135,7 @@ pub fn attach(window: &Window, _name: &str) -> Result<()> {
 #[cfg(windows)]
 pub use canvas::Canvas;
 #[cfg(windows)]
-pub use explorer::{LOOK_EVERY, Watch, again, attach};
+pub use explorer::{LOOK_EVERY, Watch, again, attach, mark, placed};
 
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn attach(_window: &Window, _name: &str) -> Result<()> {
@@ -144,7 +152,7 @@ pub struct Watch;
 #[cfg(not(windows))]
 impl Watch {
     #[expect(clippy::unnecessary_wraps, reason = "Windows' has no window to watch at times")]
-    pub fn new(_window: &Window, _pause: Option<PauseFor>) -> Option<Self> {
+    pub fn new(_window: &Window, _pause: Option<PauseFor>, _standing: Option<&Standing>) -> Option<Self> {
         Some(Watch)
     }
 
@@ -161,6 +169,14 @@ impl Watch {
 
 #[cfg(not(windows))]
 pub const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(not(windows))]
+pub fn placed(attributes: winit::window::WindowAttributes, _standing: &Standing) -> winit::window::WindowAttributes {
+    attributes
+}
+
+#[cfg(not(windows))]
+pub fn mark(_window: &Window, _standing: &Standing) {}
 
 #[cfg(not(windows))]
 pub fn again() -> Result<()> {
