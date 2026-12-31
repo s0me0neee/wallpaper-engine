@@ -376,7 +376,7 @@ struct LayerTexture {
 }
 
 fn first_frame(source: &Source, size: (u32, u32)) -> Result<RgbaImage> {
-    video::frame_at(&mut video::open(source, size)?, 0.0)?.context("the video has no first frame")
+    video::first_frame(&mut video::open(source, size)?)?.context("the video has no first frame")
 }
 
 /// Resolve an object's texture through the model and material indirection.

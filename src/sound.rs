@@ -40,14 +40,44 @@ impl Reader {
         Ok(Reader { input, stream: index, decoder, graph, drained: false })
     }
 
+    /// Open a file at `seconds` from its start.
+    fn open_at(source: &Source, rate: u32, seconds: f64) -> Result<(Self, Vec<Sample>)> {
+        let mut reader = Reader::open(source, rate)?;
+        let stream = reader.input.stream(reader.stream).context("the file has no sound in it")?;
+        let base = f64::from(stream.time_base());
+        #[expect(clippy::cast_precision_loss, reason = "a timestamp near the file's start")]
+        let start = if stream.start_time() == ffmpeg::ffi::AV_NOPTS_VALUE { 0.0 } else { stream.start_time() as f64 * base };
+        #[expect(clippy::cast_possible_truncation, reason = "a moment of a file in microseconds, far below i64::MAX")]
+        let target = ((seconds + start) * f64::from(ffmpeg::ffi::AV_TIME_BASE)) as i64;
+        reader.input.seek(target, ..target).context("seeking the sound")?;
+        // What comes first is from before that moment, and says by how much.
+        while let Some((at, mut samples)) = reader.next_timed()? {
+            #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "some samples")]
+            let early = ((seconds + start - at).max(0.0) * f64::from(rate)).round() as usize;
+            if early < samples.len() {
+                samples.drain(..early);
+                return Ok((reader, samples));
+            }
+        }
+        Ok((reader, Vec::new()))
+    }
+
     /// The next stretch of sound, or `None` at the end.
     fn next(&mut self) -> Result<Option<Vec<Sample>>> {
+        Ok(self.next_timed()?.map(|(_, samples)| samples))
+    }
+
+    /// The same with its place in the file, in seconds.
+    fn next_timed(&mut self) -> Result<Option<(f64, Vec<Sample>)>> {
         loop {
             let mut ready = frame::Audio::empty();
-            if self.graph.get("out").context("the sound filter has no sink")?.sink().frame(&mut ready).is_ok() {
+            let mut out = self.graph.get("out").context("the sound filter has no sink")?;
+            if out.sink().frame(&mut ready).is_ok() {
+                #[expect(clippy::cast_precision_loss, reason = "a place in a sound file, far below 2^52")]
+                let at = ready.pts().map_or(0.0, |pts| pts as f64 * f64::from(out.sink().time_base()));
                 let bytes = ready.data(0).get(..ready.samples() * 8).context("a short frame of sound")?;
                 let float = |at: &[u8]| at.try_into().map_or(0.0, f32::from_ne_bytes);
-                return Ok(Some(bytes.as_chunks::<8>().0.iter().map(|pair| [float(&pair[..4]), float(&pair[4..])]).collect()));
+                return Ok(Some((at, bytes.as_chunks::<8>().0.iter().map(|pair| [float(&pair[..4]), float(&pair[4..])]).collect())));
             }
             if self.drained {
                 return Ok(None);
@@ -149,6 +179,8 @@ pub struct Wish {
     pub state: State,
     /// How often a script has started it from the top.
     pub starts: u32,
+    /// Where the picture is that it belongs to, in seconds: a video's sound follows its picture.
+    pub at: Option<f64>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -173,7 +205,13 @@ struct Playing {
     round: usize,
     volume: f32,
     starts: u32,
+    /// How many samples ago it was last brought to its picture.
+    settled: usize,
 }
+
+/// How far a video's sound may be from its picture, and how many seconds it is left alone after being brought to it.
+const APART: f64 = 0.06;
+const SETTLE: f64 = 2.0;
 
 /// Adds the tracks up.
 struct Mixer {
@@ -188,7 +226,7 @@ impl Mixer {
     fn new(tracks: Vec<Track>, rate: u32) -> Self {
         let start = |track: Track| {
             let mut playing =
-                Playing { track, reader: None, ready: Vec::new(), at: 0, next: 0, pause: 0, over: false, round: 0, volume: 0.0, starts: 0 };
+                Playing { track, reader: None, ready: Vec::new(), at: 0, next: 0, pause: 0, over: false, round: 0, volume: 0.0, starts: 0, settled: usize::MAX };
             playing.pick(&mut rand::rng());
             playing
         };
@@ -202,7 +240,7 @@ impl Mixer {
         for playing in &mut self.tracks {
             playing.reader = None;
             playing.ready.clear();
-            playing.at = 0;
+            (playing.at, playing.round, playing.settled) = (0, 0, usize::MAX);
         }
     }
 
@@ -213,6 +251,10 @@ impl Mixer {
                 playing.starts = wish.starts;
                 playing.rewind();
             }
+            if let Some(at) = wish.at.filter(|_| wish.state == State::Plays) {
+                playing.follow(at, self.rate);
+            }
+            playing.settled = playing.settled.saturating_add(out.len());
             let to = if wish.state == State::Plays { wish.volume.clamp(0.0, 1.0).powi(2) } else { 0.0 };
             for sample in &mut *out {
                 playing.volume += (to - playing.volume).clamp(-FADE, FADE);
@@ -234,6 +276,24 @@ impl Playing {
         self.ready.clear();
         (self.at, self.next, self.pause, self.over, self.round) = (0, 0, 0, false, 0);
         self.pick(&mut rand::rng());
+    }
+
+    /// Go to where the picture is, `at` seconds in, if that is another place.
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, clippy::cast_precision_loss, reason = "moments of a film in samples")]
+    fn follow(&mut self, at: f64, rate: u32) {
+        let (Some(period), Some(source)) = (self.track.period, self.track.files.first()) else { return };
+        let rate_f = f64::from(rate);
+        let at = at.rem_euclid(period);
+        let apart = (at - self.round as f64 / rate_f).abs().rem_euclid(period);
+        if apart.min(period - apart) < APART || (self.settled as f64) < SETTLE * rate_f {
+            return;
+        }
+        // Past the end of a sound shorter than its picture there is quiet, as `sample` finds out.
+        if let Ok((reader, ready)) = Reader::open_at(source, rate, at) {
+            (self.reader, self.ready, self.at) = (Some(reader), ready, 0);
+            (self.round, self.pause, self.over, self.volume) = ((at * rate_f) as usize, 0, false, 0.0);
+        }
+        self.settled = 0;
     }
 
     /// Which file a random layer plays next.
@@ -426,11 +486,14 @@ mod output {
     const LOOK: Duration = Duration::from_secs(2);
 
     /// Plays a scene's sound layers from a thread of its own, for as long as it is kept.
-    pub struct Player(Arc<Mutex<Vec<Wish>>>);
+    pub struct Player(Arc<Mutex<Told>>);
+
+    /// What is wished for, and since when.
+    type Told = (Vec<Wish>, Instant);
 
     impl Player {
         pub fn new(tracks: Vec<Track>, wishes: Vec<Wish>) -> Option<Self> {
-            let wishes = Arc::new(Mutex::new(wishes));
+            let wishes = Arc::new(Mutex::new((wishes, Instant::now())));
             let told = Arc::downgrade(&wishes);
             let play = move || {
                 let mut mixer = Mixer::new(tracks, 0);
@@ -444,12 +507,12 @@ mod output {
         }
 
         pub fn wish(&self, wishes: Vec<Wish>) {
-            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = wishes;
+            *self.0.lock().unwrap_or_else(PoisonError::into_inner) = (wishes, Instant::now());
         }
     }
 
     /// Play on what is the default output now, until it is not or the player is gone.
-    fn play(told: &Weak<Mutex<Vec<Wish>>>, mixer: &mut Mixer) -> Result<()> {
+    fn play(told: &Weak<Mutex<Told>>, mixer: &mut Mixer) -> Result<()> {
         let output = Output::current()?;
         if mixer.rate != output.rate {
             mixer.set_rate(output.rate);
@@ -461,8 +524,14 @@ mod output {
         })?;
         let mut looked = Instant::now();
         while let Some(wishes) = told.upgrade() {
-            let wishes = wishes.lock().unwrap_or_else(PoisonError::into_inner).clone();
-            let room = length.saturating_sub(output.queued()?);
+            let (mut wishes, since) = wishes.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let queued = output.queued()?;
+            // What is written now is heard after what is queued.
+            let later = since.elapsed().as_secs_f64() + f64::from(queued) / f64::from(output.rate);
+            for at in wishes.iter_mut().filter_map(|wish| wish.at.as_mut()) {
+                *at += later;
+            }
+            let room = length.saturating_sub(queued);
             if room > 0 {
                 let mut samples = vec![[0.0; 2]; room as usize];
                 mixer.mix(&wishes, &mut samples);
@@ -516,7 +585,7 @@ mod tests {
         Source::Held(file.into())
     }
 
-    const FULL: Wish = Wish { volume: 1.0, state: State::Plays, starts: 0 };
+    const FULL: Wish = Wish { volume: 1.0, state: State::Plays, starts: 0, at: None };
 
     fn mix(mixer: &mut Mixer, wish: Wish, count: usize) -> Vec<Sample> {
         let mut out = vec![[0.0; 2]; count];
@@ -553,6 +622,21 @@ mod tests {
         // 0.1 s of sound in 0.15 s of film, and in 0.05 s.
         assert_eq!(around(0.15), [true, false, false, false, true]);
         assert_eq!(around(0.05), [true; 5]);
+    }
+
+    /// A film whose sound is quiet for its first half, asked for from there on.
+    #[test]
+    fn a_films_sound_goes_where_its_picture_is() {
+        let mut file = match wav(0.5, 48_000, 48_000) {
+            Source::Held(bytes) => bytes.to_vec(),
+            Source::File(_) => Vec::new(),
+        };
+        file[44..44 + 48_000].fill(0);
+        let mut mixer = Mixer::new(vec![Track { files: vec![Source::Held(file.into())], order: Order::Loop, period: Some(1.0) }], 48_000);
+        let out = mix(&mut mixer, Wish { at: Some(7.4), ..FULL }, 9600);
+        assert!(out[4700][0] == 0.0 && out[4900][0] > 0.4, "{:?} {:?}", out[4700], out[4900]);
+        // A little apart is let be.
+        assert!(mix(&mut mixer, Wish { at: Some(7.64), ..FULL }, 4800)[0][0] > 0.4);
     }
 
     #[test]

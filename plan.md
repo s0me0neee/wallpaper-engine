@@ -2934,6 +2934,20 @@ beneath that the buffer holds. Twenty-four patches are within three levels of WE
 (`particle::about_z`). Ours now lean 20 to 24. The same reading for `angularvelocityrandom` is taken by analogy; nothing in the library shows it. WE's beams are also up to
 a fifth brighter in that clip, which their random colours (110 to 170) can account for, so nothing was changed there.
 
+### 4.52 Videos decoded ahead, and their sound beside them (2026-12-30)
+
+All 33 of the library's video wallpapers opened and played, but the window stood still for 11 to 69 ms whenever one of the 14 shortest came round: `rewind` and the first
+frames after it ran in the frame that needed them. The fps line's new `longest`, the longest wait between two frames, shows it; the average did not.
+
+- `video::Playback` decodes on a thread of its own, 0.15 s ahead (3 to 12 frames, up to 150 MB in 4K), and goes on across the loop. The wait there is now 4 to 11 ms,
+  with three videos playing at once, and the decoder never fell behind after the first half second. A dump waits for its very frame: 42 of 42 are the same as before,
+  round the loop and in three scenes with videos too. A layer nobody has asked for decodes nothing.
+- A damaged packet is passed over, where it used to close the wallpaper.
+- **Sound follows the picture** (`Wish::at`). The picture's clock began before the window was open and the sound's when it first played, so the sound was behind from the
+  start, and nothing brought the two together again. The clock now begins with the first frame, and a film's sound more than 60 ms from its picture goes to where that is,
+  at most every 2 s. Seeking in real films lands on the same sample as playing up to it, at worst 22 ms off. Not listened to: the runs were silent.
+- The clock a video goes by is an `f64` (`State::clock`): an `f32` of seconds moves in steps of 8 ms after 36 hours.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing

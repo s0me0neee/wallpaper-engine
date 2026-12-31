@@ -171,12 +171,12 @@ impl Sounds {
         if objects.is_empty() {
             return None;
         }
-        let quiet = vec![Wish { volume: 0.0, state: sound::State::Waits, starts: 0 }; objects.len()];
+        let quiet = vec![Wish { volume: 0.0, state: sound::State::Waits, starts: 0, at: None }; objects.len()];
         Player::new(tracks, quiet).map(|player| Sounds { player, objects, volume })
     }
 
     /// Play them as the scripts have them now, or none while `paused`.
-    fn play(&self, scene: &Scene, scripted: Option<&Scripted>, paused: bool) {
+    fn play(&self, scene: &Scene, scripted: Option<&Scripted>, clock: f64, paused: bool) {
         let wish = |&index: &usize| {
             let object = &scene.objects[index];
             let layer = scripted.and_then(|scripted| scripted.layers.get(index));
@@ -190,7 +190,7 @@ impl Sounds {
             };
             // A video's sound goes by the setting itself, and what a scene plays by its square (both recorded).
             let volume = if object.film.is_some() { self.volume.sqrt() } else { volume * self.volume };
-            Wish { volume, state, starts }
+            Wish { volume, state, starts, at: object.film.as_ref().map(|_| clock) }
         };
         self.player.wish(self.objects.iter().map(wish).collect());
     }
@@ -406,7 +406,7 @@ enum LiveKind {
     /// A video texture, decoded on the scene clock and re-uploaded when its
     /// frame changes, then tinted the way `compose` tints a still layer. `gpu` converts a 4:2:0 frame's
     /// planes straight into the layer's texture; without it swscale converts on the CPU.
-    Video { video: Box<video::VideoTexture>, tint: (model::Vec3, f32, f32), gpu: Option<Box<yuv::Yuv>> },
+    Video { video: video::Playback, tint: (model::Vec3, f32, f32), gpu: Option<Box<yuv::Yuv>> },
     /// A puppet-warp layer: `static_scene.items[item]` is re-skinned each frame, on the GPU into `skin`.
     Puppet { item: usize, skin: Box<skin::Skin> },
     /// A composition layer: its input is the frame as composited so far,
@@ -1202,6 +1202,8 @@ struct State {
     cover_turn: u32,
     /// Indices of the layers another chain samples, each after whatever it samples in turn.
     sampled_order: Vec<usize>,
+    /// `g_Time` as finely after days as at the start, which an `f32` is not: past 36 hours its steps are 8 ms.
+    clock: f64,
     /// Rolling frame counter and per-phase timings for the once-a-second line.
     frames_since: FrameStats,
     /// Frames drawn since the window opened, for `SIMULATE_DUMP`'s warm-up.
@@ -1526,7 +1528,8 @@ impl App<'_> {
             backdrop,
             cover_turn: 0,
             sampled_order,
-            frames_since: FrameStats::new(),
+            clock: 0.0,
+            frames_since: FrameStats::from(Instant::now()),
             frames_drawn: 0,
             timers: std::env::var_os("SIMULATE_PROFILE").map(|_| RefCell::new(timer::new())),
         })
@@ -1789,7 +1792,9 @@ fn image_kind(
         (source, Some(planar)) => Some(Box::new(yuv::build(gl, source, layer.image.dimensions(), planar)?)),
         (_, None) => None,
     };
-    Ok(LiveKind::Video { video: Box::new(video), tint, gpu })
+    let exact = std::env::var_os("SIMULATE_DUMP").is_some();
+    let video = video::Playback::start(video, gpu.is_some(), exact).with_context(|| format!("playing {label}'s video"))?;
+    Ok(LiveKind::Video { video, tint, gpu })
 }
 
 /// Compile one layer's effect chain, recording whatever it could not build.
@@ -2550,7 +2555,7 @@ fn redraw(app: &mut App, time: f32) -> Result<bool> {
         switch_effects(state, scripted);
     }
     if let Some(sounds) = sounds {
-        sounds.play(scene, scripted.as_ref(), false);
+        sounds.play(scene, scripted.as_ref(), state.clock, false);
     }
 
     let shown: Vec<bool> = state.layers.iter().map(|layer| shows(layer, scripted.as_ref(), time, static_scene.view)).collect();
@@ -2709,6 +2714,7 @@ fn refresh_layers(
     // which is the one that owns the GL context. `scene_example8` has 35
     // particle systems and spent 230 ms a frame here doing them one at a time.
     let cpu_start = Instant::now();
+    let clock = state.clock;
     let refreshed = state
         .layers
         .par_iter_mut()
@@ -2719,7 +2725,7 @@ fn refresh_layers(
                 return (Ok(None), Duration::ZERO);
             }
             let started = Instant::now();
-            let refreshed = refresh_one(layer, overrides.as_ref(), *moved, static_scene, texts, time);
+            let refreshed = refresh_one(layer, overrides.as_ref(), *moved, static_scene, texts, (time, clock));
             (refreshed, started.elapsed())
         })
         .collect::<Vec<_>>();
@@ -2847,10 +2853,9 @@ fn refresh_one(
     moved: Option<Moved>,
     static_scene: &compose::StaticScene<'_>,
     texts: &[scripting::LayerState],
-    time: f32,
+    (time, clock): (f32, f64),
 ) -> Result<Option<Refreshed>> {
     let (emitter, camera) = (layer.emitter.unwrap_or_default(), layer.camera);
-    let played = texts.get(layer.object_index).and_then(|state| state.video).unwrap_or(time);
     match &mut layer.kind {
         // A composition layer's input is produced on the GPU during the
         // composite pass below, not here.
@@ -2882,15 +2887,15 @@ fn refresh_one(
             let (image, scale) = drawn.effect.map_or((drawn.image, None), |(image, scale)| (image, Some(scale)));
             Ok(Some(Refreshed::Text(image, rect, scale)))
         }
-        LiveKind::Video { video, gpu: Some(_), .. } => {
-            let frame = video::next_frame(video, played).with_context(|| format!("playing {}'s video", layer.name))?;
-            Ok(frame.map(Refreshed::Frame))
-        }
-        LiveKind::Video { video, tint: (color, brightness, alpha), gpu: None } => {
-            let frame = video::frame_at(video, played).with_context(|| format!("playing {}'s video", layer.name))?;
-            Ok(frame.map(|mut image| {
-                compose::apply_tint(&mut image, *color, *brightness, *alpha);
-                Refreshed::Image(image, layer.rect)
+        LiveKind::Video { video, tint: (color, brightness, alpha), .. } => {
+            let played = texts.get(layer.object_index).and_then(|state| state.video).map_or(clock, f64::from);
+            let frame = video.frame_at(played).with_context(|| format!("playing {}'s video", layer.name))?;
+            Ok(frame.map(|picture| match picture {
+                video::Picture::Planes(planes) => Refreshed::Frame(planes),
+                video::Picture::Pixels(mut image) => {
+                    compose::apply_tint(&mut image, *color, *brightness, *alpha);
+                    Refreshed::Image(image, layer.rect)
+                }
             }))
         }
         LiveKind::Puppet { item, .. } => {
@@ -2967,12 +2972,19 @@ struct FrameStats {
     /// The whole of `redraw`, so whatever the four buckets above do not cover
     /// is attributable rather than just missing.
     frame: Duration,
+    /// When the frame before this one was done, and the longest wait between two: an average hides a stutter, such as a
+    /// video's return to its start.
+    last: Instant,
+    longest: Duration,
 }
 
 impl FrameStats {
-    fn new() -> Self {
+    /// Statistics from `last` on, the moment the frame before was done.
+    fn from(last: Instant) -> Self {
         FrameStats {
-            since: Instant::now(),
+            since: last,
+            last,
+            longest: Duration::ZERO,
             frames: 0,
             cpu: Duration::ZERO,
             upload: Duration::ZERO,
@@ -2989,7 +3001,10 @@ impl FrameStats {
 /// without a profiler.
 fn report_fps(stats: &mut FrameStats) -> bool {
     stats.frames += 1;
-    let elapsed = stats.since.elapsed();
+    let now = Instant::now();
+    stats.longest = stats.longest.max(now - stats.last);
+    stats.last = now;
+    let elapsed = now - stats.since;
     if elapsed.as_secs() < 1 {
         return false;
     }
@@ -3005,9 +3020,10 @@ fn report_fps(stats: &mut FrameStats) -> bool {
     let present = stats.present.as_secs_f64() * 1000.0 / frames;
     let sized = stats.sized.as_secs_f64() * 1000.0 / frames;
     println!(
-        "  {fps:.0} fps  (cpu {cpu:.1}, upload {upload:.1}, gpu {gpu:.1}, present {present:.1} [sized {sized:.1}], swap {swap:.1}, loop {loop_ms:.1} ms)"
+        "  {fps:.0} fps  (cpu {cpu:.1}, upload {upload:.1}, gpu {gpu:.1}, present {present:.1} [sized {sized:.1}], swap {swap:.1}, loop {loop_ms:.1} ms), longest {:.1} ms",
+        stats.longest.as_secs_f64() * 1000.0
     );
-    *stats = FrameStats::new();
+    *stats = FrameStats::from(now);
     true
 }
 
@@ -3052,6 +3068,8 @@ impl ApplicationHandler for App<'_> {
             Ok(state) => {
                 self.ear = listens(self.scene, &state.layers).then(Ear::open).flatten();
                 self.state = Some(state);
+                // Opening takes half a second, which would be missing from the start of a video.
+                self.start = Instant::now();
             }
             Err(error) => {
                 self.failed = Some(error);
@@ -3079,7 +3097,7 @@ impl ApplicationHandler for App<'_> {
                     println!("  {}", if occluded { "hidden — paused" } else { "visible — resumed" });
                 }
                 if let Some(sounds) = &self.sounds {
-                    sounds.play(self.scene, self.scripted.as_ref(), occluded);
+                    sounds.play(self.scene, self.scripted.as_ref(), self.start.elapsed().as_secs_f64(), occluded);
                 }
             }
             WindowEvent::CursorMoved { position, .. } if compose::pinned_cursor().is_none() => {
@@ -3112,10 +3130,12 @@ impl ApplicationHandler for App<'_> {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let time = std::env::var("SIMULATE_TIME")
-                    .ok()
-                    .and_then(|value| value.parse().ok())
-                    .unwrap_or_else(|| self.start.elapsed().as_secs_f32());
+                let clock = std::env::var("SIMULATE_TIME").ok().and_then(|value| value.parse().ok()).unwrap_or_else(|| self.start.elapsed().as_secs_f64());
+                #[expect(clippy::cast_possible_truncation, reason = "what shaders and scripts take")]
+                let time = clock as f32;
+                if let Some(state) = &mut self.state {
+                    state.clock = clock;
+                }
                 let started = Instant::now();
                 let drawn = redraw(self, time);
                 if let Some(state) = &mut self.state {

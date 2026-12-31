@@ -99,7 +99,7 @@ method depends on `SIMULATE_SCALE=1` meaning exactly that — so passing either 
 
 The fps line accounts for the *whole* frame — `cpu` (which nests `upload`), `gpu`, `present`, `swap`
 and `loop`. `gpu` is only the cost of *issuing* commands; because GL is asynchronous, the GPU is
-actually waited on at `present`, the first touch of the default framebuffer. A frame that is slow
+actually waited on at `present`, the first touch of the default framebuffer. `longest` is the longest wait between two frames, which an average hides. A frame that is slow
 with a large `present` is GPU-bound on scene work, not on the blit. `SIMULATE_PROFILE=1` adds two
 lines under it: GPU milliseconds per layer chain/composite/particle draw (GL timestamp queries,
 read three frames late) and CPU milliseconds per layer's refresh. The CPU figures run inside rayon,
@@ -375,6 +375,7 @@ evidence.
 - **A lamp with `castvolumetrics` is a layer**, a ball of lit air in the lamp's place among the others (`light::haze`, plan.md §4.49).
 - **A keyframe tangent's `x` is a share of half the way** to the next key, its `y` in the value's units (`model::ease`, plan.md §4.50).
 - **`hdr` counts only together with `bloom`** (`model::parse_scene`).
+- **Videos decode on a thread of their own**, ahead and across the loop, and a film's sound goes by the picture's clock (`video::Playback`, `Wish::at`, plan.md §4.52).
 - **A particle's angle given as one number is a turn about z**, not about all three axes (`particle::about_z`, plan.md §4.51).
 - **Scripts add layers** (`createLayer`): they are found by running the scripts once beforehand (`scene/made.rs`), and a layer's vectors are copies both ways.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
