@@ -26,7 +26,6 @@ mod web;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use desktop::Presentation;
 use export::{Options, Resolution};
 use project::{Kind, Project};
 use scene::model;
@@ -55,8 +54,12 @@ enum Command {
     Shaders(ShadersArgs),
     /// Play a wallpaper live in a window.
     Simulate(SimulateArgs),
-    /// Play a wallpaper as the desktop background until interrupted.
-    Desktop(SimulateArgs),
+    /// Play a wallpaper as the desktop background until interrupted, in place of the one that does so now.
+    Desktop(DesktopArgs),
+    /// End the wallpaper that plays as the desktop background (Windows).
+    DesktopStop,
+    /// Name the wallpaper that plays as the desktop background (Windows).
+    DesktopPlaying,
 }
 
 #[derive(Args)]
@@ -96,6 +99,16 @@ struct SimulateArgs {
     /// Play none of the wallpaper's own sounds.
     #[arg(long, conflicts_with = "volume")]
     mute: bool,
+}
+
+#[derive(Args)]
+struct DesktopArgs {
+    #[command(flatten)]
+    play: SimulateArgs,
+
+    /// What to pause for: windows that hide the wallpaper, or only what fills a screen, such as games.
+    #[arg(long, value_enum, value_name = "WHAT", default_value = "maximized")]
+    pause_for: desktop::PauseFor,
 }
 
 #[derive(Args)]
@@ -646,12 +659,13 @@ fn playable(project: &Project, assets: Option<PathBuf>) -> Result<(pkg::Archive,
 }
 
 /// Play a wallpaper live: in a window, or as the desktop background.
-fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
+fn run_simulate(args: &SimulateArgs, background: Option<desktop::PauseFor>) -> Result<()> {
+    let background = background.map(|pause| desktop::Settings { name: args.wallpaper.to_string_lossy().into_owned(), pause });
     let project = project::load(&args.wallpaper)?;
     if project.kind == Kind::Web {
         println!("{}", project::display_name(&project));
-        let settings = web::Settings { fps: args.fps, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume } };
-        return web::run(&project, presentation, &settings);
+        let settings = web::Settings { fps: args.fps, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume }, background };
+        return web::run(&project, &settings);
     }
     if let Some(reason) = unsupported_reason(&project) {
         bail!("cannot simulate {}: {reason}", project::display_name(&project));
@@ -675,13 +689,13 @@ fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
     if let Some(root) = &assets {
         println!("  stock assets from {}", root.display());
     }
-    if presentation == Presentation::Background {
+    if background.is_some() {
         // It has no title bar, takes no clicks and never becomes the key
         // window, so the terminal that launched it is the only way to stop it.
         println!("  playing as the desktop background — Ctrl-C to stop");
     }
     let pacing = simulate::Pacing { fps: args.fps, scale: args.scale, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume } };
-    simulate::run(&mut archive, &scene, scripts, assets.as_deref(), title, presentation, pacing)
+    simulate::run(&mut archive, &scene, scripts, assets.as_deref(), title, background, pacing)
 }
 
 fn main() -> Result<()> {
@@ -691,8 +705,18 @@ fn main() -> Result<()> {
         Command::Unpack(args) => run_unpack(&args),
         Command::Tex(args) => run_tex(&args),
         Command::Shaders(args) => run_shaders(&args),
-        Command::Simulate(args) => run_simulate(&args, Presentation::Window),
-        Command::Desktop(args) => run_simulate(&args, Presentation::Background),
+        Command::Simulate(args) => run_simulate(&args, None),
+        Command::Desktop(args) => run_simulate(&args.play, Some(args.pause_for)),
+        Command::DesktopStop => {
+            desktop::end();
+            Ok(())
+        }
+        Command::DesktopPlaying => {
+            for name in desktop::playing() {
+                println!("{name}");
+            }
+            Ok(())
+        }
     }
 }
 

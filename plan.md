@@ -16,7 +16,7 @@ running the scene's scripts and keyframe tracks every frame. Fidelity is
 measured against native Wallpaper Engine run under Proton on this machine: 78
 of the 87 library scenes are captured and scored (mean ~24 dB PSNR, range
 6–51). What is still to build: the desktop backend on Linux (§14 — `desktop`
-is macOS only) and web wallpapers off Windows (§4.53). 60 fps (§14.7) is reached: 82 of 86
+is macOS and Windows only, §4.54) and web wallpapers off Windows (§4.53). 60 fps (§14.7) is reached: 82 of 86
 scenes at this panel's size, at or above native WE on the same Iris Xe.
 
 **Start here** in a new session:
@@ -2970,6 +2970,26 @@ Compared in 1080p, in silence: 3679122549 and 3419679793 are at a median of 59 a
 black in both until there is sound. 1403160205, 1828698678 and 3115349801 were looked at, not compared.
 
 `WebView2Loader.dll` is not used (`web/runtime.rs`): the GNU toolchain would link to it, and then not even a scene would start without it beside the executable.
+
+### 4.54 The desktop background on Windows, and pausing (2026-12-30)
+
+`desktop` works on Windows (`desktop/explorer.rs`). Explorer told `0x052C` makes room behind the icons. Here (build 26100) `Progman` has `WS_EX_NOREDIRECTIONBITMAP` and
+holds `SHELLDLL_DefView` and a `WorkerW`; ours goes between them as a layered child. Older versions have a `WorkerW` behind the window with the icons, and ours goes into that:
+written from what is known of them, not tried.
+
+- **OpenGL's own frames never show there.** `SwapBuffers` succeeds, the picture behind stays. Setting the layer's opacity again, moving the window in once it draws, and a container
+  around it change nothing; the browser of a web page shows, since it composes. So a frame is drawn into a texture shared by `WGL_NV_DX_interop2`, copied to a swap chain made for
+  composition, and `DirectComposition` puts that into the window (`desktop/canvas.rs`). A driver without the extension is refused.
+- `PrintWindow(Progman)` shows the picture behind whether or not we are seen, and Windows.Graphics.Capture will not take `Progman`. A DWM thumbnail of it is what is on the screen.
+- The mouse is Explorer's: our window is disabled and transparent to it. The pointer is looked up each frame, and a press counts when it began on the desktop. A page gets both as messages
+  to `Chrome_RenderWidgetHostHWND`; Chrome follows each with a `mouseleave`, since the pointer is not over it.
+- When Explorer ends, its children go too. The program starts itself over and waits for the next desktop. Tried with a stand-in `Progman`, not with Explorer.
+- A new wallpaper asks the old one to close once it has a first frame.
+
+**Pausing** is by the user's own WE settings: for maximized windows and full-screen ones. Four times a second the top-level windows are measured without their invisible borders: one that covers a
+screen counts on any screen, one that covers what the taskbar leaves counts on ours. Cloaked windows, the shell's and those transparent to the mouse (overlays) do not. A locked screen
+pauses always. The scene's clock stops with it, on macOS too, so a video or a song goes on where it was. 2240586573 takes 27 % of a core playing and .5 % paused. Not done: pausing
+on battery, when another program plays sound, or by program; more than the main screen.
 
 ## 5. The `common.h` problem
 

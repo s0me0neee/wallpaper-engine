@@ -70,21 +70,22 @@ pub struct Pacing {
 
 /// Open a window and play `scene` in it until it is closed.
 ///
-/// `presentation` chooses between the titled simulator window and the desktop
-/// background; everything below draws the same frames either way.
+/// `background` makes it the desktop background instead of a titled window;
+/// everything below draws the same frames either way.
 pub fn run(
     archive: &mut Archive,
     scene: &Scene,
     scripts: Option<scripting::ScriptHost>,
     assets: Option<&Path>,
     title: &str,
-    presentation: Presentation,
+    background: Option<desktop::Settings>,
     pacing: Pacing,
 ) -> Result<()> {
     // The groundwork is deliberately *not* done here: which resolution to
     // decode at depends on the monitor, and only an `ActiveEventLoop` can name
     // one. So does the unsimulated report, which depends on which layer chains
     // compile — both happen in `open_window`.
+    let presentation = if background.is_some() { Presentation::Background } else { Presentation::Window };
     let event_loop = desktop::event_loop(presentation)?;
     let sounds = Sounds::open(archive, scene, pacing.volume);
     let mut app = App {
@@ -94,6 +95,9 @@ pub fn run(
         scene,
         assets: assets.map(Path::to_path_buf),
         presentation,
+        background,
+        watch: None,
+        paused: None,
         fps: pacing.fps,
         scale: pacing.scale,
         resolution: pacing.resolution,
@@ -118,6 +122,11 @@ struct App<'a> {
     scene: &'a Scene,
     assets: Option<PathBuf>,
     presentation: Presentation,
+    background: Option<desktop::Settings>,
+    /// Looks after the window, from its first frame on.
+    watch: Option<desktop::Watch>,
+    /// Since when it has been paused.
+    paused: Option<Instant>,
     /// `--fps`; `None` takes the display's refresh rate, `Some(0.0)` uncaps.
     fps: Option<f32>,
     /// `--scale`; `None` fits the canvas to the display.
@@ -1153,6 +1162,9 @@ fn step_scripts(scripted: &mut Scripted, host: &scripting::ScriptHost, scene: &S
 /// Everything that only exists once the window itself does.
 struct State {
     window: Window,
+    /// The desktop background's own way to the screen, and the quad that draws it top row first.
+    #[cfg(windows)]
+    canvas: Option<(desktop::Canvas, pass::Quad)>,
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     gl: Arc<glow::Context>,
@@ -1180,8 +1192,7 @@ struct State {
     /// The window server says nothing of this window is visible — a maximized
     /// window over the desktop, another Space, a sleeping display. Rendering
     /// into it produces pixels nobody can see, so the loop stops asking for
-    /// frames and sleeps until that changes. `g_Time` stays on the wall clock,
-    /// so whatever comes back is the frame the scene would have reached anyway.
+    /// frames and sleeps until that changes, and the scene's clock stops with it.
     occluded: bool,
     /// Shortest gap between frames, or `None` to draw as fast as the scene
     /// allows. Vsync does not enforce this for us — measured at 120 fps on a
@@ -1344,35 +1355,40 @@ struct Windowed {
     surface: Surface<WindowSurface>,
     context: PossiblyCurrentContext,
     gl: Arc<glow::Context>,
+    /// What shows the frames of a desktop background, for whose window swapping does nothing.
+    #[cfg(windows)]
+    canvas: Option<(desktop::Canvas, pass::Quad)>,
 }
+
+/// How often a desktop background is drawn unless told otherwise.
+const BACKGROUND_FPS: f32 = 60.0;
 
 /// Open the window `presentation` calls for and make a GL context current on
 /// it. `render_size` is the render target's size, which a simulator window matches
 /// exactly and a desktop background merely holds.
 fn open_gl_window(
     event_loop: &ActiveEventLoop,
-    presentation: Presentation,
+    background: Option<&desktop::Settings>,
     title: &str,
     render_size: (u32, u32),
     screen: Option<MonitorHandle>,
     fps: Option<f32>,
 ) -> Result<Windowed> {
     let attributes = Window::default_attributes().with_title(title.to_string());
-    let attributes = match presentation {
-        Presentation::Window => {
-            attributes.with_inner_size(winit::dpi::PhysicalSize::new(render_size.0, render_size.1))
-        }
+    let attributes = if background.is_some() {
         // The background covers its whole screen and never moves; the render
         // target inside it stays whatever `render_resolution` chose, and
         // `blit_to_screen` letterboxes a canvas that is not the screen's shape.
-        Presentation::Background => {
-            let screen = screen.context("no monitor to put a wallpaper on")?;
-            attributes
-                .with_inner_size(screen.size())
-                .with_position(screen.position())
-                .with_decorations(false)
-                .with_resizable(false)
-        }
+        let screen = screen.context("no monitor to put a wallpaper on")?;
+        attributes
+            .with_inner_size(screen.size())
+            .with_position(screen.position())
+            .with_decorations(false)
+            .with_resizable(false)
+            // On Windows it is shown once it is where it belongs.
+            .with_visible(!cfg!(windows))
+    } else {
+        attributes.with_inner_size(winit::dpi::PhysicalSize::new(render_size.0, render_size.1))
     };
 
     let template = ConfigTemplateBuilder::new().with_alpha_size(8);
@@ -1383,11 +1399,11 @@ fn open_gl_window(
         })
         .map_err(|error| anyhow!("opening the window's GL display: {error}"))?;
     let window = window.context("glutin-winit did not create a window")?;
-    if presentation == Presentation::Background {
+    if let Some(background) = background {
         // As early as possible: winit has already ordered the window front, so
         // anything between here and the attach is an ordinary window sitting
         // over whatever the user was looking at.
-        desktop::attach(&window)?;
+        desktop::attach(&window, &background.name)?;
     }
 
     let display = config.display();
@@ -1420,26 +1436,74 @@ fn open_gl_window(
         })
     };
 
-    Ok(Windowed { window, surface, context, gl: Arc::new(gl) })
+    let gl = Arc::new(gl);
+    #[cfg(windows)]
+    let canvas = if background.is_some() {
+        let size = window.inner_size();
+        let find = |name: &std::ffi::CStr| display.get_proc_address(name).cast();
+        let paced = fps.is_none_or(|fps| fps > 0.0);
+        let canvas = desktop::Canvas::open(desktop::explorer::handle(&window)?, &gl, &find, (size.width, size.height), paced)?;
+        Some((canvas, pass::build_quad(&gl)?))
+    } else {
+        None
+    };
+    Ok(Windowed {
+        window,
+        surface,
+        context,
+        gl,
+        #[cfg(windows)]
+        canvas,
+    })
 }
 
 impl App<'_> {
-    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
-        // Wayland has no primary monitor; without one the canvas renders at its full authored size, uncapped.
-        let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
-        let monitor = self.resolution.map(|resolution| (resolution.width, resolution.height)).or_else(|| {
-            screen.as_ref().map(|screen| {
-                let size = screen.size();
-                (size.width, size.height)
-            })
-        });
-        let fit = screen_fit(self.presentation);
-        let min_frame = frame_interval(self.fps, screen.as_ref());
-        match min_frame {
-            Some(gap) => println!("  capped at {:.0} fps", 1.0 / gap.as_secs_f32()),
-            None => println!("  uncapped — drawing frames the display may never show"),
+    /// Stop drawing, the clock and the sounds, or go on from there.
+    fn pause(&mut self, paused: bool) {
+        let Some(state) = self.state.as_mut().filter(|state| state.occluded != paused) else { return };
+        state.occluded = paused;
+        if paused {
+            self.paused = Some(Instant::now());
+        } else if let Some(since) = self.paused.take() {
+            self.start += since.elapsed();
+            state.next_due = Instant::now();
+            state.frames_since = FrameStats::from(Instant::now());
         }
-        let resolution = if let Some(ortho) = self.scene.general.orthographic {
+        // The fps line stops while paused, so say why rather than
+        // leaving it looking hung.
+        println!("  {}", if paused { "hidden — paused" } else { "visible — resumed" });
+        if let Some(sounds) = &self.sounds {
+            sounds.play(self.scene, self.scripted.as_ref(), self.start.elapsed().as_secs_f64(), paused);
+        }
+    }
+
+    /// The pointer is at `position` in the window.
+    fn point(&mut self, position: (f64, f64)) {
+        let Some(state) = self.state.as_ref().filter(|_| compose::pinned_cursor().is_none()) else { return };
+        let size = state.window.inner_size();
+        #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
+        let window = (size.width as i32, size.height as i32);
+        let at = over_canvas(position, state.content_size, window, state.fit);
+        self.pointer.at = Some(at);
+        if let Some(scripted) = &mut self.scripted {
+            scripted.pointer = Some(at);
+            if let Some(host) = &scripted.host {
+                point_scripts(host, at);
+            }
+        }
+    }
+
+    fn press(&mut self, pressed: bool) {
+        self.pointer.held = pressed;
+        if let Some(scripted) = &mut self.scripted {
+            scripted.button.pressed |= pressed;
+            scripted.button.released |= !pressed;
+        }
+    }
+
+    /// What to render at for a screen of `monitor`'s size.
+    fn resolution_on(&self, monitor: Option<(u32, u32)>) -> Option<Resolution> {
+        if let Some(ortho) = self.scene.general.orthographic {
             let resolution = render_resolution((ortho.width, ortho.height), monitor, self.presentation, self.scale);
             if let Some(resolution) = resolution {
                 println!("  rendering at {resolution} for a {}x{} canvas", ortho.width, ortho.height);
@@ -1451,7 +1515,27 @@ impl App<'_> {
             let resolution = render_resolution((width, height), monitor, self.presentation, self.scale).unwrap_or(Resolution { width, height });
             println!("  rendering a 3D scene at {resolution}");
             Some(resolution)
-        };
+        }
+    }
+
+    fn open_window(&mut self, event_loop: &ActiveEventLoop) -> Result<State> {
+        // Wayland has no primary monitor; without one the canvas renders at its full authored size, uncapped.
+        let screen = event_loop.primary_monitor().or_else(|| event_loop.available_monitors().next());
+        let monitor = self.resolution.map(|resolution| (resolution.width, resolution.height)).or_else(|| {
+            screen.as_ref().map(|screen| {
+                let size = screen.size();
+                (size.width, size.height)
+            })
+        });
+        let fit = screen_fit(self.presentation);
+        // A wallpaper is there all day, beside whatever the machine is for.
+        let fps = self.fps.or(self.background.as_ref().map(|_| BACKGROUND_FPS));
+        let min_frame = frame_interval(fps, screen.as_ref());
+        match min_frame {
+            Some(gap) => println!("  capped at {:.0} fps", 1.0 / gap.as_secs_f32()),
+            None => println!("  uncapped — drawing frames the display may never show"),
+        }
+        let resolution = self.resolution_on(monitor);
         let static_scene =
             compose::prepare_static(self.archive, self.scene, self.assets.as_deref(), resolution, framing(self.presentation))?;
         // Everything the window and its targets need is read out here, before
@@ -1460,8 +1544,14 @@ impl App<'_> {
         let (hdr, scene_bloom, zoom) = (static_scene.hdr, static_scene.bloom, static_scene.zoom);
         let background = normalized_rgba(static_scene.background);
         self.static_scene = Some(static_scene);
-        let Windowed { window, surface, context, gl } =
-            open_gl_window(event_loop, self.presentation, &self.title, (width, height), screen, self.fps)?;
+        let Windowed {
+            window,
+            surface,
+            context,
+            gl,
+            #[cfg(windows)]
+            canvas,
+        } = open_gl_window(event_loop, self.background.as_ref(), &self.title, (width, height), screen, self.fps)?;
         // Which GPU the context landed on: offload variables decide it, and nothing else says so.
         println!("  GL renderer {}", pass::renderer(&gl));
 
@@ -1505,6 +1595,8 @@ impl App<'_> {
         Ok(State {
             window,
             surface,
+            #[cfg(windows)]
+            canvas,
             context,
             gl,
             display_quad,
@@ -2654,7 +2746,17 @@ fn present(state: &mut State) -> Result<()> {
     #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
     let window = (size.width as i32, size.height as i32);
     mark(state, || "blit".to_string());
-    pass::blit_to_screen(&state.gl, &state.blit, &state.display_quad, state.composite.texture, state.content_size, window, state.fit);
+    let blit = |screen, quad: &pass::Quad| {
+        pass::blit_to_screen(&state.gl, (screen, window), &state.blit, quad, state.composite.texture, state.content_size, state.fit);
+    };
+    #[cfg(windows)]
+    if let Some((canvas, quad)) = &mut state.canvas {
+        canvas.show(|screen| blit(Some(screen), quad))?;
+    } else {
+        blit(None, &state.display_quad);
+    }
+    #[cfg(not(windows))]
+    blit(None, &state.display_quad);
     if let Some(timers) = &state.timers {
         timer::end_frame(&state.gl, &mut timers.borrow_mut());
     }
@@ -2665,10 +2767,18 @@ fn present(state: &mut State) -> Result<()> {
     let swap_start = Instant::now();
     state.frames_since.present += swap_start - present_start;
     state.frames_since.sized += sized;
-    state.surface.swap_buffers(&state.context).context("swapping buffers")?;
+    #[cfg(windows)]
+    let swaps = state.canvas.is_none();
+    #[cfg(not(windows))]
+    let swaps = true;
+    if swaps {
+        state.surface.swap_buffers(&state.context).context("swapping buffers")?;
+    }
     state.frames_since.swap += swap_start.elapsed();
 
-    if report_fps(&mut state.frames_since)
+    // The background goes on for days, and what it says is kept.
+    let every = if state.fit == pass::Fit::Cover { 60 } else { 1 };
+    if report_fps(&mut state.frames_since, every)
         && let Some(timers) = &state.timers
     {
         let (spans, total) = timer::take(&mut timers.borrow_mut(), 8);
@@ -2997,15 +3107,15 @@ impl FrameStats {
     }
 }
 
-/// Print a frame-rate line about once a second so a slow scene is visible
+/// Print a frame-rate line about every `seconds` so a slow scene is visible
 /// without a profiler.
-fn report_fps(stats: &mut FrameStats) -> bool {
+fn report_fps(stats: &mut FrameStats, seconds: u64) -> bool {
     stats.frames += 1;
     let now = Instant::now();
     stats.longest = stats.longest.max(now - stats.last);
     stats.last = now;
     let elapsed = now - stats.since;
-    if elapsed.as_secs() < 1 {
+    if elapsed.as_secs() < seconds {
         return false;
     }
     let frames = f64::from(stats.frames);
@@ -3090,43 +3200,26 @@ impl ApplicationHandler for App<'_> {
                 event_loop.exit();
             }
             WindowEvent::Occluded(occluded) => {
-                if let Some(state) = &mut self.state {
-                    state.occluded = occluded;
-                    // The fps line stops while paused, so say why rather than
-                    // leaving it looking hung.
-                    println!("  {}", if occluded { "hidden — paused" } else { "visible — resumed" });
-                }
-                if let Some(sounds) = &self.sounds {
-                    sounds.play(self.scene, self.scripted.as_ref(), self.start.elapsed().as_secs_f64(), occluded);
-                }
+                self.pause(occluded);
             }
-            WindowEvent::CursorMoved { position, .. } if compose::pinned_cursor().is_none() => {
-                if let Some(state) = &self.state {
-                    let size = state.window.inner_size();
-                    #[expect(clippy::cast_possible_wrap, reason = "window dimensions are nowhere near i32::MAX")]
-                    let window = (size.width as i32, size.height as i32);
-                    let at = over_canvas((position.x, position.y), state.content_size, window, state.fit);
-                    self.pointer.at = Some(at);
-                    if let Some(scripted) = &mut self.scripted {
-                        scripted.pointer = Some(at);
-                        if let Some(host) = &scripted.host {
-                            point_scripts(host, at);
-                        }
-                    }
-                }
+            // Explorer ended, and the window on its desktop with it.
+            WindowEvent::Destroyed if self.background.is_some() => {
+                self.failed = desktop::again().err();
+                event_loop.exit();
             }
-            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => {
-                self.pointer.held = state.is_pressed();
-                if let Some(scripted) = &mut self.scripted {
-                    scripted.button.pressed |= state.is_pressed();
-                    scripted.button.released |= !state.is_pressed();
-                }
-            }
+            WindowEvent::CursorMoved { position, .. } => self.point((position.x, position.y)),
+            WindowEvent::MouseInput { state, button: MouseButton::Left, .. } => self.press(state.is_pressed()),
             WindowEvent::Resized(size) => {
                 if let (Some(width), Some(height), Some(state)) =
-                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height), &self.state)
+                    (NonZeroU32::new(size.width), NonZeroU32::new(size.height), &mut self.state)
                 {
                     state.surface.resize(&state.context, width, height);
+                    #[cfg(windows)]
+                    if let Some((canvas, _)) = &mut state.canvas
+                        && let Err(error) = canvas.resize((size.width, size.height))
+                    {
+                        eprintln!("  {error:#}");
+                    }
                 }
             }
             WindowEvent::RedrawRequested => {
@@ -3148,7 +3241,11 @@ impl ApplicationHandler for App<'_> {
                 }
                 match drawn {
                     Ok(true) => event_loop.exit(),
-                    Ok(false) => {}
+                    Ok(false) => {
+                        if let Some(state) = self.state.as_ref().filter(|_| self.watch.is_none()) {
+                            self.watch = desktop::Watch::new(&state.window, self.background.as_ref().map(|background| background.pause));
+                        }
+                    }
                     Err(error) => {
                         eprintln!("Error: drawing a frame\nCaused by: {error:#}");
                         event_loop.exit();
@@ -3160,12 +3257,15 @@ impl ApplicationHandler for App<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if let Some(hidden) = self.watch.as_mut().and_then(desktop::Watch::hidden) {
+            self.pause(hidden);
+        }
         let Some(state) = &self.state else { return };
         if state.occluded {
-            // `Wait` actually sleeps the thread, where `Poll` would spin
-            // through the run loop for frames nobody would see. The
-            // un-occlusion event is itself what wakes it.
-            event_loop.set_control_flow(ControlFlow::Wait);
+            // This actually sleeps the thread, where `Poll` would spin
+            // through the run loop for frames nobody would see. Where there is
+            // an un-occlusion event it wakes the loop; elsewhere `watch` looks.
+            event_loop.set_control_flow(ControlFlow::wait_duration(desktop::LOOK_EVERY));
             return;
         }
         // Sleeping until the next frame is due is the whole saving: `Poll`
@@ -3177,6 +3277,12 @@ impl ApplicationHandler for App<'_> {
         }
         event_loop.set_control_flow(ControlFlow::Poll);
         state.window.request_redraw();
+        if let Some((at, pressed)) = self.watch.as_mut().and_then(desktop::Watch::pointer) {
+            self.point((f64::from(at.0), f64::from(at.1)));
+            if pressed != self.pointer.held {
+                self.press(pressed);
+            }
+        }
     }
 }
 

@@ -379,6 +379,25 @@ button {
   cursor: not-allowed;
 }
 
+.secondary {
+  padding: 9px;
+  border: 1px solid var(--accent);
+  border-radius: 6px;
+  background: none;
+  color: var(--accent-strong);
+}
+
+.secondary:disabled {
+  border-color: var(--raised);
+  color: var(--muted);
+  cursor: not-allowed;
+}
+
+.secondary.stop {
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .primary.stop {
   background: var(--danger);
 }

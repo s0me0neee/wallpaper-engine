@@ -607,17 +607,18 @@ pub fn fit_rect(content: (u32, u32), window: (i32, i32), fit: Fit) -> (i32, i32,
     ((window.0 - width) / 2, (window.1 - height) / 2, width, height)
 }
 
-/// Draw `texture` to the window (framebuffer 0), `fit` within `window`'s
+/// Draw `texture` to `screen`, the window (`None`) or the framebuffer that stands for it, `fit` within `window`'s
 /// dimensions so `content`'s own aspect ratio survives — never stretched to
 /// fill an arbitrarily-shaped window. `quad` should be `build_display_quad`'s,
-/// not `build_quad`'s — see the difference between the two.
+/// not `build_quad`'s — see the difference between the two — but for a
+/// framebuffer whose first row is its top.
 pub fn blit_to_screen(
     gl: &glow::Context,
+    (screen, window): (Option<glow::Framebuffer>, (i32, i32)),
     blit: &BlitProgram,
     quad: &Quad,
     texture: glow::Texture,
     content: (u32, u32),
-    window: (i32, i32),
     fit: Fit,
 ) {
     let (x, y, width, height) = fit_rect(content, window, fit);
@@ -628,7 +629,7 @@ pub fn blit_to_screen(
     // leaving an odd pixel column uncovered on the far side.
     let bars = width < window.0 || height < window.1;
     unsafe {
-        gl.bind_framebuffer(glow::FRAMEBUFFER, None);
+        gl.bind_framebuffer(glow::FRAMEBUFFER, screen);
         if bars {
             gl.viewport(0, 0, window.0, window.1);
             gl.clear_color(0.0, 0.0, 0.0, 1.0);

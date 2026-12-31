@@ -7,13 +7,19 @@
 //! None of that touches the GL path — `simulate.rs` draws exactly the same
 //! frames either way — so it lives here rather than spreading through it.
 //!
-//! macOS only so far. The other platforms want an entirely different mechanism
+//! macOS and Windows (`explorer`) so far. Linux wants another mechanism again
 //! (X11's `_NET_WM_WINDOW_TYPE_DESKTOP`, Wayland's `wlr-layer-shell`), neither
 //! of which winit exposes, so `attach` says so instead of quietly handing back
 //! an ordinary window that floats over everything.
 
+#[cfg(windows)]
+mod canvas;
+#[cfg(windows)]
+pub mod explorer;
+
 use anyhow::{Context, Result};
 use winit::event_loop::EventLoop;
+#[cfg(not(windows))]
 use winit::window::Window;
 
 /// Where a live scene is being drawn.
@@ -23,6 +29,25 @@ pub enum Presentation {
     Window,
     /// The desktop background, under the icons — `desktop`.
     Background,
+}
+
+/// What a wallpaper pauses for. macOS says itself when a window is hidden, and takes no notice of this.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, clap::ValueEnum)]
+pub enum PauseFor {
+    /// Nothing but a locked screen.
+    Never,
+    /// Games, films and whatever else fills a screen.
+    Fullscreen,
+    /// Those, and maximized windows on the wallpaper's own screen.
+    Maximized,
+}
+
+/// The desktop background's own settings.
+#[derive(Clone)]
+pub struct Settings {
+    /// What it is known by to whoever asks what is playing: the wallpaper as it was named.
+    pub name: String,
+    pub pause: PauseFor,
 }
 
 /// Build the event loop a `presentation` needs.
@@ -51,7 +76,7 @@ pub fn event_loop(presentation: Presentation) -> Result<EventLoop<()>> {
 ///
 /// Called once, after the window exists but before it has drawn anything.
 #[cfg(target_os = "macos")]
-pub fn attach(window: &Window) -> Result<()> {
+pub fn attach(window: &Window, _name: &str) -> Result<()> {
     use objc2_app_kit::{NSView, NSWindowCollectionBehavior};
     use objc2_core_graphics::kCGDesktopIconWindowLevel;
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -99,10 +124,59 @@ pub fn attach(window: &Window) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn attach(_window: &Window) -> Result<()> {
+#[cfg(windows)]
+pub use canvas::Canvas;
+#[cfg(windows)]
+pub use explorer::{LOOK_EVERY, Watch, again, attach};
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn attach(_window: &Window, _name: &str) -> Result<()> {
     anyhow::bail!(
-        "running as the desktop background is implemented for macOS only: X11 wants \
+        "running as the desktop background is implemented for macOS and Windows only: X11 wants \
          _NET_WM_WINDOW_TYPE_DESKTOP and Wayland wants wlr-layer-shell, and winit exposes neither"
     )
+}
+
+/// The window server tells of a hidden window itself, and sends the mouse where it belongs.
+#[cfg(not(windows))]
+pub struct Watch;
+
+#[cfg(not(windows))]
+impl Watch {
+    #[expect(clippy::unnecessary_wraps, reason = "Windows' has no window to watch at times")]
+    pub fn new(_window: &Window, _pause: Option<PauseFor>) -> Option<Self> {
+        Some(Watch)
+    }
+
+    #[expect(clippy::unused_self, reason = "Windows' looks")]
+    pub fn hidden(&mut self) -> Option<bool> {
+        None
+    }
+
+    #[expect(clippy::unused_self, reason = "Windows' looks")]
+    pub fn pointer(&mut self) -> Option<((i32, i32), bool)> {
+        None
+    }
+}
+
+#[cfg(not(windows))]
+pub const LOOK_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+#[cfg(not(windows))]
+pub fn again() -> Result<()> {
+    anyhow::bail!("the desktop took the wallpaper's window with it")
+}
+
+/// The names of the wallpapers that play on the desktop.
+pub fn playing() -> Vec<String> {
+    #[cfg(windows)]
+    return explorer::playing();
+    #[cfg(not(windows))]
+    Vec::new()
+}
+
+/// Ask them to end.
+pub fn end() {
+    #[cfg(windows)]
+    explorer::end(None);
 }

@@ -55,6 +55,21 @@
     window.wallpaperRequestRandomFileForProperty = (name, answer) => answer?.(name, "");
     window.wallpaperGetUtilities = () => ({ isWallpaper: () => true, isScreensaver: () => false });
 
+    // What plays stands still while the wallpaper is paused, and goes on where it was. An element need not be in the document.
+    const played = new Set(), start = HTMLMediaElement.prototype.play;
+    let held = [];
+    HTMLMediaElement.prototype.play = function () {
+        if (!this.isConnected) played.add(new WeakRef(this));
+        return start.call(this);
+    };
+    const hold = (paused) => {
+        const loose = [...played].map((element) => element.deref()).filter(Boolean);
+        const playing = paused ? [...document.querySelectorAll("audio, video"), ...loose].filter((element) => !element.paused) : [];
+        for (const element of playing) element.pause();
+        for (const element of held.splice(0)) element.play().catch(() => {});
+        held = [...new Set(playing)];
+    };
+
     native.addEventListener("message", ({ data }) => {
         if (data.audio && hears) call(hears, data.audio);
         if (data.media) {
@@ -64,6 +79,7 @@
         if ("paused" in data) {
             const listener = window.wallpaperPropertyListener;
             if (listener?.setPaused) call((paused) => listener.setPaused(paused), data.paused);
+            hold(data.paused);
         }
     });
 

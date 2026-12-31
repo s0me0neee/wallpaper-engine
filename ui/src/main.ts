@@ -32,6 +32,9 @@ interface Library {
   engine: { path: string; origin: "env" | "bundled" | "repo" | "path" } | null;
   wallpapers: Wallpaper[];
   running: string | null;
+  // The wallpaper on the desktop, and whether there can be one here.
+  wallpaper: string | null;
+  desktop: boolean;
 }
 
 interface Settings {
@@ -39,6 +42,7 @@ interface Settings {
   scale: string;
   volume: string;
   weAssets: boolean;
+  pauseFor: string;
   allAccounts: boolean;
 }
 
@@ -52,9 +56,13 @@ const state = {
   library: null as Library | null,
   selected: null as string | null,
   running: null as string | null,
+  // What is on the desktop, or about to be.
+  wallpaper: null as string | null,
   // Exits we caused by stopping or replacing a simulation, which are not failures.
   expectedExits: new Set<string>(),
   log: [] as string[],
+  // The wallpaper whose output that is.
+  logOf: null as string | null,
   kind: "",
   query: "",
   playableOnly: false,
@@ -63,7 +71,7 @@ const state = {
 };
 
 function loadSettings(): Settings {
-  const fallback = { fps: "", scale: "", volume: "", weAssets: true, allAccounts: false };
+  const fallback = { fps: "", scale: "", volume: "", weAssets: true, pauseFor: "maximized", allAccounts: false };
   try {
     return { ...fallback, ...JSON.parse(localStorage.getItem("simulate-settings") ?? "{}") };
   } catch {
@@ -178,7 +186,7 @@ function renderGrid() {
     tile.title = wallpaper.blocked ? `${wallpaper.title}\n${wallpaper.blocked}` : wallpaper.title;
     tile.classList.toggle("selected", wallpaper.dir === state.selected);
     tile.classList.toggle("blocked", Boolean(wallpaper.blocked));
-    tile.classList.toggle("running", wallpaper.dir === state.running);
+    tile.classList.toggle("running", wallpaper.dir === state.running || wallpaper.dir === state.wallpaper);
 
     const frame = element("div", "frame");
     if (wallpaper.preview) {
@@ -190,6 +198,7 @@ function renderGrid() {
     }
     frame.append(element("span", `badge kind-${wallpaper.kind}`, KIND_LABEL[wallpaper.kind] ?? wallpaper.kind ?? "?"));
     if (wallpaper.dir === state.running) frame.append(element("span", "badge playing", "▶ Playing"));
+    else if (wallpaper.dir === state.wallpaper) frame.append(element("span", "badge playing", "On desktop"));
     tile.append(frame, element("div", "caption", wallpaper.title));
 
     tile.addEventListener("click", () => select(wallpaper.dir));
@@ -236,7 +245,7 @@ function renderDetails() {
   panel.replaceChildren();
   const wallpaper = byDir(state.selected);
   if (!wallpaper) {
-    panel.append(element("div", "details-empty", "Select a wallpaper to see its details. Double-click a playable one to simulate it."));
+    panel.append(element("div", "details-empty", "Select a wallpaper to see its details. Double-click a playable one to play it in a window."));
     return;
   }
 
@@ -259,13 +268,20 @@ function renderDetails() {
   for (const tag of wallpaper.tags) tags.append(element("span", "tag", tag));
 
   const isRunning = wallpaper.dir === state.running;
-  const play = element("button", isRunning ? "primary stop" : "primary", isRunning ? "■  Stop simulation" : "▶  Simulate");
-  play.disabled = !isRunning && (Boolean(wallpaper.blocked) || !state.library?.engine);
+  const isWallpaper = wallpaper.dir === state.wallpaper;
+  const unplayable = Boolean(wallpaper.blocked) || !state.library?.engine;
+  const desktop = Boolean(state.library?.desktop);
+  const set = element("button", isWallpaper ? "primary wallpaper stop" : "primary wallpaper", isWallpaper ? "■  Remove from desktop" : "Set as wallpaper");
+  set.disabled = !isWallpaper && unplayable;
+  set.addEventListener("click", () => (isWallpaper ? void removeWallpaper() : void setWallpaper(wallpaper)));
+  const play = element("button", `${desktop ? "secondary" : "primary"} play${isRunning ? " stop" : ""}`, isRunning ? "■  Stop playing" : "▶  Play in a window");
+  play.disabled = !isRunning && unplayable;
   play.addEventListener("click", () => (isRunning ? void stop() : void simulate(wallpaper)));
 
   const actions = element("section", "actions");
+  if (desktop) actions.append(set);
   actions.append(play);
-  if (wallpaper.blocked) actions.append(element("p", "blocked-reason", `Can't simulate: ${wallpaper.blocked}.`));
+  if (wallpaper.blocked) actions.append(element("p", "blocked-reason", `Can't play: ${wallpaper.blocked}.`));
   else if (!state.library?.engine) actions.append(element("p", "blocked-reason", "The wallpaper-engine binary was not found — run `cargo build --release` in the repository."));
 
   panel.append(hero, element("h2", "title", wallpaper.title), meta);
@@ -296,11 +312,11 @@ function renderDetails() {
 
 function renderOptions(): HTMLElement {
   const section = element("section", "options");
-  section.append(element("h3", "", "Simulation"));
+  section.append(element("h3", "", "Playback"));
 
   const fps = element("select", "select");
   fps.append(
-    option("", "Display refresh rate", state.settings.fps),
+    option("", state.library?.desktop ? "Automatic (60 on the desktop)" : "Display refresh rate", state.settings.fps),
     option("30", "30 fps", state.settings.fps),
     option("60", "60 fps", state.settings.fps),
     option("144", "144 fps", state.settings.fps),
@@ -309,6 +325,7 @@ function renderOptions(): HTMLElement {
   fps.addEventListener("change", () => {
     state.settings.fps = fps.value;
     saveSettings();
+    applyToWallpaper();
   });
 
   const scale = element("select", "select");
@@ -321,6 +338,7 @@ function renderOptions(): HTMLElement {
   scale.addEventListener("change", () => {
     state.settings.scale = scale.value;
     saveSettings();
+    applyToWallpaper();
   });
 
   const volume = element("select", "select");
@@ -334,6 +352,19 @@ function renderOptions(): HTMLElement {
   volume.addEventListener("change", () => {
     state.settings.volume = volume.value;
     saveSettings();
+    applyToWallpaper();
+  });
+
+  const pauseFor = element("select", "select");
+  pauseFor.append(
+    option("maximized", "Maximized and full-screen apps", state.settings.pauseFor),
+    option("fullscreen", "Full-screen apps and games only", state.settings.pauseFor),
+    option("never", "Nothing", state.settings.pauseFor),
+  );
+  pauseFor.addEventListener("change", () => {
+    state.settings.pauseFor = pauseFor.value;
+    saveSettings();
+    applyToWallpaper();
   });
 
   const assets = state.library?.install.assets;
@@ -355,6 +386,7 @@ function renderOptions(): HTMLElement {
     field("Frame rate", fps),
     field("Render scale", scale, "Lower scale trades sharpness for frames on a GPU-bound scene."),
     field("Volume", volume, "Of the wallpaper's own music and sounds."),
+    ...(state.library?.desktop ? [field("Pause the desktop for", pauseFor, "It also pauses while the screen is locked.")] : []),
     assetsRow,
     element("span", "field-hint", assetsHint),
   );
@@ -397,12 +429,15 @@ function renderStatus() {
   const running = byDir(state.running);
   const status = $("status-running");
   status.replaceChildren();
-  if (running) {
-    status.append(element("span", "pulse"), document.createTextNode(` Simulating ${running.title} `));
-    const stopButton = element("button", "link-button", "Stop");
-    stopButton.addEventListener("click", () => void stop());
-    status.append(stopButton);
-  }
+  const entry = (text: string, action: string, act: () => Promise<void>) => {
+    status.append(element("span", "pulse"), document.createTextNode(` ${text} `));
+    const button = element("button", "link-button", action);
+    button.addEventListener("click", () => void act());
+    status.append(button);
+  };
+  const wallpaper = byDir(state.wallpaper);
+  if (wallpaper) entry(`On the desktop: ${wallpaper.title}`, "Remove", removeWallpaper);
+  if (running) entry(`Playing ${running.title}`, "Stop", stop);
 }
 
 function renderLog() {
@@ -441,6 +476,7 @@ async function refresh() {
   try {
     state.library = await invoke<Library>("library");
     state.running = state.library.running;
+    state.wallpaper = state.library.wallpaper;
     keepSelection();
   } catch (error) {
     showError(error);
@@ -448,17 +484,46 @@ async function refresh() {
   renderAll();
 }
 
-async function simulate(wallpaper: Wallpaper) {
-  if (state.running) state.expectedExits.add(state.running);
+function playbackOptions() {
   const { fps, scale, volume } = state.settings;
-  const options = {
+  return {
     fps: fps === "" ? null : Number(fps),
     scale: scale === "" ? null : Number(scale),
     volume: volume === "" ? null : Number(volume),
     we_assets: state.settings.weAssets,
+    pause_for: state.settings.pauseFor,
   };
+}
+
+async function setWallpaper(wallpaper: Wallpaper) {
+  // In a window as well it would only play twice.
+  if (state.running === wallpaper.dir) await stop();
+  state.log = [`$ desktop ${wallpaper.dir}`];
+  state.logOf = wallpaper.dir;
+  $("log-title").textContent = `Desktop output — ${wallpaper.title}`;
+  state.wallpaper = wallpaper.dir;
+  try {
+    await invoke("set_wallpaper", { dir: wallpaper.dir, options: playbackOptions() });
+  } catch (error) {
+    state.wallpaper = await invoke<string | null>("wallpaper").catch(() => null);
+    showError(error);
+  }
+  renderLog();
+  renderAll();
+}
+
+async function removeWallpaper() {
+  state.wallpaper = null;
+  await invoke("remove_wallpaper").catch(showError);
+  renderAll();
+}
+
+async function simulate(wallpaper: Wallpaper) {
+  if (state.running) state.expectedExits.add(state.running);
+  const options = playbackOptions();
   state.log = [`$ simulate ${wallpaper.dir}`];
-  $("log-title").textContent = `Simulation output — ${wallpaper.title}`;
+  state.logOf = wallpaper.dir;
+  $("log-title").textContent = `Output — ${wallpaper.title}`;
   // Set first: a scene that fails at once can report its output and exit before `invoke` returns.
   state.running = wallpaper.dir;
   try {
@@ -524,20 +589,37 @@ function wireToolbar() {
   });
 }
 
+// The settings for the desktop count at once, for what is on it already.
+function applyToWallpaper() {
+  const wallpaper = byDir(state.wallpaper);
+  if (wallpaper) void setWallpaper(wallpaper);
+}
+
 async function wireSimulationEvents() {
-  await listen<{ id: string; line: string }>("simulation-output", ({ payload }) => {
-    if (payload.id !== state.running) return;
+  await listen<{ id: string; code: number | null }>("wallpaper-exit", async ({ payload }) => {
+    if (payload.code !== 0) {
+      showError(`${byDir(payload.id)?.title ?? payload.id} could not go on playing on the desktop — see Output.`);
+      setLogOpen(true);
+    }
+    // One that ended may have made way for another, or started over.
+    state.wallpaper = await invoke<string | null>("wallpaper").catch(() => null);
+    renderAll();
+  });
+  const print = ({ payload }: { payload: { id: string; line: string } }) => {
+    if (payload.id !== state.logOf) return;
     state.log.push(payload.line);
     if (state.log.length > LOG_LIMIT) state.log.splice(0, state.log.length - LOG_LIMIT);
     if (!$("log").hidden) renderLog();
-  });
+  };
+  await listen("simulation-output", print);
+  await listen("wallpaper-output", print);
   await listen<{ id: string; code: number | null }>("simulation-exit", ({ payload }) => {
     const expected = state.expectedExits.delete(payload.id);
     if (payload.id !== state.running) return;
     state.running = null;
     state.log.push(`[exited${payload.code === null ? " on a signal" : ` with code ${payload.code}`}]`);
     if (!expected && payload.code !== 0) {
-      showError(`The simulation of ${byDir(payload.id)?.title ?? payload.id} stopped unexpectedly — see Output.`);
+      showError(`${byDir(payload.id)?.title ?? payload.id} stopped unexpectedly — see Output.`);
       setLogOpen(true);
     }
     renderLog();

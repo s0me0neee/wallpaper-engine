@@ -3,7 +3,7 @@
 //! What a page is given, and when, was read off Wallpaper Engine with two pages that wrote down everything they were told
 //! (plan.md §4.53). The browser is `WebView2` so far, which Windows brings along (`view`).
 
-use crate::desktop::Presentation;
+use crate::desktop;
 use crate::export::Resolution;
 use crate::project::{self, Project};
 use anyhow::{Context, Result};
@@ -23,15 +23,17 @@ pub struct Settings {
     pub resolution: Option<Resolution>,
     /// From 0 to 1.
     pub volume: f32,
+    /// Set to be the desktop background, not a window.
+    pub background: Option<desktop::Settings>,
 }
 
 #[cfg(windows)]
-pub fn run(project: &Project, presentation: Presentation, settings: &Settings) -> Result<()> {
-    view::run(project, presentation, settings)
+pub fn run(project: &Project, settings: &Settings) -> Result<()> {
+    view::run(project, settings)
 }
 
 #[cfg(not(windows))]
-pub fn run(_: &Project, _: Presentation, _: &Settings) -> Result<()> {
+pub fn run(_: &Project, _: &Settings) -> Result<()> {
     anyhow::bail!("web wallpapers play on Windows only so far")
 }
 

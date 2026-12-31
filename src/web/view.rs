@@ -2,11 +2,10 @@
 
 use super::{Settings, address, news, origin, runtime, script};
 use crate::audio::{Ear, Levels};
-use crate::desktop::{self, Presentation};
+use crate::desktop::{self, Presentation, Watch, explorer};
 use crate::media::Media;
 use crate::project::{self, Project};
 use anyhow::{Context, Result, anyhow, bail};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -22,11 +21,12 @@ use webview2_com::{
     NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler, ProcessFailedEventHandler,
     WebMessageReceivedEventHandler, take_pwstr,
 };
-use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
 use windows::Win32::System::Com::{STGM_CREATE, STGM_WRITE};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_ESCAPE;
 use windows::Win32::UI::Shell::SHCreateStreamOnFileEx;
-use windows::core::{HSTRING, Interface, PWSTR};
+use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, PostMessageW, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE};
+use windows::core::{BOOL, HSTRING, Interface, PWSTR};
 use winit::application::ApplicationHandler;
 use winit::dpi::PhysicalSize;
 use winit::event::{ElementState, KeyEvent, WindowEvent};
@@ -38,6 +38,8 @@ use winit::window::{Window, WindowId};
 const HEARD_EVERY: Duration = Duration::from_nanos(1_000_000_000 / 30);
 /// How often to look at the player and the window otherwise.
 const LOOK_EVERY: Duration = Duration::from_millis(250);
+/// How often to look where the pointer is, for a page on the desktop.
+const POINT_EVERY: Duration = Duration::from_millis(16);
 /// How much of what goes wrong in a page is worth repeating.
 const MOST_LINES: u32 = 30;
 
@@ -49,19 +51,19 @@ enum Said {
     Quit,
 }
 
-pub fn run(project: &Project, presentation: Presentation, settings: &Settings) -> Result<()> {
+pub fn run(project: &Project, settings: &Settings) -> Result<()> {
     let address = address(project)?;
-    let event_loop = desktop::event_loop(presentation)?;
+    let event_loop = desktop::event_loop(if settings.background.is_some() { Presentation::Background } else { Presentation::Window })?;
     let (tell, said) = channel();
     let wake = event_loop.create_proxy();
     let mut app = App {
         project,
-        presentation,
         settings,
         address,
         tell: Teller { tell, wake },
         said,
         view: None,
+        watch: None,
         ear: None,
         audio: false,
         due: Instant::now(),
@@ -91,12 +93,13 @@ impl Teller {
 
 struct App<'a> {
     project: &'a Project,
-    presentation: Presentation,
     settings: &'a Settings,
     address: String,
     tell: Teller,
     said: Receiver<Said>,
     view: Option<View>,
+    /// Looks after the window, once the page is there.
+    watch: Option<Watch>,
     /// What the machine is playing, once the page has asked; whether it has, for there may be nothing to hear with.
     ear: Option<Ear>,
     audio: bool,
@@ -115,6 +118,9 @@ struct View {
     controller: ICoreWebView2Controller,
     page: ICoreWebView2,
     paused: bool,
+    muted: bool,
+    /// Where the page was last told the pointer is, and whether it presses.
+    pointer: ((i32, i32), bool),
 }
 
 impl View {
@@ -129,7 +135,7 @@ impl View {
         unsafe { self.controller.SetBounds(RECT { left: 0, top: 0, right, bottom }) }.context("sizing the page")
     }
 
-    /// A minimized window's page stands still.
+    /// A page nobody sees stands still.
     fn pause(&mut self, paused: bool) {
         if paused == self.paused {
             return;
@@ -138,7 +144,27 @@ impl View {
         println!("  {}", if paused { "hidden — paused" } else { "visible — resumed" });
         self.post(&json!({ "paused": paused }));
         // Safety: as above.
-        let _ = unsafe { self.controller.SetIsVisible(!paused) };
+        unsafe {
+            let _ = self.controller.SetIsVisible(!paused);
+            let _ = self.page.cast::<ICoreWebView2_8>().and_then(|page| page.SetIsMuted(paused || self.muted));
+        }
+    }
+
+    /// Tell the page of the pointer, whose events on the desktop are Explorer's. It takes them as if they came from Windows.
+    fn point(&mut self, (at, pressed): ((i32, i32), bool)) {
+        let before = std::mem::replace(&mut self.pointer, (at, pressed));
+        if before == (at, pressed) {
+            return;
+        }
+        let Some(input) = explorer::handle(&self.window).ok().and_then(input) else { return };
+        let message = match (before.1, pressed) {
+            (false, true) => WM_LBUTTONDOWN,
+            (true, false) => WM_LBUTTONUP,
+            _ => WM_MOUSEMOVE,
+        };
+        let place = LPARAM(((at.1 as isize) << 16) | (at.0 as isize & 0xFFFF));
+        // Safety: a window that is gone takes no message.
+        let _ = unsafe { PostMessageW(Some(input), message, WPARAM(usize::from(pressed)), place) };
     }
 }
 
@@ -148,9 +174,13 @@ impl App<'_> {
         let size = self.settings.resolution.map(|size| PhysicalSize::new(size.width, size.height));
         let size = size.or_else(|| screen.as_ref().map(winit::monitor::MonitorHandle::size)).unwrap_or(PhysicalSize::new(1920, 1080));
         let title = project::display_name(self.project);
-        let window = event_loop.create_window(Window::default_attributes().with_title(title).with_inner_size(size)).context("opening a window")?;
-        if self.presentation == Presentation::Background {
-            desktop::attach(&window)?;
+        let mut attributes = Window::default_attributes().with_title(title).with_inner_size(size);
+        if self.settings.background.is_some() {
+            attributes = attributes.with_decorations(false).with_visible(false);
+        }
+        let window = event_loop.create_window(attributes).context("opening a window")?;
+        if let Some(background) = &self.settings.background {
+            desktop::attach(&window, &background.name)?;
         }
         #[expect(clippy::cast_precision_loss, reason = "a refresh rate in millihertz, nowhere near 2^24")]
         let refresh = || screen.and_then(|screen| screen.refresh_rate_millihertz()).map(|rate| rate as f32 / 1000.0);
@@ -166,7 +196,7 @@ impl App<'_> {
         add_script(&page, &script(&self.project.properties, fps, self.settings.volume))?;
 
         let root = std::path::absolute(&self.project.root).context("finding the wallpaper's folder")?;
-        let view = View { window, controller, page, paused: false };
+        let view = View { window, controller, page, paused: false, muted: self.settings.volume <= 0.0, pointer: ((-1, -1), false) };
         unsafe {
             view.page
                 .cast::<ICoreWebView2_3>()?
@@ -215,7 +245,18 @@ impl App<'_> {
             }
         }
         let (Some(view), Some(loaded)) = (&mut self.view, self.loaded) else { return Ok(true) };
-        view.pause(view.window.is_minimized().unwrap_or(false));
+        if self.watch.is_none() {
+            self.watch = Watch::new(&view.window, self.settings.background.as_ref().map(|background| background.pause));
+        }
+        if let Some(watch) = &mut self.watch {
+            view.pause(watch.hidden().unwrap_or(false));
+            // Not while a game runs: whoever watches over it need not wonder who asks for the mouse.
+            if !view.paused
+                && let Some(pointer) = watch.pointer()
+            {
+                view.point(pointer);
+            }
+        }
         let time = loaded.elapsed().as_secs_f32();
         let now = Instant::now();
         if self.audio && !view.paused && now >= self.due {
@@ -262,6 +303,11 @@ impl ApplicationHandler for App<'_> {
         let escape = |event: &KeyEvent| event.state == ElementState::Pressed && event.logical_key == Key::Named(NamedKey::Escape);
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
+            // Explorer ended, and the window on its desktop with it.
+            WindowEvent::Destroyed if self.settings.background.is_some() => {
+                self.failed = desktop::again().err();
+                event_loop.exit();
+            }
             WindowEvent::KeyboardInput { event, .. } if escape(&event) => event_loop.exit(),
             WindowEvent::Resized(size) if size.width > 0 && size.height > 0 => {
                 if let Some(Err(error)) = self.view.as_ref().map(|view| view.fill(size)) {
@@ -287,8 +333,9 @@ impl ApplicationHandler for App<'_> {
                 event_loop.exit();
             }
         }
-        let next = Instant::now() + LOOK_EVERY;
-        event_loop.set_control_flow(ControlFlow::WaitUntil(if self.audio { self.due.min(next) } else { next }));
+        let paused = self.view.as_ref().is_none_or(|view| view.paused);
+        let next = Instant::now() + if paused || self.settings.background.is_none() { LOOK_EVERY } else { POINT_EVERY };
+        event_loop.set_control_flow(ControlFlow::WaitUntil(if self.audio && !paused { self.due.min(next) } else { next }));
     }
 
     fn exiting(&mut self, _event_loop: &ActiveEventLoop) {
@@ -299,11 +346,28 @@ impl ApplicationHandler for App<'_> {
     }
 }
 
+/// The window in ours that the browser takes the mouse with.
+fn input(window: HWND) -> Option<HWND> {
+    unsafe extern "system" fn keep(window: HWND, found: LPARAM) -> BOOL {
+        let mut name = [0; 64];
+        // Safety: writes no more than the buffer holds; `found` is the option below, which outlives the enumeration.
+        unsafe {
+            let length = usize::try_from(GetClassNameW(window, &mut name)).unwrap_or(0);
+            if String::from_utf16_lossy(&name[..length]) != "Chrome_RenderWidgetHostHWND" {
+                return BOOL(1);
+            }
+            *(found.0 as *mut Option<HWND>) = Some(window);
+        }
+        BOOL(0)
+    }
+    let mut found = None;
+    // Safety: as above.
+    let _ = unsafe { EnumChildWindows(Some(window), Some(keep), LPARAM(&raw mut found as isize)) };
+    found
+}
+
 fn controller(window: &Window, data: &Path) -> Result<ICoreWebView2Controller> {
-    let RawWindowHandle::Win32(handle) = window.window_handle().context("the window has no handle")?.as_raw() else {
-        bail!("the window is not one of Windows'");
-    };
-    let hwnd = HWND(handle.hwnd.get() as *mut core::ffi::c_void);
+    let hwnd = explorer::handle(window)?;
     let environment = runtime::environment(data)?;
     let (tell, made) = channel();
     CreateCoreWebView2ControllerCompletedHandler::wait_for_async_operation(

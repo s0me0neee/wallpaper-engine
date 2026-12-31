@@ -56,8 +56,8 @@ library (`steamlocate`), plus WE's `projects/myprojects` and `projects/defaultpr
 `wallpaper-engine simulate` as a child process, one at a time, its output in the Output drawer. Stock
 assets come from `WE_ASSETS`, else `<WE install>/assets`, else none, and then the child also has
 `WE_ASSETS` removed so "stand-ins" means stand-ins. The engine binary is `WALLPAPER_ENGINE_BIN`, else
-beside the UI executable, else this repo's `target/release`, else `PATH`. Wallpaper (desktop) mode is
-deliberately not wired in yet. The bundled default projects are unpacked scenes with no `scene.pkg`,
+beside the UI executable, else this repo's `target/release`, else `PATH`. "Set as wallpaper" (Windows) runs `desktop`, which goes on
+when the app is closed (`background.rs`): the engine is asked what plays, and its output goes to a file. The bundled default projects are unpacked scenes with no `scene.pkg`,
 so they list as unplayable.
 
 ### Debugging subcommands
@@ -75,9 +75,12 @@ cargo run --release -- desktop  papers/scene_example2      # same renderer, as t
 
 `desktop` is `simulate` in a window the window server treats differently (`desktop.rs`): borderless,
 one level below the desktop icons, click-through, on every Space, from a process with no Dock icon.
-macOS only — the other platforms need a different mechanism entirely and it says so rather than
-opening an ordinary window. It has no title bar and never becomes key, so Ctrl-C in its terminal is
-how it stops.
+It has no title bar and never becomes key, so Ctrl-C in its terminal is how it stops. On Windows (`desktop/explorer.rs`, plan.md
+§4.54) it is a child of Explorer's `Progman`, between the icons and the picture; `desktop-stop` ends it, `desktop-playing` names
+it, and starting another replaces it. `SwapBuffers` shows nothing there, so frames go through a Direct3D swap chain the
+compositor holds (`desktop/canvas.rs`). `PrintWindow` and screen recorders do not tell what is on the desktop: record a DWM thumbnail
+of `Progman`. It draws at 60 fps unless told, and `--pause-for never|fullscreen|maximized` says what it pauses for. Linux needs
+another mechanism and it says so rather than opening an ordinary window.
 
 Both live subcommands take `--fps`, `--scale` and `--resolution WxH` (render for a screen of that size
 instead of the display), and both pause entirely while the window is occluded (plan.md §14.5). `--fps
