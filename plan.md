@@ -2927,6 +2927,13 @@ whose handles overlap (`x` 2), to 1.9. Read as a share of the whole way, a fade 
 scenes here that ask for HDR only 3264236084 has no bloom. With both on, a buffered text (§4.45) has its brightness on the glyphs alone; ours also lifted the frame
 beneath that the buffer holds. Twenty-four patches are within three levels of WE's. 2862539849's credits now fade as WE's do from 0.5 opacity down.
 
+### 4.51 A single number for a particle's angle (2026-12-30)
+
+`light_shafts_1` gives its `rotationrandom` as `-0.4` to `-0.3`, the only angular bound in the library that is not a vector. We put the number on all three axes, so
+3302432630's beams were tilted away from the viewer and leaned 12 to 16 degrees. Recorded alone at eight moments, WE's lean 20 to 22: the number is a turn about z
+(`particle::about_z`). Ours now lean 20 to 24. The same reading for `angularvelocityrandom` is taken by analogy; nothing in the library shows it. WE's beams are also up to
+a fifth brighter in that clip, which their random colours (110 to 170) can account for, so nothing was changed there.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing

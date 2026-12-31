@@ -37,7 +37,8 @@ use noise::{NoiseFn, Perlin};
 use rayon::prelude::*;
 use rand::{RngExt, SeedableRng};
 use rand_pcg::Pcg64Mcg;
-use serde::Deserialize;
+use serde::{Deserialize, Deserializer, de};
+use serde_json::Value;
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::path::Path;
@@ -513,9 +514,9 @@ enum Initializer {
     /// initializer defaults to. One corpus preset writes that turn out in full
     /// (`min: "1 0 0"`, `max: "1 0 6.283"`).
     RotationRandom {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "about_z")]
         min: Option<model::Vec3>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "about_z")]
         max: Option<model::Vec3>,
         #[serde(default = "one")]
         exponent: f32,
@@ -524,9 +525,9 @@ enum Initializer {
     /// too, where it drives a bare `angularmovement`; the corpus writes
     /// `-1 .. 1` twice, which is the gentle spin such a default has to be.
     AngularVelocityRandom {
-        #[serde(default)]
+        #[serde(default, deserialize_with = "about_z")]
         min: Option<model::Vec3>,
-        #[serde(default)]
+        #[serde(default, deserialize_with = "about_z")]
         max: Option<model::Vec3>,
         #[serde(default = "one")]
         exponent: f32,
@@ -572,6 +573,15 @@ const FULL_TURN: (f32, f32) = (0.0, TAU);
 
 /// A bare `angularvelocityrandom` spans ±1 rad/s.
 const DEFAULT_SPIN: (f32, f32) = (-1.0, 1.0);
+
+/// An angular bound, where a single number is a turn about z and not about all three axes: `light_shafts_1` writes
+/// -0.4 to -0.3, and WE's beams lean by just that (plan.md §4.51).
+fn about_z<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<model::Vec3>, D::Error> {
+    let value = Value::deserialize(deserializer)?;
+    let flat = value.is_number();
+    let bound = Option::<model::Vec3>::deserialize(value).map_err(de::Error::custom)?;
+    Ok(bound.map(|bound| if flat { model::Vec3 { x: 0.0, y: 0.0, ..bound } } else { bound }))
+}
 
 /// An angular initializer's draw about each axis, z first.
 ///
@@ -3212,6 +3222,15 @@ mod tests {
             (low.min(roll.z), high.max(roll.z))
         });
         assert!(high - low > 0.8 * TAU, "{low} to {high}");
+    }
+
+    #[test]
+    fn a_single_number_turns_about_z_alone() {
+        let p = preset(r#"{"initializer":[{"name":"rotationrandom","min":-0.4,"max":-0.3}]}"#);
+        let Initializer::RotationRandom { min, max, .. } = &p.initializer[0] else {
+            panic!("expected a rotationrandom initializer");
+        };
+        assert_eq!((min.map(xyz), max.map(xyz)), (Some(Vec3::Z * -0.4), Some(Vec3::Z * -0.3)));
     }
 
     #[test]

@@ -375,6 +375,7 @@ evidence.
 - **A lamp with `castvolumetrics` is a layer**, a ball of lit air in the lamp's place among the others (`light::haze`, plan.md §4.49).
 - **A keyframe tangent's `x` is a share of half the way** to the next key, its `y` in the value's units (`model::ease`, plan.md §4.50).
 - **`hdr` counts only together with `bloom`** (`model::parse_scene`).
+- **A particle's angle given as one number is a turn about z**, not about all three axes (`particle::about_z`, plan.md §4.51).
 - **Scripts add layers** (`createLayer`): they are found by running the scripts once beforehand (`scene/made.rs`), and a layer's vectors are copies both ways.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not
   `#define s 0`.
