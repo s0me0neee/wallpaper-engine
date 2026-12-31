@@ -137,7 +137,7 @@ from listening to the machine's output. A window plays the wallpaper's own music
 `project.json`'s `type` field selects the whole downstream pipeline (`project.rs`, `Kind`). Case is
 not normalized by Wallpaper Engine, so parsing lowercases first. Video wallpapers already contain a
 finished loop, which `export` packages directly and `simulate` plays as a scene of one layer (`scene/film.rs`); Scene
-wallpapers are rendered; Web and Application are not built.
+wallpapers are rendered; Web ones are shown by `WebView2` (`web/`, Windows only so far, `simulate` only); Application is not built.
 
 ### The scene resolution chain
 
@@ -376,6 +376,9 @@ evidence.
 - **A keyframe tangent's `x` is a share of half the way** to the next key, its `y` in the value's units (`model::ease`, plan.md §4.50).
 - **`hdr` counts only together with `bloom`** (`model::parse_scene`).
 - **Videos decode on a thread of their own**, ahead and across the loop, and a film's sound goes by the picture's clock (`video::Playback`, `Wish::at`, plan.md §4.52).
+- **A web page is told its settings once, right after `load`**, hears audio 30 times a second as 128 numbers, and has one listener per kind of media news
+  (`web/host.js`, plan.md §4.53). It gets files of its own folder only. `SIMULATE_DUMP`, `SIMULATE_TIME` (seconds after it loaded), `SIMULATE_AUDIO` and `SIMULATE_MEDIA`
+  work there too. A recording of a page that stands still never ends: give a test page something that moves.
 - **A particle's angle given as one number is a turn about z**, not about all three axes (`particle::about_z`, plan.md §4.51).
 - **Scripts add layers** (`createLayer`): they are found by running the scripts once beforehand (`scene/made.rs`), and a layer's vectors are copies both ways.
 - **A comment after `#if` is not part of the condition**: `#if TEX //if there's a texture` must not

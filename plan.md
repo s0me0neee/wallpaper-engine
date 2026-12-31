@@ -16,7 +16,7 @@ running the scene's scripts and keyframe tracks every frame. Fidelity is
 measured against native Wallpaper Engine run under Proton on this machine: 78
 of the 87 library scenes are captured and scored (mean ~24 dB PSNR, range
 6–51). What is still to build: the desktop backend on Linux (§14 — `desktop`
-is macOS only) and web wallpapers (§9). 60 fps (§14.7) is reached: 82 of 86
+is macOS only) and web wallpapers off Windows (§4.53). 60 fps (§14.7) is reached: 82 of 86
 scenes at this panel's size, at or above native WE on the same Iris Xe.
 
 **Start here** in a new session:
@@ -2948,6 +2948,29 @@ frames after it ran in the frame that needed them. The fps line's new `longest`,
   at most every 2 s. Seeking in real films lands on the same sample as playing up to it, at worst 22 ms off. Not listened to: the runs were silent.
 - The clock a video goes by is an `f64` (`State::clock`): an `f32` of seconds moves in steps of 8 ms after 36 hours.
 
+### 4.53 Web wallpapers (2026-12-30)
+
+All eight of the library's play (`web/`): a window with the browser Windows has, `WebView2`, and a script of ours that runs in the page before its own (`host.js`). Two pages
+that wrote down whatever they were told, played in WE, gave the rules:
+
+- `applyUserProperties` gets all of `general.properties`, as in the file, some 15 ms after `load`, and `applyGeneralProperties` comes next. A `wallpaperPropertyListener` set
+  later hears nothing. WE passes its whole configuration to the second; ours passes `fps` alone. Neither holds `requestAnimationFrame` to that.
+- The audio listener is called 30 times a second with an array of 128, silent or not: the left side's 64 bands, then the right's (`audio::Levels`).
+- Of each kind of media news the listener registered last is the only one. Registering any has everything told again. Colours are `#C82727`, a cover is a PNG as a `data:`
+  address, which is empty after its comma for a song without one.
+- `wallpaperRequestRandomFileForProperty(name, f)` answers `f(name, "")` at once when no folder is chosen. `window.open` gives `null`. Sound starts without a click.
+- WE reads pages from `file:` and refuses files outside the wallpaper's folder. Ours have `http://w<folder>w.wallpaper.localhost/`, which reaches that folder and nothing else
+  and counts as secure. So a file the user picks elsewhere cannot be shown yet; there is no way to pick one either, and all in the library are empty.
+- WE shows a local page in an `iframe` as blank; ours shows it. None here has one.
+
+Ours refuses new windows, dialogs, downloads, permissions and leaving the wallpaper's address. What goes wrong in a page is printed. A minimized window pauses its page.
+`--volume` turns media elements and `AudioContext`s down beneath the page's own volume; that WE does so in proportion is assumed. `--scale` does nothing.
+
+Compared in 1080p, in silence: 3679122549 and 3419679793 are at a median of 59 and 52 dB over the tiles, 884307090 and 2681264792 look the same but move at random, and 1748506393 is
+black in both until there is sound. 1403160205, 1828698678 and 3115349801 were looked at, not compared.
+
+`WebView2Loader.dll` is not used (`web/runtime.rs`): the GNU toolchain would link to it, and then not even a scene would start without it beside the executable.
+
 ## 5. The `common.h` problem
 
 ### 5.1 What is missing
@@ -3153,6 +3176,8 @@ make muxing opt-in, off by default.
 
 ## 9. Web wallpapers
 
+Built otherwise than planned here: they play live in the system's own browser, on Windows so far, and are not captured (§4.53).
+
 1. Detect `type: Web`; find the entry HTML in the unpacked package.
 2. Serve the unpacked directory over a local static HTTP server (`tiny_http` or
    `axum`) — `file://` will trip CORS for many wallpapers.
@@ -3288,7 +3313,7 @@ per-object effects, one carrying 13 — plus two particle systems (`Fireflies`,
 them changes the output rather than merely simplifying it. Decide before phase 3
 whether they are in scope or a documented gap.
 
-**Oversized web wallpapers are declined, not attempted.** One sample is 3.1 GB
+**Oversized web wallpapers were declined while the goal was a recording; they play live now (§4.53).** One sample is 3.1 GB
 with `"oversized": true`: 167 background stills, 15 music videos, 689 MB of
 audio, driven by a `data.json` playlist. There is no canonical frame to capture
 — a recording would catch whatever track happened to be playing. The router

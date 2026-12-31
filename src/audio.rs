@@ -229,6 +229,12 @@ impl Ear {
         Some(&self.levels)
     }
 
+    /// The spectrum as `listen` last found it.
+    #[cfg_attr(not(windows), expect(dead_code, reason = "for web wallpapers, which play on Windows"))]
+    pub fn levels(&self) -> &Levels {
+        &self.levels
+    }
+
     fn step(&mut self, dt: f32) {
         let rate = match &self.source {
             #[cfg(windows)]

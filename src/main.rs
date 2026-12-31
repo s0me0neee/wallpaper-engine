@@ -21,6 +21,8 @@ mod shader;
 mod simulate;
 mod sound;
 mod tex;
+#[cfg_attr(not(windows), expect(dead_code, reason = "web wallpapers play on Windows only so far"))]
+mod web;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
@@ -51,15 +53,15 @@ enum Command {
     Tex(TexArgs),
     /// Preprocess a scene's shaders into compilable GLSL.
     Shaders(ShadersArgs),
-    /// Open a live window playing a scene's effect chain in real time.
+    /// Play a wallpaper live in a window.
     Simulate(SimulateArgs),
-    /// Play a scene or video as the desktop background until interrupted.
+    /// Play a wallpaper as the desktop background until interrupted.
     Desktop(SimulateArgs),
 }
 
 #[derive(Args)]
 struct SimulateArgs {
-    /// Wallpaper directory, or its project.json. Must be a Scene wallpaper.
+    /// Wallpaper directory, or its project.json: a scene, a video or a web page.
     wallpaper: PathBuf,
 
     /// Resolve stock textures and fonts from a Wallpaper Engine asset tree
@@ -358,17 +360,8 @@ fn unsupported_reason(project: &Project) -> Option<String> {
             Some("no scene.pkg beside project.json, so there are no assets to render".to_string())
         }
         Kind::Video | Kind::Scene => None,
-        Kind::Web => {
-            if project.oversized {
-                // These are media-player apps, not wallpapers: hundreds of
-                // megabytes of bundled video and audio with no canonical
-                // frame. Capturing one would record whatever happened to be
-                // playing, which is worse than declining.
-                Some("oversized web wallpapers bundle their own media player".to_string())
-            } else {
-                Some("web wallpapers need headless capture, which is not built yet".to_string())
-            }
-        }
+        // Whatever a page shows depends on when one looks; `simulate` plays them.
+        Kind::Web => Some("web wallpapers play live, with `simulate`, and are not exported".to_string()),
         Kind::Application => {
             Some("application wallpapers are Windows executables and cannot be rendered".to_string())
         }
@@ -652,9 +645,14 @@ fn playable(project: &Project, assets: Option<PathBuf>) -> Result<(pkg::Archive,
     Ok((archive, scene))
 }
 
-/// Play a scene or video wallpaper live: in a window, or as the desktop background.
+/// Play a wallpaper live: in a window, or as the desktop background.
 fn run_simulate(args: &SimulateArgs, presentation: Presentation) -> Result<()> {
     let project = project::load(&args.wallpaper)?;
+    if project.kind == Kind::Web {
+        println!("{}", project::display_name(&project));
+        let settings = web::Settings { fps: args.fps, resolution: args.resolution, volume: if args.mute { 0.0 } else { args.volume } };
+        return web::run(&project, presentation, &settings);
+    }
     if let Some(reason) = unsupported_reason(&project) {
         bail!("cannot simulate {}: {reason}", project::display_name(&project));
     }

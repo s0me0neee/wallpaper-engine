@@ -294,7 +294,9 @@ fn blocked_reason(kind: &str, dir: &Path, file: Option<&str>) -> Option<String> 
         "scene" => "unpacked scenes (no scene.pkg) are not supported yet",
         "video" if file.is_some_and(|file| dir.join(file).is_file()) => return None,
         "video" => "its video file is missing",
-        "web" => "web wallpapers are not rendered",
+        "web" if !cfg!(windows) => "web wallpapers play on Windows only so far",
+        "web" if file.is_some_and(|file| dir.join(file).is_file()) => return None,
+        "web" => "its page is missing",
         "application" => "application wallpapers are Windows executables",
         "" => "project.json names no type",
         _ => "unrecognized wallpaper type",
@@ -329,6 +331,16 @@ mod tests {
         let dir = wallpaper_dir(r#"{"type":"scene","file":"scene.json"}"#, &["scene.json"]);
         let wallpaper = read_wallpaper(dir.path(), Source::Default).expect("a wallpaper");
         assert!(wallpaper.blocked.is_some_and(|reason| reason.contains("scene.pkg")));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_page_can_be_simulated_while_it_is_there() {
+        let blocked = |files: &[&str]| {
+            read_wallpaper(wallpaper_dir(r#"{"type":"web","file":"index.html"}"#, files).path(), Source::Workshop).expect("a wallpaper").blocked
+        };
+        assert_eq!(blocked(&["index.html"]), None);
+        assert!(blocked(&[]).is_some_and(|reason| reason.contains("missing")));
     }
 
     #[test]

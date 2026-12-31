@@ -103,8 +103,12 @@ impl Media {
         let heard = scene.objects.iter().any(|object| {
             object.scripts.iter().any(|script| script.script.contains("function media")) || object.covers().next().is_some()
         });
+        heard.then(Media::hear).flatten()
+    }
+
+    /// The same for something that is known to ask.
+    pub fn hear() -> Option<Self> {
         let source = match std::env::var("SIMULATE_MEDIA") {
-            _ if !heard => None,
             Ok(value) if value == "off" => None,
             Ok(path) => match pinned(Path::new(&path)) {
                 Ok(playing) => Some(Source::Fixed(Box::new(playing))),

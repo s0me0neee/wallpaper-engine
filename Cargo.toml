@@ -54,6 +54,8 @@ walkdir = "2.5.0"
 # raw-window-handle version glutin-winit 0.5 bridges through.
 winit = { version = "0.30", default-features = false, features = ["rwh_06"] }
 byteorder = "1.5.0"
+# An album cover for a web wallpaper, which takes it as a `data:` address.
+base64 = "0.22"
 smallvec = "1.16.0"
 rand = "0.10.2"
 rand_pcg = "0.10.2"
@@ -112,6 +114,8 @@ glutin-winit = { version = "0.5", default-features = false, features = [
 # Windows: the live window's GL context is WGL. The headless `export` context
 # is EGL, which Windows does not ship, so only `simulate` runs there.
 [target.'cfg(windows)'.dependencies]
+# The browser Windows has, for web wallpapers (`web`). Only the interfaces: `web/runtime.rs` starts it without the loader DLL.
+webview2-com = "0.39"
 glutin-winit = { version = "0.5", default-features = false, features = ["wgl"] }
 # What the media player is playing, for the wallpapers that show it (`media.rs`), and the machine's sound: heard for the
 # ones that move with it, and played for the ones with music of their own (`audio.rs`, `sound.rs`).
@@ -121,6 +125,10 @@ windows = { version = "0.62", features = [
 	"Storage_Streams",
 	"Win32_Media_Audio",
 	"Win32_Media_KernelStreaming",
+	"Win32_System_LibraryLoader",
+	"Win32_System_Registry",
+	"Win32_UI_Input_KeyboardAndMouse",
+	"Win32_UI_Shell",
 	"Win32_System_Com",
 	"Win32_System_Com_StructuredStorage",
 	"Win32_System_Variant",
